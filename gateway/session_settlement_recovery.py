@@ -211,13 +211,13 @@ async def settle_with_retry(authority, live, ref, row, response, outcome, captur
             await asyncio.sleep(delay)
 
 
-def publish_terminal(authority, ref, row, settled, response, captured):
+async def publish_terminal(authority, ref, row, settled, response, captured):
     """Cleanup cannot withhold a committed outcome; publication is attempted once."""
     live = authority.sessions[ref.session_id]
     with live.event_stream.lock:
         _publish_completion(authority, live, ref, row, settled, response, captured)
     # Idle follows the completion so a viewer cannot mistake a settled turn for a lost frame.
-    authority._publish_pending(ref)
+    await authority._publish_pending(ref)
 
 
 async def settle_and_deliver(authority, live, ref, row, response, outcome):
@@ -244,7 +244,7 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             # Idle follows the completion; its bot receipt wakeups are loop tasks. A delete
             # that committed while the write yielded already retired this live entry.
             if authority.sessions.get(ref.session_id) is live:
-                authority._publish_pending(ref)
+                await authority._publish_pending(ref)
         except Exception:
             logger.exception(
                 'Settlement or publication of admission %s failed', admission_id)
@@ -264,7 +264,7 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                 if status == 'unknown':
                     from gateway.session_ingress import retain_unsettled_delivery
                     retain_unsettled_delivery(authority, admission_id)
-                    authority._publish_pending(ref)
+                    await authority._publish_pending(ref)
                     authority._pause(ref, 'unknown_execution')
                     return False
                 # A write can commit before reporting failure. Re-read its exact result,
@@ -284,7 +284,7 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                         discarded = True
                         return True
                     response = captured['result'].get('final_response') or ''
-                    publish_terminal(authority, ref, row, settled, response, captured)
+                    await publish_terminal(authority, ref, row, settled, response, captured)
         finally:
             # The stamp names a claimed, unsettled execution. Left in place, idle
             # mutations (session.updated) would carry a terminal generation and
@@ -296,7 +296,7 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             authority.pending_steers.pop(ref.session_id, None)
             authority.adopted.pop(ref.session_id, None)
             from gateway.session_queued_controls import publish_transfers
-            publish_transfers(authority, ref, row['generation'])
+            await publish_transfers(authority, ref, row['generation'])
             if settled is None or discarded:
                 # Uncommitted (unknown or discarded): the user is not told an answer the FIFO lost.
                 authority.pending_deliveries.pop(admission_id, None)

@@ -42,5 +42,5 @@ class StateMetaRepository(Protocol):
         ...
 
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
-        """Every key in this scope that starts with ``prefix`` (wildcard characters are literal; ASCII letters match either case, every other character only itself), with its value, in the order the keys were first stored (``set`` on a stored key keeps its place); an unmatched prefix reads an empty tuple. Empty ``prefix`` raises ``ValueError`` before any store access: this is a bounded read, never an enumeration. Read-only assemblies serve this read."""
+        """Every key in this scope that starts with the literal ``prefix`` (a half-open BINARY key range — wildcard characters are literal, and the match is exact: the retired LIKE form folded ASCII case), with its value, in key order (``set`` on a stored key keeps its value); an unmatched prefix reads an empty tuple. Empty ``prefix`` raises ``ValueError`` before any store access: this is a bounded read, never an enumeration. Read-only assemblies serve this read."""
         ...

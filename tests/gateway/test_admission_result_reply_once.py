@@ -1,4 +1,5 @@
 """LC-9: a settled turn result stores the reply once, and every reader still gets it exactly."""
+import asyncio
 import json
 
 import pytest
@@ -63,7 +64,7 @@ def test_every_reader_gets_the_exact_reply(owner):
     # Delivery after settlement (gateway finish), Bot receipt, Responses/chat replay.
     assert finish_result(authority_persistence(owner), epoch=owner.epoch, row=row, response='other', outcome='completed')[1] == REPLY
     assert _admission_outcome(owner, admission_id) == ('settled', REPLY)
-    assert _settled_api_result(owner, admission_id) == (expected['result'], expected['usage'])
+    assert asyncio.run(_settled_api_result(owner, admission_id)) == (expected['result'], expected['usage'])
     # An exact retry replays the same admission and the same result.
     replay, _created = owner.persistence.admissions.admit(epoch=owner.epoch, principal_id='api', session_id='live',
                                                           request_id='r1', payload={'text': 'question 1'})
@@ -99,7 +100,7 @@ def test_an_old_shape_result_committed_before_the_upgrade_replays_exactly(owner)
     assert replay.payload == {'text': 'question 1'}
     assert admission_result(authority_persistence(owner), admission_id) == expected
     assert _admission_outcome(owner, admission_id) == ('settled', REPLY)
-    assert _settled_api_result(owner, admission_id) == (expected['result'], expected['usage'])
+    assert asyncio.run(_settled_api_result(owner, admission_id)) == (expected['result'], expected['usage'])
     assert finish_result(authority_persistence(owner), epoch=owner.epoch, row=row, response='other', outcome='completed')[1] == REPLY
     with raw_holder(owner.persistence)._read_ctx() as conn:  # reading never rewrites the stored row
         assert conn.execute('SELECT value FROM state_meta WHERE key=?', (admission_result_key(admission_id),)).fetchone()[0] == old

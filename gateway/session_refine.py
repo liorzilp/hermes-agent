@@ -69,7 +69,9 @@ async def refine_local_session(runner, source, focus):
             finish_background_review_run(live.review, run)
             from gateway.session_retirement import retire_after_review
             with contextlib.suppress(RuntimeError):  # the loop already closed
-                loop.call_soon_threadsafe(retire_after_review, authority, ref, live)
+                # The retire awaits (its storage reads run off the loop, #145999), so the
+                # cross-thread handoff is a coroutine scheduled onto the loop, not a callback.
+                asyncio.run_coroutine_threadsafe(retire_after_review(authority, ref, live), loop)
         return ''  # the summary (if any) was published above; an empty review.summary draws nothing
 
     def review_body():

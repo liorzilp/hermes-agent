@@ -679,10 +679,10 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     from gateway.session_authority import admission_row
     admitted, replaced = partial(authority._admitted, ref, event), []
     if replaces is not None:
-        def admitted(row, admitted=admitted):
+        async def admitted(row, admitted=admitted):
             if replaced:  # cancelled in the committed write; an exact replay cancels nothing
-                authority._settle_cancelled(ref, replaces)
-            return admitted(row)
+                await authority._settle_cancelled(ref, replaces)
+            return await admitted(row)
     store, payload = authority_persistence(authority), deepcopy(payload)
     from persistence.authority.admissions import QueuedFold
 
@@ -792,7 +792,7 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
     async with live.mutation_lock:
         entry, moved = await tracked_write(authority, rotate_and_retarget, ordered=True)
     if moved:
-        authority._publish_pending(owner)
+        await authority._publish_pending(owner)
     return entry
 
 
@@ -869,8 +869,8 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     if fresh is None:
         return entry, lambda: None
     if moved:
-        authority._publish_pending(old)
-        authority._publish_pending(new)
+        await authority._publish_pending(old)
+        await authority._publish_pending(new)
 
     released = []
 

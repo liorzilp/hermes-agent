@@ -61,7 +61,10 @@ async def test_the_next_admitted_turn_reopens_a_finalized_api_row(tmp_path, monk
     from tests.gateway.test_session_authority_cancel_settlement import REF, _authority, _submit
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.API_SERVER)
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', lambda authority, ref, payload: None)
+    # The pump drives the check as steps (its reads run off the owner loop, #145999), so the
+    # stub is a no-op generator: nothing to check, nothing to read.
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps',
+                        lambda authority, ref, payload: (None for _ in ()))
     ended = []
 
     async def execute(authority, ref, row):
