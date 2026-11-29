@@ -231,21 +231,27 @@ def _latest_profile_session_rows(db):
 
 def _profile_session_fields(row, profile_path):
     """Attach last_session / worker_session / canonical_session to a roster row. The DB is a
-    read-only attach (a writable ``SessionDB()`` waits up to 20s for the write lock + runs DDL
-    and stalled the 5s roster poll); no/unreadable DB -> every field None (the readers swallow)."""
+    pooled read-only attach (`hermes_state_readcache`): the roster re-asks every 5s per
+    connection, and a fresh per-poll attach paid connect + pragmas + a cold statement cache
+    every sweep (the tui-rpc prepare-storm signature, 2026-11-19 stall samples). The pool
+    reuses one read-only handle per profile while the ceiling allows; beyond it a transient
+    attach runs — the old behaviour — so a poll never waits. No/unreadable DB -> every field
+    None (the readers swallow)."""
     def _read() -> dict:
+        from hermes_state_readcache import pooled_read_only_db
         db_path = Path(profile_path) / "state.db"
-        db = None
-        if _try(db_path.exists, False):
-            db = _try(lambda: _lazy("hermes_state", "SessionDB")(db_path=db_path, read_only=True), None)
         try:
-            last, worker = _latest_profile_session_rows(db)
-            # Resolved server-side on every listing so no client carries a session pointer.
-            return {"last_session": last, "worker_session": worker,
-                    "canonical_session": _canonical_session_row(db, profile_path)}
-        finally:
-            if db is not None:
-                _best_effort(db.close)
+            if not _try(db_path.exists, False):
+                raise FileNotFoundError(db_path)
+            with pooled_read_only_db(db_path) as db:
+                last, worker = _latest_profile_session_rows(db)
+                # Resolved server-side on every listing so no client carries a session pointer.
+                return {"last_session": last, "worker_session": worker,
+                        "canonical_session": _canonical_session_row(db, profile_path)}
+        except Exception:
+            # Missing store or unreadable attach: every field None, the same shape a
+            # db-less roster row always carried (the readers swallow).
+            return {"last_session": None, "worker_session": None, "canonical_session": None}
 
     # These three are a pure function of the profile's session store, and the roster re-asks every
     # 5s per connection — so they are reused while that store has not moved (#117257).

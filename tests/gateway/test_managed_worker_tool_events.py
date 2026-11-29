@@ -3,6 +3,7 @@
 Ink reads ``tool_id``/``context``; ACP reads ``args``/``result``/``is_error`` to show paths, output and
 failures; API observers get the real arguments and result. The worker forwards its callback arguments
 and the owner builds the event with the ordinary turn's payload builder (real authority over SQLite)."""
+import asyncio
 from types import SimpleNamespace
 
 from agent.managed_worker import encode_frame, read_frame, tool_frame
@@ -27,7 +28,8 @@ def test_worker_tool_frames_publish_the_in_process_payload(tmp_path):
         live = authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human'), 'route')
         admit_session_input(db, epoch=epoch, principal_id='human', session_id='s', request_id='r', payload={'text': 'go'})
         row = claim_session_input(db, epoch=epoch, session_id='s')
-        authority._stamp_claim(SimpleNamespace(session_id='s'), live, row)  # the drain's claim stamp
+        # The stamp's pending publication reads state.db off the loop (#145999).
+        asyncio.run(authority._stamp_claim(SimpleNamespace(session_id='s'), live, row))  # the drain's claim stamp
         frames, observed = [], []
         live.event_stream.observers.add(frames.append)
         authority.api_observers = {row['admission_id']: [{

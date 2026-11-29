@@ -2122,6 +2122,11 @@ DEFAULT_CONFIG = {
         "loop_watchdog_probe_interval_s": 30.0,
         "loop_watchdog_probe_timeout_s": 10.0,
         "loop_watchdog_max_strikes": 3,
+        # Loop-lag diagnostic (hermes-gil E2): 250 ms schedule-vs-run heartbeat; a lag above the
+        # 1 s dump threshold writes a named-thread dump under logs/loop-lag/ and one
+        # lag_dump_records row — log + dump, no process exit. Diagnostic, not a backstop, so it
+        # is independent of loop_watchdog above.
+        "loop_lag_watchdog": True,
         # Allow all users without allowlists (security opt-in).
         "allow_all_users": False,
         # Bot-to-bot loop guard: admitted bot messages per conversation before a cooldown.

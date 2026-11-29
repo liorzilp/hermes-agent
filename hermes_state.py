@@ -461,6 +461,28 @@ def _foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
 # one-shots, recovery flows, and read-only cross-profile opens use SessionDB() directly with their own close().
 
 
+def _prefix_upper_bound(prefix: str) -> Optional[str]:
+    """Exclusive upper bound of the BINARY-collated key range covering every key that
+    starts with the literal ``prefix``: increment the last codepoint, stripping
+    exhausted ``\\uffff`` tails. None when the prefix is all ``\\uffff`` — no string
+    orders above it, so the range is open-ended (``key >= prefix``).
+
+    ``state_meta`` keys are ASCII namespace prefixes (``heartbeat:``, ``loop:``); the
+    surrogate gap never arises for them, and BINARY (UTF-8 byte) order equals codepoint
+    order for everything below it, so the computed bound is exact.
+    """
+    for i in range(len(prefix) - 1, -1, -1):
+        codepoint = ord(prefix[i])
+        if codepoint < 0xD7FF:            # +1 is a storable character
+            return prefix[:i] + chr(codepoint + 1)
+        if codepoint < 0xE000:           # the surrogate gap: next storable codepoint is 0xE000
+            return prefix[:i] + chr(0xE000)
+        if codepoint < 0x10FFFF:         # 0xE000..0x10FFFE: +1 is storable
+            return prefix[:i] + chr(codepoint + 1)
+        # 0x10FFFF: this tail is exhausted; strip it and increment the previous character
+    return None
+
+
 class SessionDB(
     SessionSessionsMixin, SessionFtsSetupMixin, SessionSearchMixin, SessionSchemaMixin,
     SessionPortabilityMixin, SessionTelegramTopicsMixin, SessionCompressionMixin,
@@ -1709,12 +1731,26 @@ class SessionDB(
 
     def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
         """``[(key, value), ...]`` for state_meta keys starting with the literal
-        ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
+        ``prefix`` — e.g. ``loop:<session_id>`` rows.
+
+        A half-open key range (``key >= prefix AND key < upper``), not a LIKE scan:
+        ``state_meta.key`` is a TEXT PRIMARY KEY under BINARY collation, so a LIKE
+        ``prefix%`` can never index-seek it — it plans as a full COVERING-INDEX SCAN
+        (~22 ms per pass on the 90k-row store; the idle gates, heartbeat watch and
+        loop watchers all probe on this cadence). The range plans as SEARCH
+        ``key>? AND key<?`` (~0.03 ms indexed; the same fix as upstream #156962's
+        ``key_prefix_range``). Same result set: both match exactly the keys whose
+        first ``len(prefix)`` bytes equal ``prefix`` under BINARY order.
+        """
         if not prefix:
             return []
-        rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
-        )
+        upper = _prefix_upper_bound(prefix)
+        if upper is None:
+            rows = self._read_all(
+                "SELECT key, value FROM state_meta WHERE key >= ?", (prefix,))
+        else:
+            rows = self._read_all(
+                "SELECT key, value FROM state_meta WHERE key >= ? AND key < ?", (prefix, upper))
         return [(row[0], row[1]) for row in rows]
 
 

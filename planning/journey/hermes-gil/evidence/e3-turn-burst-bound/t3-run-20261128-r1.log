@@ -1,0 +1,18 @@
+E3 repro harness — spec 04fbd853b73f…, ledger /Users/user/gw-api-stall/planning/journey/hermes-gil/evidence/e3-turn-burst-bound/ledger.sqlite
+window 600s, fleet 32, admissions 8, request timeout 10s, p99 threshold 2000ms
+refusal proofs (R5-R7):
+  REFUSED R5 red below threshold: REFUSED (CHECK constraint failed: (bound_enabled = 0 AND p99_ms >= p99_threshold_ms)
+      OR (bound_enabled = 1 AND p99_ms < p99_threshold_ms))
+  REFUSED R6 green at/above threshold: REFUSED (CHECK constraint failed: (bound_enabled = 0 AND p99_ms >= p99_threshold_ms)
+      OR (bound_enabled = 1 AND p99_ms < p99_threshold_ms))
+  REFUSED R7 slot totals do not reconcile: REFUSED (CHECK constraint failed: completed_slots + timeout_slots = expected_slots)
+
+[red] spawning the gateway worker (window 600s, 8 concurrent admissions, fleet 32)...
+[red] worker ready on http://127.0.0.1:49451/api/status; running the fleet window...
+[red] p99 4972ms >= 2000ms | slots 19200 (completed 19136, timeout 64) | admissions 464 (terminals 464) | depth samples 5371
+[green] spawning the gateway worker (window 600s, 8 concurrent admissions, fleet 32)...
+[green] worker ready on http://127.0.0.1:50730/api/status; running the fleet window...
+
+FAILURE: record_harness_run: a green run at/above the threshold (p99 2900 ms >= 2000 ms) is refused — the bound did not hold
+/Users/user/.hermes/hermes-agent/.venv/bin/python  --runs red,green --ledger   1700.59s user 953.98s system 216% cpu 20:24.69 total
+RC=1

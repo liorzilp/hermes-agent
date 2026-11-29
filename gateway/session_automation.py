@@ -523,10 +523,10 @@ async def admit_automation(authority, adapter, event, identity, replaces=None):
     from gateway.session_runtime_workers import tracked_write
     admitted, replaced = partial(authority._admitted, ref, event), []
     if replaces is not None:
-        def admitted(row, admitted=admitted):
+        async def admitted(row, admitted=admitted):
             if replaced:  # the guard ran in the committed write; an exact replay runs no guard
-                authority._settle_cancelled(ref, replaces)
-            return admitted(row)
+                await authority._settle_cancelled(ref, replaces)
+            return await admitted(row)
     return await tracked_write(authority, partial(
         admit_session_input, authority.db, epoch=authority.epoch, principal_id='automation:' + entry.session_key,
         session_id=ref.session_id, request_id=identity, payload=deepcopy(payload),
@@ -626,7 +626,7 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
     async with live.mutation_lock:
         entry, moved = await tracked_write(authority, rotate_and_retarget, ordered=True)
     if moved:
-        authority._publish_pending(owner)
+        await authority._publish_pending(owner)
     return entry
 
 
@@ -702,8 +702,8 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     if fresh is None:
         return entry, lambda: None
     if moved:
-        authority._publish_pending(old)
-        authority._publish_pending(new)
+        await authority._publish_pending(old)
+        await authority._publish_pending(new)
 
     released = []
 

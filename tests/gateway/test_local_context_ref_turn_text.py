@@ -176,8 +176,10 @@ def _managed(tmp_path, monkeypatch, text):
     live = SimpleNamespace(source=SimpleNamespace(user_id='u', chat_id='c', platform=None), route='managed-refs',
                            event_stream=SimpleNamespace(lock=threading.Lock(), publish=lambda *a, **k: None),
                            controls=SimpleNamespace(snapshot=lambda *a: None))
+    async def publish_pending_noop(ref):  # the publication is not this harness's subject
+        return None
     authority = SimpleNamespace(profile_id=str(tmp_path), sessions={'sid': live}, runner=None, pending_results={},
-                                waiters={}, adopt_agent=lambda *a: None, _publish_pending=lambda ref: None)
+                                waiters={}, adopt_agent=lambda *a: None, _publish_pending=publish_pending_noop)
     row = {'admission_id': 'adm', 'generation': 1, 'principal_id': 'u', 'payload': {'text': text}}
     authority.executing = {'sid': 1}
     run = managed.execute_managed(authority, SimpleNamespace(session_id='sid'), row, policy)

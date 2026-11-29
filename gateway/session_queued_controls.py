@@ -181,15 +181,15 @@ async def steer_queued(connection, ref, params):
                                                    admission_id=admission_id, generation=generation))
             with live.event_stream.lock:
                 _unregister(authority, session_id, generation, admission_id)
-            authority._publish_pending(ref)
+            await authority._publish_pending(ref)
             authority._schedule(ref)
             raise RuntimeStoreError('steer_unavailable', field='admission_id',
                                     detail='the running turn ended before the steer reached it')
-        authority._publish_pending(ref)  # the card leaves the queue: its text is in the running turn
+        await authority._publish_pending(ref)  # the card leaves the queue: its text is in the running turn
     return asdict(authority._receipt(committed))
 
 
-def publish_transfers(authority, ref, generation):
+async def publish_transfers(authority, ref, generation):
     """After the claim's settlement: each admission it carried publishes the outcome it settled to
     (``steered``, or ``cancelled`` for an interrupted transfer, as a turn's completion reports it)."""
     live = authority.sessions.get(ref.session_id)
@@ -198,12 +198,16 @@ def publish_transfers(authority, ref, generation):
         return
     with live.event_stream.lock:
         authority.steer_transfers.pop(ref.session_id, None)
-    for admission_id in entry[1]:
-        row = get_session_admission(authority.db, admission_id=admission_id)
+    # Off the loop (#145999): the transfer rows are state.db reads and this runs in the drain
+    # task on the owner loop; one worker hop for the whole batch, then the settles publish.
+    rows = await asyncio.to_thread(
+        lambda: {admission_id: get_session_admission(authority.db, admission_id=admission_id)
+                 for admission_id in entry[1]})
+    for admission_id, row in rows.items():
         if row is not None and row['status'] == 'terminal' and row['outcome'] in ('steered', 'interrupted'):
-            authority._settle_cancelled(ref, admission_id,
-                                        outcome='steered' if row['outcome'] == 'steered' else 'cancelled')
-    authority._publish_pending(ref)  # an undelivered transfer is queued again
+            await authority._settle_cancelled(ref, admission_id,
+                                              outcome='steered' if row['outcome'] == 'steered' else 'cancelled')
+    await authority._publish_pending(ref)  # an undelivered transfer is queued again
 
 
 async def replace_queued(connection, ref, params):
@@ -232,7 +236,7 @@ async def replace_queued(connection, ref, params):
     finally:
         old = get_session_admission(authority.db, admission_id=old_id)
         if old_id in authority.cancel_obligations and (old['status'], old['outcome']) == ('terminal', 'cancelled'):
-            authority._settle_cancelled(ref, old_id)
+            await authority._settle_cancelled(ref, old_id)
         elif old['status'] == 'queued':
             authority.cancel_obligations.discard(old_id)  # refused: nothing committed
     from gateway.session_ingress_media import release_admission_media

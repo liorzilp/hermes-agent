@@ -86,7 +86,7 @@ async def test_pending_publication_during_a_contended_settlement_keeps_idle_afte
         ticks = []
         loop = asyncio.get_running_loop()
         # A loop-side publisher (submit/cancel/automation call this) racing the settlement.
-        loop.call_later(0.02, authority._publish_pending, REF)
+        loop.call_later(0.02, lambda: asyncio.create_task(authority._publish_pending(REF)))
         loop.call_later(0.05, lambda: ticks.append(released.is_set()))
         try:
             await async_wait_until(lambda: ticks, timeout=_HOLD_CEILING_S + 5, what='the 50 ms callback')

@@ -291,6 +291,6 @@ async def _publish(authority, ref, moved=False):
     authority._schedule(ref)
     # Every viewer already attached adopts the new generation (its next fenced edit would otherwise be
     # refused as stale) and repaints from the refreshed policy, as a reasoning/workspace edit publishes.
-    authority._publish_pending(ref)
+    await authority._publish_pending(ref)
     authority.sessions[ref.session_id].event_stream.publish(
         ref.session_id, local_session_info(authority, ref), event_type='session.info')

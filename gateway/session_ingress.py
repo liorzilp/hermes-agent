@@ -290,7 +290,12 @@ async def execute_admission(authority, ref, row):
         async with _admission_scope(authority, home, row, event, captured):
             if is_api:
                 # Committed media resolves under the owning profile's home, like admission did.
-                prepared = prepare_api_execution(authority, ref, row['payload'])
+                # The prepare's receipt/row/settings reads run as steps off the owner loop
+                # (this drain executes on it — #145999); publication resumes here.
+                from gateway.session_api import run_steps_in_workers
+                from gateway.session_api_turn import prepare_api_execution_steps
+                prepared = await run_steps_in_workers(
+                    prepare_api_execution_steps(authority, ref, row['payload']))
                 api_execution.set(prepared)
                 if isinstance(event.text, list):
                     # The durable transcript keeps the committed media references (the same

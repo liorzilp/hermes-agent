@@ -119,7 +119,9 @@ def test_desktop_prompt_during_a_gateway_turn_runs_after_it_in_the_owner_fifo(mo
         from gateway.session_contract import SessionRef
         from gateway.session_settlement_recovery import commit_and_publish
         ref, live = SessionRef("owned", key), authority.sessions[key]
-        authority._stamp_claim(ref, live, row)
+        # The stamp's pending publication reads state.db off the loop (#145999): the test
+        # drives the FIFO synchronously, so the coroutine runs on a private loop here.
+        asyncio.run(authority._stamp_claim(ref, live, row))
         with live.event_stream.lock:
             authority.executing.pop(key, None)
         commit_and_publish(authority, live, ref, row, "THE ANSWER", "completed", None, {})
@@ -300,11 +302,11 @@ def test_an_owner_error_after_its_commit_is_unconfirmed_not_resendable(monkeypat
         authority = _owner(monkeypatch, db, key, epoch)
         publish, failed = authority._publish_pending, []
 
-        def publish_fails_once(ref):  # the admission's publication, after its commit
+        async def publish_fails_once(ref):  # the admission's publication, after its commit
             if not failed:
                 failed.append(ref)
                 raise sqlite3.OperationalError("disk I/O error")
-            return publish(ref)
+            return await publish(ref)
         monkeypatch.setattr(authority, "_publish_pending", publish_fails_once)
 
         reply = server.handle_request({"id": "p", "method": "prompt.submit",

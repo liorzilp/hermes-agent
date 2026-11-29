@@ -18,7 +18,12 @@ async def test_conflicted_head_settles_with_its_refusal_and_the_successor_runs(t
     def check_api_turn(authority, ref, payload):
         if payload['text'] == 'stale':
             raise RuntimeStoreError('admission_conflict')  # its route moved under it, on every drain
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
+    # The claim pump runs the check as steps (``check_api_turn_steps``); the refusal
+    # raises on the drive's first step, exactly where the sync check raised before.
+    def check_api_turn_steps(authority, ref, payload):
+        check_api_turn(authority, ref, payload)
+        yield from ()
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps', check_api_turn_steps)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])
@@ -55,7 +60,12 @@ async def test_refusal_write_storage_error_retries_and_still_settles_that_head(t
     def check_api_turn(authority, ref, payload):
         if payload['text'] == 'stale':
             raise RuntimeStoreError('admission_conflict')
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
+    # The claim pump runs the check as steps (``check_api_turn_steps``); the refusal
+    # raises on the drive's first step, exactly where the sync check raised before.
+    def check_api_turn_steps(authority, ref, payload):
+        check_api_turn(authority, ref, payload)
+        yield from ()
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps', check_api_turn_steps)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])
@@ -92,7 +102,7 @@ async def test_refusal_write_storage_error_retries_and_still_settles_that_head(t
 async def test_storage_error_after_the_refusal_commits_still_publishes_its_completion_once(tmp_path, monkeypatch):
     import sqlite3
 
-    from gateway import session_api_turn, session_authority, session_finite, session_queued_controls
+    from gateway import session_api_turn, session_authority, session_finite
     from gateway.config import Platform
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.API_SERVER)
@@ -102,27 +112,33 @@ async def test_storage_error_after_the_refusal_commits_still_publishes_its_compl
     def check_api_turn(authority, ref, payload):
         if payload['text'] == 'stale':
             raise RuntimeStoreError('admission_conflict')
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
+    # The claim pump runs the check as steps (``check_api_turn_steps``); the refusal
+    # raises on the drive's first step, exactly where the sync check raised before.
+    def check_api_turn_steps(authority, ref, payload):
+        check_api_turn(authority, ref, payload)
+        yield from ()
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps', check_api_turn_steps)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])
         return 'done'
     monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
 
-    cancel, rows = session_authority.cancel_session_input, session_queued_controls.pending_rows
+    cancel, publication = session_authority.cancel_session_input, \
+        session_authority.SessionAuthority._pending_publication
 
     def cancel_and_note(db, **kwargs):
         row = cancel(db, **kwargs)
         committed.append(row['status'])
         return row
 
-    def locked_once_after_the_commit(*args, **kwargs):
+    def locked_once_after_the_commit(authority, ref, transfer_ids=()):
         if committed == ['terminal']:
             committed.append('locked')
             raise sqlite3.OperationalError('database is locked')  # inside the settlement's pending read
-        return rows(*args, **kwargs)
+        return publication(authority, ref, transfer_ids)
     monkeypatch.setattr(session_authority, 'cancel_session_input', cancel_and_note)
-    monkeypatch.setattr(session_queued_controls, 'pending_rows', locked_once_after_the_commit)
+    monkeypatch.setattr(session_authority.SessionAuthority, '_pending_publication', locked_once_after_the_commit)
 
     with db:
         authority._schedule = lambda ref: None

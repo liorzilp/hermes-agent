@@ -265,7 +265,14 @@ def bind_api_steps(authority, session_id, *, hosted_dispatch=None, declared_key=
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (_BINDING_PREFIX + session_id, _json(receipt)))
     yield partial(authority.db._execute_write, write)
-    return restore_api_session(authority, session_id)
+    # The restore's receipt/row reads and the routing-store install ride the same off-loop
+    # steps as the binding write; only the loop-owned LiveSession publication runs in the
+    # drive's resume on the loop.
+    restored = yield partial(_restore_api_session_snapshot, authority, session_id)
+    entry, source, lineage, target = restored
+    entry.session_id = target
+    yield partial(_install_restored_routing_entry, authority, session_id, entry, lineage)
+    return _publish_restored_live_session(authority, session_id, entry, source)
 
 
 def _heal_replacement(conn, caller, holder):
@@ -298,7 +305,19 @@ def api_storage_source(db, session_id, fallback):
 
 
 def restore_api_session(authority, session_id):
-    from gateway.session_authority import LiveSession
+    """Sync door: snapshot (reads) + publication in the caller's thread (tests, CLI,
+    startup recovery, ``to_thread`` callers). Async callers on the owner loop must
+    use :func:`restore_api_session_steps` so the reads leave the loop (#145999)."""
+    entry, source, lineage, target = _restore_api_session_snapshot(authority, session_id)
+    entry.session_id = target
+    _install_restored_routing_entry(authority, session_id, entry, lineage)
+    return _publish_restored_live_session(authority, session_id, entry, source)
+
+
+def _restore_api_session_snapshot(authority, session_id):
+    """Read-half of :func:`restore_api_session`: binding receipt, session row and
+    compression lineage — every state.db read the restore needs, no live-state
+    mutation, safe to run in a worker thread."""
     with authority.db._read_ctx() as conn:
         saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
                              (_BINDING_PREFIX + session_id,)).fetchone()
@@ -322,18 +341,33 @@ def restore_api_session(authority, session_id):
         expected = room_session_id(identity, receipt.get('room_generation', 0))
         if expected != session_id or row['title'] != 'Group: ' + identity[1] or not row['hidden']:
             raise RuntimeStoreError('admission_conflict')
+    lineage = authority.db.get_compression_lineage(session_id)
+    target = authority.db.get_compression_tip(session_id) or session_id
+    return entry, source, lineage, target
+
+
+def _install_restored_routing_entry(authority, session_id, entry, lineage):
+    """Worker half of the restore's publication: the routing store's install — the store load
+    (a state.db read when the store is cold), the rare heal-replacement's indexed point lookup
+    and the entry install — under the store's own lock, off the owner loop (#145999; the drives
+    resume their generators there). ``store._lock`` held across the load matches the existing
+    off-loop discipline of ``asyncio.to_thread(session_store._ensure_loaded)``."""
     store = authority.runner.session_store
-    target = authority.physical_target(SessionRef(authority.profile_id, session_id))
-    entry.session_id = target
     with store._lock:
         store._ensure_loaded_locked()
         current = store._entries.get(entry.session_key)
-        if current is not None and current.session_id not in authority.db.get_compression_lineage(session_id):
+        if current is not None and current.session_id not in lineage:
             with authority.db._read_ctx() as conn:
                 if not _heal_replacement(conn, session_id, current.session_id):
                     raise RuntimeStoreError('admission_conflict')
-        store._entries[entry.session_key] = current if current is not None and current.session_id == target else entry
+        store._entries[entry.session_key] = current if current is not None and current.session_id == entry.session_id else entry
+
+
+def _publish_restored_live_session(authority, session_id, entry, source):
+    """Loop half of the restore's publication: the loop-owned LiveSession install, in the
+    drive's resume on the owner loop (or in the caller's thread for the sync door)."""
     from gateway.session_history_mount import is_history_mount
+    from gateway.session_authority import LiveSession
     live = authority.sessions.get(session_id)
     if live is None:
         authority.sessions[session_id] = LiveSession(source, entry.session_key)
@@ -342,3 +376,34 @@ def restore_api_session(authority, session_id):
         # so its viewers keep their subscriptions and event stream.
         live.source, live.route = source, entry.session_key
     return SessionRef(authority.profile_id, session_id)
+
+
+def restore_api_session_steps(authority, session_id):
+    """:func:`restore_api_session` as write steps: the reads AND the routing-store install run
+    in a worker (the admission drives resume their generators on the owner loop — an inline read
+    or store load there is the #145999 stall class), and the loop-owned publication runs in the
+    drive's resume on the loop."""
+    restored = yield partial(_restore_api_session_snapshot, authority, session_id)
+    entry, source, lineage, target = restored
+    entry.session_id = target
+    yield partial(_install_restored_routing_entry, authority, session_id, entry, lineage)
+    return _publish_restored_live_session(authority, session_id, entry, source)
+
+
+async def run_steps_in_workers(steps):
+    """Drive a write-step generator with each yielded callable in a worker thread,
+    WITHOUT the per-authority admission serialization (``run_steps_off_loop`` owns
+    that ordering for admissions; this driver is for non-admission drives — the
+    claim pump's re-check, a turn's prepare — that must not queue behind one). The
+    generator resumes between steps on the caller's loop, so loop-owned publication
+    in the step bodies keeps its ordering."""
+    result = error = None
+    while True:
+        try:
+            step = steps.throw(error) if error is not None else steps.send(result)
+        except StopIteration as done:
+            return done.value
+        try:
+            result, error = await asyncio.to_thread(step), None
+        except Exception as exc:  # health: allow BLE001 -- thrown back into the steps, which re-raise
+            result, error = None, exc

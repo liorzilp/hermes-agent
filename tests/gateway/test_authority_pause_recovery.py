@@ -34,7 +34,12 @@ async def test_busy_head_keeps_api_waiter_until_the_worker_finish_answers_it(own
     async def execute(authority, ref, row):
         return 'done'
     monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
-    monkeypatch.setattr('gateway.session_api_turn.check_api_turn', lambda *a, **k: None)
+    # The claim pump runs the check as steps (``check_api_turn_steps``, the #145999
+    # off-loop form); this synthetic session has no API binding, so skip the whole
+    # check the way the sync-name patch did before the steps conversion.
+    def check_api_turn_skipped(*args, **kwargs):
+        yield from ()
+    monkeypatch.setattr('gateway.session_api_turn.check_api_turn_steps', check_api_turn_skipped)
     await owner._drain(ref)
     assert get_session_admission(owner.db, admission_id=row['admission_id'])['status'] == 'queued'
     # Process identity is independent of this test's real receipt and scheduler path.

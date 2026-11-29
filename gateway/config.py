@@ -131,7 +131,26 @@ def _coerce_optional_positive_int(value: Any, key: str) -> Optional[int]:
     return parsed if parsed > 0 else None
 
 
+def _coerce_turn_pipeline_bound(value: Any) -> int:
+    """``gateway.turn_pipeline_bound``: >= 1 caps concurrent authority turn pipelines, 0 disables
+    the semaphore. Malformed values keep the default — the bound is a safety limit, never a crash."""
+    if value is None:
+        return TURN_PIPELINE_BOUND_DEFAULT
+    try:
+        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            raise ValueError(value)
+        parsed = int(value.strip(), 10) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring invalid turn_pipeline_bound=%r (expected an integer; 0 disables)", value)
+        return TURN_PIPELINE_BOUND_DEFAULT
+    return parsed if parsed >= 0 else TURN_PIPELINE_BOUND_DEFAULT
+
+
 _SYSTEMD_WATCHDOG_MAX_SECONDS = 2_147_483_647
+
+# The default concurrent authority turn pipeline bound (hermes-gil E3): the law parameter
+# ``semaphore_default_bound``. Admissions past it queue at the admission door.
+TURN_PIPELINE_BOUND_DEFAULT = 4
 
 
 def coerce_systemd_watchdog_seconds(
@@ -610,6 +629,13 @@ class GatewayConfig:
     group_sessions_per_user: bool = True  # Isolate group sessions per participant when user IDs exist
     thread_sessions_per_user: bool = False  # False = threads shared across participants
     max_concurrent_sessions: Optional[int] = None  # Positive int caps simultaneous active sessions
+    # Concurrent authority turn pipelines per gateway (hermes-gil E3): ``admit_api_turn_async``'s
+    # admissions pass a semaphore of this bound (gateway/session_api_turn.py — the admission the
+    # semaphore bounds); the excess queue at the admission door and drain in arrival order, every
+    # queued admission completing (no starvation; a log line proves it). One process, one GIL:
+    # unbounded overlapping CPU-bound turn pipelines are the residual /api/status stall class.
+    # 0 disables the bound (the repro harness's RED run); HERMES_TURN_PIPELINE_BOUND overrides.
+    turn_pipeline_bound: int = TURN_PIPELINE_BOUND_DEFAULT
     # The default profile's gateway serves every profile on the host (profiles stamped into session
     # keys, per-profile adapters/credentials). On by default (DEFAULT_CONFIG), but UNSET here is
     # ``None``: a request the gateway settles at boot, not a verdict. ``hermes_cli.gateway_multiplex_mode
@@ -636,6 +662,10 @@ class GatewayConfig:
     loop_watchdog_probe_interval_s: float = DEFAULT_LOOP_WATCHDOG_INTERVAL_S
     loop_watchdog_probe_timeout_s: float = DEFAULT_LOOP_WATCHDOG_TIMEOUT_S
     loop_watchdog_max_strikes: int = DEFAULT_LOOP_WATCHDOG_MAX_STRIKES
+    # Loop-lag diagnostic (hermes-gil E2): 250 ms schedule-vs-run heartbeat; a lag above the dump
+    # threshold writes a named-thread dump under logs/loop-lag/ and a lag_dump_records row — log +
+    # dump, NO process exit. A diagnostic, not a backstop: independent of ``loop_watchdog``.
+    loop_lag_watchdog: bool = True
     # What happens when the LAST messaging adapter goes down. ``exit`` (default) shuts the gateway
     # down with the failure verdict so a supervising service manager (systemd/launchd) restarts it;
     # ``stay_alive`` keeps the process running and leaves recovery to the reconnect watcher — for
@@ -658,7 +688,8 @@ class GatewayConfig:
         "on_all_adapters_down",
         "room_link_url", "systemd_watchdog_seconds", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
-        "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
+        "loop_watchdog_max_strikes", "loop_lag_watchdog", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
+        "turn_pipeline_bound",
     )
 
     def __post_init__(self) -> None:
@@ -770,6 +801,7 @@ class GatewayConfig:
         max_concurrent_sessions = _coerce_optional_positive_int(
             pick("max_concurrent_sessions"), key_label("max_concurrent_sessions")
         )
+        turn_pipeline_bound = _coerce_turn_pipeline_bound(pick("turn_pipeline_bound"))
 
         try:
             session_store_max_age_days = max(int(data.get("session_store_max_age_days", 90)), 0)
@@ -795,6 +827,7 @@ class GatewayConfig:
             loop_watchdog_max_strikes=max_strikes,
             on_all_adapters_down=on_all_adapters_down,
             max_concurrent_sessions=max_concurrent_sessions,
+            turn_pipeline_bound=turn_pipeline_bound,
             unauthorized_dm_behavior=_normalize_choice(data.get("unauthorized_dm_behavior"), UNAUTHORIZED_DM_BEHAVIORS, "pair"),
             unauthorized_dm_decline_message=str(data.get("unauthorized_dm_decline_message") or "").strip(),
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),

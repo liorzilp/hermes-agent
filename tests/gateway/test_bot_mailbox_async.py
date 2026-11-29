@@ -137,13 +137,13 @@ async def test_adopted_result_during_unknown_projection_is_not_lost(bot, monkeyp
             await release.wait()
         await original(home, record)
     monkeypatch.setattr(session_bot, 'write_receipt', held)
-    bot.authority._publish_pending(ref)
+    await bot.authority._publish_pending(ref)
     try:
         await asyncio.wait_for(entered.wait(), 5)
         adopt_worker_execution(bot.authority.db, epoch=bot.authority.epoch, **assignment, adoption_secret='owned-worker')
         settle_session_input(bot.authority.db, epoch=bot.authority.epoch, admission_id=row['admission_id'],
             generation=row['generation'], outcome='completed', result={'result': {'final_response': 'adopted reply'}, 'usage': {}})
-        bot.authority._publish_pending(ref)
+        await bot.authority._publish_pending(ref)
         release.set()
         deadline = time.monotonic() + 5
         while (await asyncio.to_thread(read_delivery_result, bot.home, key))['status'] == 'ambiguous':

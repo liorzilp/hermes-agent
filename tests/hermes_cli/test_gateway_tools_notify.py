@@ -149,21 +149,27 @@ def test_idle_tick_without_an_admitted_turn_queues_nothing():
 
 
 def test_stamp_claim_publishes_the_card_and_an_ordinary_claim_stays_empty():
+    import asyncio
     from gateway.session_authority import SessionAuthority
     from gateway.session_contract import SessionRef
     from gateway.session_events import SessionEvents
     published = []
     stream = SessionEvents()
     stream.publish = lambda sid, payload, *, event_type: published.append((event_type, payload))
-    authority = SimpleNamespace(epoch=3, executing={}, _publish_pending=lambda ref: None)
+
+    async def publish_pending(ref):  # off-loop half stubbed: the stamp test owns only message.start
+        return None
+
+    authority = SimpleNamespace(epoch=3, executing={}, _publish_pending=publish_pending)
     live = SimpleNamespace(event_stream=stream)
     ref = SessionRef("p", SID)
     automation = {"text": MODEL_TEXT, "local_automation_v1": {
         "identity": "i", "owner": SID, "route": "r", "target": SID,
         "display_kind": "process_complete", "display_text": DISPLAY}}
-    SessionAuthority._stamp_claim(authority, ref, live, {"generation": 9, "admission_id": "adm-9", "payload": automation})
-    SessionAuthority._stamp_claim(authority, ref, live, {"generation": 10, "admission_id": "adm-10",
-                                                         "payload": {"text": "typed"}})
+    asyncio.run(SessionAuthority._stamp_claim(
+        authority, ref, live, {"generation": 9, "admission_id": "adm-9", "payload": automation}))
+    asyncio.run(SessionAuthority._stamp_claim(authority, ref, live, {"generation": 10, "admission_id": "adm-10",
+                                                                     "payload": {"text": "typed"}}))
     assert published == [("message.start", {"display_kind": "process_complete", "display_text": DISPLAY,
                                             "text": MODEL_TEXT}), ("message.start", {})]
 

@@ -57,7 +57,10 @@ async def test_client_cannot_submit_private_operator_provenance(tmp_path):
         authority = SessionAuthority(
             _runner(), profile_id="default", instance_id="first", db=db, epoch=epoch)
         authority.sessions[sid] = LiveSession(source, "telegram:default:chat")
-        authority._publish_pending = lambda ref: None
+
+        async def publish_pending_noop(ref):  # the publication is not this test's subject
+            return None
+        authority._publish_pending = publish_pending_noop
         authority._schedule = lambda ref: None
 
         actor = Principal(

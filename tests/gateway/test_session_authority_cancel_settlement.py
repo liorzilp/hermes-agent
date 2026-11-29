@@ -70,7 +70,12 @@ async def test_cancelling_the_head_of_a_paused_fifo_resumes_its_successor(tmp_pa
     def check_api_turn(authority, ref, payload):
         if payload['text'] == 'blocked':
             raise RuntimeStoreError('permission_denied')
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
+    # The claim pump runs the check as steps (``check_api_turn_steps``); the refusal
+    # raises on the drive's first step, exactly where the sync check raised before.
+    def check_api_turn_steps(authority, ref, payload):
+        check_api_turn(authority, ref, payload)
+        yield from ()
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps', check_api_turn_steps)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])

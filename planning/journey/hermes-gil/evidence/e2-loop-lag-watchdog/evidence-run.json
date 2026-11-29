@@ -1,0 +1,206 @@
+{
+  "epic": "E2-loop-lag-watchdog",
+  "modules": [
+    "M3-lag-watchdog-law",
+    "M4-lag-watchdog-engine"
+  ],
+  "test": "T2-deliberate-block",
+  "spec": {
+    "workstream": "p5_ws_e2708824978ec1a1a61e",
+    "sha256": "04fbd853b73facbedff480c29e29ccabf0de7fe1d1b8ebbec0967158e6588100",
+    "artifact": "art_247c0399c5f37f66ef59",
+    "commitment_hd": "p5_hd_c361719fc4b895157915",
+    "gate_decision": "p5_gd_39a0f7930f6afa228673"
+  },
+  "started_at": "2026-11-28T15:13:04.155244+00:00",
+  "settled_at": "2026-11-28T15:13:08.920161+00:00",
+  "worktree": {
+    "path": "/Users/user/gw-api-stall",
+    "head": "89a09590e8 (pinned worktree_head; changes uncommitted per the adopted convention)"
+  },
+  "seed_receipt": {
+    "spec_sha256": "04fbd853b73facbedff480c29e29ccabf0de7fe1d1b8ebbec0967158e6588100",
+    "ddl": {
+      "arch_elements": {
+        "sha256": "6585ef5a05eafe41b92938afb5b02051dd6c61717930198a725c66af6e0fe9f7",
+        "sqlite_master_byte_equal": true
+      },
+      "epics": {
+        "sha256": "5f168e3f58e9925dc5644342cfe8c76a2a607d56ef1ce4fcf897edee95ddef2a",
+        "sqlite_master_byte_equal": true
+      },
+      "harness_runs": {
+        "sha256": "0bd9509aca48e8e270380045c5b16304480291742162b95edd3b11bfccb8428d",
+        "sqlite_master_byte_equal": true
+      },
+      "lag_dump_records": {
+        "sha256": "55ab7996de27473f2f9a10838c9db4330fd4a6af07fd02540b9dca1fd17165a8",
+        "sqlite_master_byte_equal": true
+      },
+      "landed_changes": {
+        "sha256": "c9bbcb7acce034a4578fe35d8ab8ae42ff1825a071cf1ad23d94c7ce9ee5579b",
+        "sqlite_master_byte_equal": true
+      },
+      "law_parameters": {
+        "sha256": "9a84be70bc64b8ad22f583d8106886e7862f248d98b4643fd1f6a628a7794f3f",
+        "sqlite_master_byte_equal": true
+      },
+      "ownership_manifest_rows": {
+        "sha256": "99be1dccb4f200ebb441f273b19891634683ae4834a66aa425925f034bdd26b6",
+        "sqlite_master_byte_equal": true
+      },
+      "queue_depth_samples": {
+        "sha256": "36033aead7face3d32555e2be5628ba51ac74161d215b7ad3a49ae14e8bbd978",
+        "sqlite_master_byte_equal": true
+      },
+      "required_law_parameters": {
+        "sha256": "97955db1a8e2af3e1f6b3568825a92e15e8c9d065bca0ee37fb42c6af4ea0ccb",
+        "sqlite_master_byte_equal": true
+      },
+      "rollback_records": {
+        "sha256": "1a17318a612297315e88fa9255053d2dd07889a0944048a56d5b9c9db3aa05f8",
+        "sqlite_master_byte_equal": true
+      },
+      "turn_admissions": {
+        "sha256": "762ac35a03a2e06135bb760621a01d74af32a1f5208efb4af7c5c87e1a58f5c6",
+        "sqlite_master_byte_equal": true
+      },
+      "turn_terminals": {
+        "sha256": "5c1b45cf211412f84b260eb3cd71a9ef213a73a8c7f817b175a594ce36ebd3a7",
+        "sqlite_master_byte_equal": true
+      },
+      "verification_windows": {
+        "sha256": "9f5ccaf39e5bf7201e4287e9c501a4b192b55caa3613350fd207614ca1c42f3c",
+        "sqlite_master_byte_equal": true
+      }
+    },
+    "seeded": {
+      "law_parameters": 12,
+      "required_law_parameters": 12,
+      "epics": 5,
+      "arch_elements": 9,
+      "ownership_manifest_rows": 9
+    },
+    "law_values": {
+      "heartbeat_period_ms": 250,
+      "lag_dump_threshold_ms": 1000
+    },
+    "lag_dump_records_rows": 0
+  },
+  "acceptance_queries": {
+    "V12-dump-law-binding": {
+      "sql": "SELECT dump_id FROM lag_dump_records WHERE lag_threshold_ms != (SELECT value FROM law_parameters WHERE name = 'lag_dump_threshold_ms') OR NOT EXISTS (SELECT 1 FROM law_parameters WHERE name = 'lag_dump_threshold_ms');",
+      "finding_rows": [],
+      "pass_condition": "rows_returned = 0"
+    },
+    "V13-law-parameter-totality": {
+      "sql": "SELECT r.name FROM required_law_parameters r WHERE NOT EXISTS (SELECT 1 FROM law_parameters l WHERE l.name = r.name) UNION ALL SELECT l.name FROM law_parameters l WHERE NOT EXISTS (SELECT 1 FROM required_law_parameters r WHERE r.name = l.name);",
+      "finding_rows": [],
+      "pass_condition": "rows_returned = 0"
+    }
+  },
+  "A1_fold": {
+    "referenced_law_names": [
+      "concurrent_turn_admissions",
+      "fleet_size",
+      "heartbeat_period_ms",
+      "lag_dump_threshold_ms",
+      "measurement_window_s",
+      "p99_threshold_ms",
+      "post_rollback_window_min_s",
+      "request_timeout_s",
+      "semaphore_default_bound",
+      "stall_trigger_ms",
+      "starvation_bound_s",
+      "verification_window_min_s"
+    ],
+    "unanchored_names": []
+  },
+  "lag_dump_records_rows": [
+    {
+      "dump_id": "loop-lag-20261128T151307336436Z-pid63235-2",
+      "lag_ms": 1036,
+      "lag_threshold_ms": 1000,
+      "named_thread": "e2-deliberate-block-loop",
+      "window_start": "2026-11-28T15:13:06.300236+00:00",
+      "dump_payload_json": "{\"event\": \"loop_lag_dump\", \"pid\": 63235, \"named_thread\": \"e2-deliberate-block-loop\", \"lag_ms\": 1036, \"lag_threshold_ms\": 1000, \"heartbeat_period_ms\": 250.0, \"probe\": \"schedule-vs-run\", \"window_start\": \"2026-11-28T15:13:06.300236+00:00\", \"fired_at\": \"2026-11-28T15:13:07.335515+00:00\", \"process_exited\": 0, \"dump_file\": \"/Users/user/gw-api-stall/planning/journey/hermes-gil/evidence/e2-loop-lag-watchdog/run-artifacts/home/logs/loop-lag/loop-lag-20261128T151307335525Z-pid63235-1.log\"}",
+      "process_exited": 0
+    }
+  ],
+  "heartbeat_deltas_ms_before_block": [
+    0.13220800065028016,
+    0.15062499915075023,
+    0.07325000115088187,
+    0.08775000060268212,
+    0.16966699877229985,
+    0.13208400014264043
+  ],
+  "probe_records_after_block": [
+    {
+      "scheduled_at": "2026-11-28T15:13:06.300236+00:00",
+      "delta_ms": 1407.958374998998,
+      "lag_dump_fired": true
+    },
+    {
+      "scheduled_at": "2026-11-28T15:13:08.032966+00:00",
+      "delta_ms": 0.1033749995258404,
+      "lag_dump_fired": false
+    },
+    {
+      "scheduled_at": "2026-11-28T15:13:08.347684+00:00",
+      "delta_ms": 0.060708000091835856,
+      "lag_dump_fired": false
+    },
+    {
+      "scheduled_at": "2026-11-28T15:13:08.667611+00:00",
+      "delta_ms": 0.08275000072899275,
+      "lag_dump_fired": false
+    }
+  ],
+  "dump_files": [
+    {
+      "path": "run-artifacts/home/logs/loop-lag/loop-lag-20261128T151307335525Z-pid63235-1.log",
+      "sha256": "f9e96ebafcafbb0cbb553fb9d66f4508c3237db3c972ea7323b1ed8ff02ed335",
+      "head": [
+        "{\"event\": \"loop_lag_dump\", \"pid\": 63235, \"named_thread\": \"e2-deliberate-block-loop\", \"lag_ms\": 1036, \"lag_threshold_ms\": 1000, \"heartbeat_period_ms\": 250.0, \"probe\": \"schedule-vs-run\", \"window_start\": \"2026-11-28T15:13:06.300236+00:00\", \"fired_at\": \"2026-11-28T15:13:07.335515+00:00\", \"process_exited\": 0}",
+        "--- faulthandler dump (all threads) ---",
+        "Current thread 0x000000017146f000 [gateway-loop-lag-watchdog] (most recent call first):"
+      ]
+    }
+  ],
+  "t2_verbatim_argv": {
+    "argv": [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "planning/journey/hermes-gil/evidence/e2-loop-lag-watchdog/test_deliberate_block.py"
+    ],
+    "cwd": "/Users/user/gw-api-stall",
+    "exit_code": 0,
+    "stdout_tail": [
+      "..........                                                               [100%]",
+      "10 passed in 4.80s"
+    ]
+  },
+  "t2_checks": {
+    "heartbeat_deltas_outside_block_lte_period": true,
+    "blocked_probe_delta_above_threshold": true,
+    "one_dump_fired": true,
+    "dump_named_the_blocked_thread": true,
+    "no_process_exit": true,
+    "one_lag_dump_records_row": true,
+    "row_named_thread_is_blocked_thread": true,
+    "row_process_exited_zero": true,
+    "row_lag_above_threshold": true,
+    "row_threshold_is_law": true,
+    "V12_dump_law_binding_zero_findings": true,
+    "V13_law_parameter_totality_zero_findings": true,
+    "A1_fold_referenced_law_names_all_seeded": true,
+    "module_defaults_are_law_values": true,
+    "T2_verbatim_argv_exit_zero": true,
+    "one_named_thread_dump_file_under_loop_lag": true
+  }
+}

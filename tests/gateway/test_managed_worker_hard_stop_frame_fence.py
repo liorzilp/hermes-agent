@@ -115,7 +115,7 @@ def test_worker_frames_read_no_ledger_per_frame(tmp_path, monkeypatch):
     async def scenario():
         await authority.submit(actor, Submission('turn', ref, {'text': 'go'}, 'queue'))
         row = claim_session_input(db, epoch=authority.epoch, session_id='s')
-        authority._stamp_claim(ref, live, row)  # the drain's claim stamp
+        await authority._stamp_claim(ref, live, row)  # the drain's claim stamp
         log.clear()
         with pytest.raises(managed.ManagedExecutionUnknown):  # the closing bogus frame revokes the worker
             async with asyncio.timeout(30):

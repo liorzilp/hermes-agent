@@ -225,11 +225,12 @@ async def settle_with_retry(authority, live, ref, row, response, outcome, captur
             await asyncio.sleep(delay)
 
 
-def publish_terminal(authority, ref, row, settled, response, captured):
+async def publish_terminal(authority, ref, row, settled, response, captured):
     """Cleanup cannot withhold a committed outcome; publication is attempted once."""
     live = authority.sessions[ref.session_id]
     with live.event_stream.lock:
         _publish_completion(authority, live, ref, row, settled, response, captured)
     _release_media(authority, row)
     # Idle follows the completion so a viewer cannot mistake a settled turn for a lost frame.
-    authority._publish_pending(ref)
+    # Off the loop (#145999): the pending publication's snapshot reads state.db in a worker.
+    await authority._publish_pending(ref)

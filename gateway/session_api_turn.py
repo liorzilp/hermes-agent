@@ -5,8 +5,13 @@ from contextlib import contextmanager
 from functools import partial
 import hmac
 import json
+import logging
+import os
 import re
+import time
 import uuid
+import weakref
+from typing import Optional
 
 from gateway.config import Platform
 from gateway.session_api import bind_api_steps, restore_api_session, run_steps, run_steps_off_loop
@@ -46,9 +51,21 @@ def api_settings(authority, ref):
 
 
 def check_api_turn(authority, ref, payload):
+    """Sync door: drives :func:`check_api_turn_steps` inline (workers, tests,
+    ``to_thread`` callers). Callers running on the owner loop must drive the steps
+    (``run_steps_off_loop`` / ``run_steps_in_workers``) so the reads leave the loop."""
+    return run_steps(check_api_turn_steps(authority, ref, payload))
+
+
+def check_api_turn_steps(authority, ref, payload):
+    """:func:`check_api_turn` as write steps: the session restore and the settings
+    read are state.db reads, and the admission drives / the claim pump resume their
+    generators on the owner loop — an inline read there is the #145999 stall class.
+    Publication and validation stay in the caller's resume (loop-owned)."""
     live = authority.sessions[ref.session_id]
     if live.source.platform == Platform.API_SERVER:
-        restore_api_session(authority, ref.session_id)
+        from gateway.session_api import restore_api_session_steps
+        yield from restore_api_session_steps(authority, ref.session_id)
     adapter = authority.runner._adapter_for_source(live.source)
     if adapter is None or getattr(adapter, 'gateway_runner', None) is not authority.runner:
         raise RuntimeStoreError('runtime_draining')
@@ -66,7 +83,9 @@ def check_api_turn(authority, ref, payload):
             raise RuntimeStoreError('invalid_params')
         if set(data['settings']) - set(_SETTING_KEYS):
             raise RuntimeStoreError('invalid_params')
-    settings = payload.get('api_turn_v1', {}).get('settings') or api_settings(authority, ref)
+    settings = payload.get('api_turn_v1', {}).get('settings')
+    if not settings:
+        settings = yield partial(api_settings, authority, ref)
     check_api_settings(adapter, settings)
     return adapter
 
@@ -126,9 +145,115 @@ def admit_api_turn(adapter, **kwargs):
     return run_steps(admit_api_steps(adapter, **kwargs))
 
 
+# --- The turn-admission semaphore (hermes-gil E3) -----------------------------------------
+# One process, one GIL: the authority turn pipelines' Python work shares it with the API loop,
+# and enough overlapping CPU-bound admissions starve /api/status — the residual stall class
+# once the on-loop storage reads are gone (E1's off-loop conversion). ``admit_api_turn_async``
+# below is the admission this semaphore bounds: ``run_api_turn`` holds one permit from the
+# admission through its observation, so at most ``gateway.turn_pipeline_bound`` (default 4,
+# ``semaphore_default_bound``) turn pipelines are in flight per gateway; the excess queue here
+# at the admission door in arrival order and drain as pipelines complete. No starvation: every
+# queued admission completes, and the release log line below proves it.
+
+_TURN_PIPELINE_LOG = logging.getLogger(__name__)
+
+
+class TurnPipelineSemaphore:
+    """``asyncio.Semaphore`` with the admission-queue depth observable: the depth is logged at
+    the door (``queue-depth logged``) and the repro harness samples it for its drain ledger."""
+
+    def __init__(self, bound: int):
+        self.bound = bound
+        self._semaphore = asyncio.Semaphore(bound)
+        self.waiting = 0  # admissions queued at the door
+
+    async def acquire(self) -> float:
+        """Take a permit; returns the seconds spent queued (0.0 when it passed immediately)."""
+        waited = 0.0
+        if self._semaphore.locked():
+            self.waiting += 1
+            _TURN_PIPELINE_LOG.info(
+                'turn-pipeline admission queueing at the bound (bound=%d, queue depth now %d)',
+                self.bound, self.waiting)
+            started = time.monotonic()
+            try:
+                await self._semaphore.acquire()
+            finally:
+                waited = time.monotonic() - started
+                self.waiting -= 1
+        else:
+            await self._semaphore.acquire()
+        return waited
+
+    def release(self):
+        self._semaphore.release()
+
+
+_turn_pipeline_semaphores = weakref.WeakKeyDictionary()
+# Runners that can neither carry the semaphore attribute nor be weakly referenced (a test
+# double frozen behind slots): keyed by identity, reaped by the next bound change. Production
+# runners are plain classes and never reach this table.
+_turn_pipeline_semaphores_by_id: dict = {}
+
+
+def turn_pipeline_bound(runner) -> int:
+    """The per-gateway concurrent-turn-pipeline bound: ``HERMES_TURN_PIPELINE_BOUND`` wins
+    (0 disables it — the repro harness's RED run), else the runner's configured
+    ``gateway.turn_pipeline_bound`` (default 4, ``semaphore_default_bound``)."""
+    raw = os.environ.get('HERMES_TURN_PIPELINE_BOUND')
+    if raw is not None and raw.strip():
+        try:
+            return int(raw)
+        except ValueError:
+            _TURN_PIPELINE_LOG.warning('Ignoring unparsable HERMES_TURN_PIPELINE_BOUND=%r', raw)
+    config = getattr(runner, 'config', None)
+    bound = getattr(config, 'turn_pipeline_bound', None)
+    return bound if isinstance(bound, int) and bound >= 0 else 4
+
+
+def turn_pipeline_semaphore(adapter) -> Optional[TurnPipelineSemaphore]:
+    """The adapter's gateway turn-admission semaphore, or ``None`` when the bound is off (<= 0).
+
+    The semaphore lives on the runner (one per gateway; it dies with it). Runners that cannot
+    carry attributes fall back to a weak registry, and runners that are also unreferenceable
+    weakly (test doubles) to the identity table — never to a fresh semaphore, which would
+    quietly unbound the pipeline.
+    """
+    runner = getattr(adapter, 'gateway_runner', None)
+    if runner is None:
+        return None
+    bound = turn_pipeline_bound(runner)
+    if bound <= 0:
+        return None
+    semaphore = getattr(runner, '_turn_pipeline_admission_semaphore', None)
+    if semaphore is not None and semaphore.bound == bound:
+        return semaphore
+    semaphore = TurnPipelineSemaphore(bound)
+    try:
+        runner._turn_pipeline_admission_semaphore = semaphore
+        return semaphore
+    except AttributeError:
+        pass
+    try:
+        cached = _turn_pipeline_semaphores.get(runner)
+        if cached is not None and cached.bound == bound:
+            return cached
+        _turn_pipeline_semaphores[runner] = semaphore
+        return semaphore
+    except TypeError:
+        pass
+    cached = _turn_pipeline_semaphores_by_id.get(id(runner))
+    if cached is not None and cached.bound == bound:
+        return cached
+    _turn_pipeline_semaphores_by_id[id(runner)] = semaphore
+    return semaphore
+
+
 async def admit_api_turn_async(adapter, steps=None, **kwargs):
     """``admit_api_turn`` (or *steps*, a generator ending in ``admit_api_steps``) with every SQLite
-    write off the owner loop, in admission order."""
+    write off the owner loop, in admission order. This is the admission the turn-admission
+    semaphore bounds: ``run_api_turn`` holds one permit across it and the observation, so at
+    most ``gateway.turn_pipeline_bound`` authority turn pipelines run concurrently per gateway."""
     from gateway.session_authorities import require_active_authority
     authority = require_active_authority(adapter.gateway_runner)
     return await run_steps_off_loop(authority, steps or admit_api_steps(adapter, **kwargs), orphaned=schedule_orphan)
@@ -149,10 +274,12 @@ def admit_api_steps(adapter, **kwargs):
     declared_key = kwargs.get('gateway_session_key') if kwargs.get('bind_declared_conversation') else None
     if declared_key:
         from gateway.session_api import declared_api_session
-        sid = declared_api_session(authority.db, declared_key) or sid
+        # Yielded read: the admission drive runs this generator ON the owner loop, so
+        # every storage call between the writes is a step (the #145999 class otherwise).
+        sid = (yield partial(declared_api_session, authority.db, declared_key)) or sid
     # Every API door (chat header, runs session_id, /api/sessions/{id}/chat, Responses chain) may
     # name a compression continuation; the binding, FIFO and retry identity live on its root.
-    sid = authority.logical_owner(sid)
+    sid = yield partial(authority.logical_owner, sid)
     authority._require_admission_open()
     settings = {key: kwargs.get(key) for key in _SETTING_KEYS}
     # Route credentials remain in the server's configuration, never admission JSON.
@@ -174,7 +301,8 @@ def admit_api_steps(adapter, **kwargs):
         payload['api_turn_v1']['run_owner_scope'] = run_owner_scope
     # Refuse a foreign-surface target before committing any media for it (a refused
     # admission otherwise retains its image bytes under native-inputs/ forever).
-    existing = authority.db.get_session(sid)
+    # Yielded read: same off-loop discipline as the writes around it.
+    existing = yield partial(authority.db.get_session, sid)
     if existing is not None and existing['source'] not in ('api_server', 'bot_room'):
         raise RuntimeStoreError('permission_denied')
     if kwargs.get('turn_author') is not None:
@@ -216,15 +344,17 @@ def admit_api_steps(adapter, **kwargs):
 
 def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs):
     from hermes_state_terminal import retry_terminal_admission
-    row = retry_terminal_admission(authority.db, epoch=authority.epoch, principal_id='api',
-        session_id=sid, request_id=request_id, payload=payload)
+    # Yielded read: the terminal-admission replay check runs as a step like the writes
+    # that follow it (the drive otherwise executes it on the owner loop).
+    row = yield partial(retry_terminal_admission, authority.db, epoch=authority.epoch, principal_id='api',
+                        session_id=sid, request_id=request_id, payload=payload)
     if row is not None:
         check_api_settings(adapter, settings)
         from gateway.session_contract import SessionRef
         return authority, SessionRef(authority.profile_id, sid), row
     ref = yield from bind_api_steps(authority, sid, hosted_dispatch=kwargs.get("room_dispatch"), declared_key=declared_key,
                                     caller_key=kwargs.get('gateway_session_key'), walked_from=kwargs.get('walked_from'))
-    check_api_turn(authority, ref, payload)
+    yield from check_api_turn_steps(authority, ref, payload)
     row = yield partial(admit_session_input, authority.db, epoch=authority.epoch, principal_id='api',
                         session_id=sid, request_id=request_id, payload=payload,
                         _authorize_write=authority._admission_gate(partial(
@@ -313,28 +443,45 @@ def recover_authority_api_turns(adapter, authority):
 
 
 async def run_api_turn(adapter, *, approval_notify_callback=None, approval_session_key=None, **kwargs):
-    admitted = await admit_api_turn_async(adapter, **kwargs)
-    if approval_notify_callback is None or not approval_session_key:
-        return await observe_api_turn(admitted, **kwargs)
-    # A streaming surface advertises its own run id (``chatcmpl-*`` / ``run_*``): bind it to this
-    # exact admission so ``/v1/runs/{id}/approval`` answers the shared, generation-fenced prompt,
-    # and hand that prompt to the stream's notifier in the event shape it already emits.
-    aliases = adapter._run_admission_aliases
-    aliases[approval_session_key] = admitted[2]['admission_id']
-
-    def sink(event_type, prompt):
-        if event_type == 'approval.request':
-            choices = prompt.get('choices') or ()
-            approval_notify_callback({
-                **{k: v for k, v in prompt.items() if k not in ('kind', 'prompt_id', 'choices')},
-                'request_id': prompt['prompt_id'], 'allow_session': 'session' in choices,
-                'allow_permanent': 'always' in choices})
+    """The authority turn pipeline: this admission's permit is taken at the turn-admission
+    semaphore (see the E3 block at ``admit_api_turn_async`` above) and held through the
+    observation, so the pipeline — admission to settled turn — counts against the gateway's
+    ``turn_pipeline_bound``; the queued excess drains in arrival order, each completion logged."""
+    semaphore = turn_pipeline_semaphore(adapter)
+    pipeline_started = time.monotonic()
+    waited = (await semaphore.acquire()) if semaphore is not None else 0.0
     try:
-        with observe_api_controls(admitted, sink):
+        admitted = await admit_api_turn_async(adapter, **kwargs)
+        if approval_notify_callback is None or not approval_session_key:
             return await observe_api_turn(admitted, **kwargs)
+        # A streaming surface advertises its own run id (``chatcmpl-*`` / ``run_*``): bind it to this
+        # exact admission so ``/v1/runs/{id}/approval`` answers the shared, generation-fenced prompt,
+        # and hand that prompt to the stream's notifier in the event shape it already emits.
+        aliases = adapter._run_admission_aliases
+        aliases[approval_session_key] = admitted[2]['admission_id']
+
+        def sink(event_type, prompt):
+            if event_type == 'approval.request':
+                choices = prompt.get('choices') or ()
+                approval_notify_callback({
+                    **{k: v for k, v in prompt.items() if k not in ('kind', 'prompt_id', 'choices')},
+                    'request_id': prompt['prompt_id'], 'allow_session': 'session' in choices,
+                    'allow_permanent': 'always' in choices})
+        try:
+            with observe_api_controls(admitted, sink):
+                return await observe_api_turn(admitted, **kwargs)
+        finally:
+            if aliases.get(approval_session_key) == admitted[2]['admission_id']:
+                aliases.pop(approval_session_key, None)
     finally:
-        if aliases.get(approval_session_key) == admitted[2]['admission_id']:
-            aliases.pop(approval_session_key)
+        if semaphore is not None:
+            semaphore.release()
+            if waited > 0.0:
+                # The starvation-freedom proof: a queued admission completed, and this line says so.
+                _TURN_PIPELINE_LOG.info(
+                    'queued turn admission completed: %.3fs at the door + %.3fs in the pipeline '
+                    '(bound=%d, queue depth now %d)', waited, time.monotonic() - pipeline_started,
+                    semaphore.bound, semaphore.waiting)
 
 
 async def observe_api_turn(admitted, **kwargs):
@@ -342,12 +489,14 @@ async def observe_api_turn(admitted, **kwargs):
     from hermes_state_runtime import get_session_admission
     # The admission-time snapshot is stale once a drain already running ahead claims and settles
     # (or a stop cancels) the row; a waiter registered after that is never resolved. The current
-    # row decides, read with no suspension before the waiter is registered.
-    status = (get_session_admission(authority.db, admission_id=row['admission_id']) or row)['status']
+    # row decides, read with no suspension before the waiter is registered — OFF the loop: this
+    # coroutine runs on the owner loop, and a state.db read there is the #145999 stall class.
+    status = (await asyncio.to_thread(
+        get_session_admission, authority.db, admission_id=row['admission_id']) or row)['status']
     if status == 'unknown':
         raise RuntimeStoreError('unknown_execution')
     if status == 'terminal':
-        result, usage = _settled_api_result(authority, row['admission_id'])
+        result, usage = await _settled_api_result(authority, row['admission_id'])
         callback = kwargs.get('stream_delta_callback')
         if callback:
             callback(result.get('final_response') or '')
@@ -364,13 +513,14 @@ async def observe_api_turn(admitted, **kwargs):
     registered = observers.setdefault(row['admission_id'], [])
     registered.append(observer)
     try:
-        authority._publish_pending(ref)
+        await authority._publish_pending(ref)
         authority._schedule(ref)
         await asyncio.shield(waiter)
     except RuntimeStoreError as exc:
         # Retirement releases every observer with runtime_draining, the same reason a refused
         # request gets. This one's input is admitted: say so while the row is still queued.
-        current = get_session_admission(authority.db, admission_id=row['admission_id']) or {}
+        current = await asyncio.to_thread(
+            get_session_admission, authority.db, admission_id=row['admission_id']) or {}
         if exc.reason == 'runtime_draining' and current.get('status') == 'queued':
             raise AdmissionQueued() from exc
         raise
@@ -380,14 +530,17 @@ async def observe_api_turn(admitted, **kwargs):
         registered.remove(observer)
         if not registered:
             observers.pop(row['admission_id'], None)
-    return _settled_api_result(authority, row['admission_id'])
+    return await _settled_api_result(authority, row['admission_id'])
 
 
-def _settled_api_result(authority, admission_id):
-    saved = admission_result(authority.db, admission_id)
+async def _settled_api_result(authority, admission_id):
+    """A settled turn's stored result, read off the owner loop (this runs in the
+    observer's async frame on that loop; the reads are the #145999 class)."""
+    saved = await asyncio.to_thread(admission_result, authority.db, admission_id)
     if saved is None:
         from hermes_state_runtime import get_session_admission
-        current = get_session_admission(authority.db, admission_id=admission_id)
+        current = await asyncio.to_thread(
+            get_session_admission, authority.db, admission_id=admission_id)
         if current['outcome'] == 'cancelled':
             return {'final_response': '', 'interrupted': True, 'completed': False}, {}
         raise RuntimeStoreError('unknown_execution')
@@ -435,9 +588,19 @@ def observe_api_controls(admitted, sink):
 
 
 def prepare_api_execution(authority, ref, payload):
-    adapter = check_api_turn(authority, ref, payload)
+    """Sync door: drives :func:`prepare_api_execution_steps` inline (tests, cold
+    callers). The drain runs the steps through ``run_steps_in_workers`` so the
+    state.db reads leave the owner loop (#145999)."""
+    return run_steps(prepare_api_execution_steps(authority, ref, payload))
+
+
+def prepare_api_execution_steps(authority, ref, payload):
+    adapter = yield from check_api_turn_steps(authority, ref, payload)
     data = payload.get('api_turn_v1')
-    settings = data['settings'] if data else api_settings(authority, ref)
+    if data:
+        settings = data['settings']
+    else:
+        settings = yield partial(api_settings, authority, ref)
     content = payload['text']
     if data and isinstance(content, list):
         from gateway.session_api_media import restore_api_images

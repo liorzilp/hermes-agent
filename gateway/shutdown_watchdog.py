@@ -12,15 +12,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import faulthandler
+import itertools
 import json
 import logging
+import math
 import os
+import sqlite3
 import sys
 import threading
 import time
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Union
 
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
 from hermes_constants import get_hermes_home, get_process_hermes_home
@@ -43,6 +46,18 @@ DEFAULT_LOOP_WATCHDOG_TIMEOUT_S = 10.0
 DEFAULT_LOOP_WATCHDOG_MAX_STRIKES = 3
 _HEARTBEAT_RELATIVE = ("state", "gateway.heartbeat")
 _WATCHDOG_DUMP_RELATIVE = ("logs", "gateway-shutdown-watchdog.log")
+
+# Loop-lag diagnostic (hermes-gil epic E2-loop-lag-watchdog, committed spec 04fbd853…). The law
+# values (heartbeat_period_ms=250, lag_dump_threshold_ms=1000) live only in the spec's
+# law_parameters; these defaults ARE those values. A schedule-vs-run heartbeat runs on the loop's
+# cadence and a lag above the dump threshold writes a named-thread dump under logs/loop-lag/ plus
+# one lag_dump_records row — log + dump, NO process exit. Unlike the liveness watchdog above,
+# this one diagnoses and keeps running: a transient stall must leave its stacks behind, not a
+# supervised restart. The in-code knobs stay law-shaped (period/threshold are not runtime-tunable
+# config; moving them off the law values would surface as V12 finding rows on the evidence query).
+DEFAULT_LOOP_LAG_HEARTBEAT_PERIOD_MS = 250.0
+DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS = 1000.0
+_LOOP_LAG_DUMP_RELATIVE = ("logs", "loop-lag")
 
 
 def _coerce_float(value: Any, default: float, floor: float = 0.0) -> float:
@@ -401,3 +416,253 @@ async def loop_heartbeat_forever(
             if tick_socket_path is not None:
                 with contextlib.suppress(Exception):
                     tick_socket_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Loop-lag diagnostic watcher (hermes-gil E2: M3-lag-watchdog-law + M4-lag-watchdog-engine)
+# ---------------------------------------------------------------------------
+
+#: Exact committed-spec DDL bytes (spec 04fbd853…, ``module_ddl.lag_dump_records``). The row-level
+#: CHECKs ARE the law's red case (spec proof refusals R1–R4): a sub-threshold lag, an unnamed
+#: thread, an invalid-JSON payload or a process exit are refused by the schema itself. The evidence
+#: seed script asserts these bytes byte-equal against the committed spec artifact before trusting
+#: any DB built from them. Executed verbatim (never "IF NOT EXISTS") so ``sqlite_master.sql``
+#: stays byte-equal to the spec DDL; re-creating an existing table is the accepted "already
+#: exists" no-op.
+LAG_DUMP_RECORDS_DDL = """CREATE TABLE lag_dump_records (
+  dump_id TEXT PRIMARY KEY,
+  lag_ms INTEGER NOT NULL,
+  lag_threshold_ms INTEGER NOT NULL CHECK (lag_threshold_ms > 0),
+  named_thread TEXT NOT NULL CHECK (length(named_thread) > 0),
+  window_start TEXT NOT NULL CHECK (julianday(window_start) IS NOT NULL),
+  dump_payload_json TEXT NOT NULL CHECK (json_valid(dump_payload_json)),
+  process_exited INTEGER NOT NULL CHECK (process_exited = 0),
+  CHECK (lag_ms > lag_threshold_ms)
+);"""
+
+_LOOP_LAG_DUMP_SEQ = itertools.count(1)
+
+
+def _as_int_ms(value: Any) -> int:
+    """Milliseconds as an INTEGER (SQLite INTEGER column), ceiling-rounded so a float just above
+    the threshold can never round DOWN into the schema's ``lag_ms > lag_threshold_ms`` refusal."""
+    return math.ceil(float(value))
+
+
+def get_loop_lag_dump_dir(home: Optional[Path] = None) -> Path:
+    """``<HERMES_HOME>/logs/loop-lag/`` — the law's named-thread dump sink for the lag diagnostic."""
+    return _home(home).joinpath(*_LOOP_LAG_DUMP_RELATIVE)
+
+
+def _loop_lag_dump_id() -> str:
+    return (f"loop-lag-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}"
+            f"-pid{os.getpid()}-{next(_LOOP_LAG_DUMP_SEQ)}")
+
+
+def _write_loop_lag_dump(dump_dir: Path, header: dict[str, Any]) -> Path:
+    """Best-effort named-thread dump under the loop-lag sink: a JSON header naming the blocked
+    loop thread and the law values, then an all-thread faulthandler stack dump (the blocked
+    thread's frames are the diagnostic payload). Mirrors ``_write_watchdog_dump``'s file format so
+    stack-dump readers parse both; never raises past the caller's own suppression."""
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    path = dump_dir / f"loop-lag-{ts}-pid{os.getpid()}-{next(_LOOP_LAG_DUMP_SEQ)}.log"
+    with contextlib.suppress(OSError):  # unwritable dir: skip only the file copy
+        dump_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(Exception), open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(header, default=str) + "\n--- faulthandler dump (all threads) ---\n")
+        fh.flush()
+        try:
+            faulthandler.dump_traceback(file=fh, all_threads=True)
+        except Exception:
+            fh.write("(faulthandler.dump_traceback failed)\n")
+        fh.write("--- end dump ---\n")
+        fh.flush()
+    return path
+
+
+def record_loop_lag_dump(
+    record_path: Union[str, Path, sqlite3.Connection], *, lag_ms: float,
+    lag_threshold_ms: float, named_thread: str, window_start: Union[str, datetime],
+    dump_payload: Union[str, dict[str, Any], list], dump_id: Optional[str] = None,
+    process_exited: int = 0,
+) -> str:
+    """M4 op ``record_loop_lag_dump`` — write exactly one ``lag_dump_records`` row (spec DDL).
+
+    Fail-closed refusals in the spec's own order: a lag at or below the threshold (refusal R1's
+    clause), an empty ``named_thread`` (R2), an invalid-JSON payload (R3), ``process_exited != 0``
+    (R4). A dump recorded while the ``lag_dump_threshold_ms`` law parameter row is absent from the
+    target DB is NOT refused here — the spec's fail-closed arm for a missing law row is the V12
+    finding-row query, not a write refusal. Returns the ``dump_id`` written; raises ``ValueError``
+    on every refusal and ``sqlite3.IntegrityError`` if the schema itself rejects the row.
+    """
+    threshold = _as_int_ms(lag_threshold_ms)
+    if threshold <= 0:
+        raise ValueError(f"lag_threshold_ms must be > 0 (got {lag_threshold_ms!r})")
+    lag = _as_int_ms(lag_ms)
+    if lag <= threshold:
+        raise ValueError(f"lag_ms {lag} <= lag_threshold_ms {threshold}: sub-threshold lag refused")
+    if not isinstance(named_thread, str) or not named_thread:
+        raise ValueError("named_thread must be a non-empty string: unnamed thread refused")
+    if isinstance(dump_payload, str):
+        try:
+            json.loads(dump_payload)
+        except ValueError as exc:
+            raise ValueError(f"dump_payload is not valid JSON: {exc}") from exc
+        payload_json = dump_payload
+    else:
+        payload_json = json.dumps(dump_payload, default=str)
+    if int(process_exited) != 0:
+        raise ValueError(f"process_exited must be 0 (got {process_exited!r}): the lag watcher never exits")
+    if isinstance(window_start, datetime):
+        window_start = window_start.isoformat()
+    if not isinstance(window_start, str) or not window_start:
+        raise ValueError("window_start must be a non-empty ISO-8601 timestamp")
+    dump_id = dump_id if dump_id is not None else _loop_lag_dump_id()
+    if not isinstance(dump_id, str) or not dump_id:
+        raise ValueError("dump_id must be a non-empty string")
+
+    owns_conn = not isinstance(record_path, sqlite3.Connection)
+    conn = sqlite3.connect(str(record_path), timeout=5.0) if owns_conn else record_path
+    try:
+        try:  # exact spec bytes first (sqlite_master.sql stays byte-equal to the spec DDL)
+            conn.execute(LAG_DUMP_RECORDS_DDL)
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            if "already exists" not in str(exc):
+                raise
+        if not conn.execute("SELECT julianday(?) IS NOT NULL", (window_start,)).fetchone()[0]:
+            raise ValueError(f"window_start {window_start!r} is not julianday-parseable: refused")
+        conn.execute(
+            "INSERT INTO lag_dump_records (dump_id, lag_ms, lag_threshold_ms, named_thread, "
+            "window_start, dump_payload_json, process_exited) VALUES (?, ?, ?, ?, ?, ?, 0)",
+            (dump_id, lag, threshold, named_thread, window_start, payload_json))
+        conn.commit()
+    finally:
+        if owns_conn:
+            conn.close()
+    return dump_id
+
+
+class _LoopLagWatchdogHandle:
+    """Cancelable owner of the loop-lag diagnostic thread plus its in-memory probe/dump records
+    (the probe deltas are the law's observable heartbeat; T2 asserts them)."""
+
+    def __init__(self, stop_event: threading.Event, thread: threading.Thread, state: dict[str, Any]):
+        self._state = state
+        self.stop, self.join, self.is_alive = stop_event.set, thread.join, thread.is_alive
+
+    def probe_records(self) -> tuple[dict[str, Any], ...]:
+        """Snapshot of every completed schedule-vs-run probe: the scheduled wall time, the
+        measured ``delta_ms`` (schedule → run) and whether that probe fired a lag dump."""
+        with self._state["lock"]:
+            return tuple(self._state["probes"])
+
+    def dump_records(self) -> tuple[dict[str, Any], ...]:
+        """Snapshot of every fired lag dump (payload + written ``dump_id``)."""
+        with self._state["lock"]:
+            return tuple(self._state["dumps"])
+
+    def heartbeat_deltas_ms(self) -> tuple[float, ...]:
+        """``delta_ms`` per completed probe — the law's heartbeat deltas; outside a deliberate
+        block these stay ``<= heartbeat_period_ms``."""
+        return tuple(p["delta_ms"] for p in self.probe_records())
+
+
+def start_loop_lag_watchdog(
+    loop: asyncio.AbstractEventLoop, *,
+    heartbeat_period_ms: float = DEFAULT_LOOP_LAG_HEARTBEAT_PERIOD_MS,
+    lag_dump_threshold_ms: float = DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS,
+    home: Optional[Path] = None, dump_dir: Optional[Path] = None,
+    record_path: Optional[Union[str, Path, sqlite3.Connection]] = None,
+    probe_poll_s: float = 0.05, name: str = "gateway-loop-lag-watchdog",
+) -> Optional[_LoopLagWatchdogHandle]:
+    """Start the M3 loop-lag diagnostic watcher on an OS thread beside the loop.
+
+    Schedule-vs-run heartbeat: every ``heartbeat_period_ms`` a probe callback is scheduled on the
+    loop (``call_soon_threadsafe``) and the watcher measures scheduled→run. Outside a stall the
+    delta stays well under the period; a delta crossing ``lag_dump_threshold_ms`` writes a
+    named-thread dump under ``<HERMES_HOME>/logs/loop-lag/`` plus one ``lag_dump_records`` row at
+    ``record_path`` (when given) — log + dump, and the process NEVER exits on it. The dump fires
+    while the block is live (the blocked thread's stacks are the payload), at most once per
+    pending probe, so a single stall records exactly one row. Arm from the loop thread: the
+    blocked-thread name is captured at arm time and refined by every probe that runs.
+    """
+    period_ms = _coerce_float(heartbeat_period_ms, DEFAULT_LOOP_LAG_HEARTBEAT_PERIOD_MS, floor=1.0)
+    threshold_ms = _coerce_float(lag_dump_threshold_ms, DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS, floor=1.0)
+    poll_s = _coerce_float(probe_poll_s, 0.05, floor=0.005)
+    stop_event = threading.Event()
+    state: dict[str, Any] = {"lock": threading.Lock(), "probes": [], "dumps": [],
+                             "loop_thread_name": threading.current_thread().name}
+    dump_root = dump_dir if dump_dir is not None else get_loop_lag_dump_dir(home)
+
+    def _probe(ran: dict[str, Any]) -> None:  # ON the loop thread: its dispatch IS the measurement
+        ran["thread_name"] = threading.current_thread().name
+        ran["ran_at"] = time.monotonic()
+        ran["done"].set()
+
+    def _fire(scheduled_wall: str, elapsed_s: float) -> None:
+        named = state["loop_thread_name"]
+        lag = _as_int_ms(elapsed_s * 1000.0)  # crossed the threshold already: strictly above it
+        payload = {"event": "loop_lag_dump", "pid": os.getpid(), "named_thread": named,
+                   "lag_ms": lag, "lag_threshold_ms": _as_int_ms(threshold_ms),
+                   "heartbeat_period_ms": period_ms, "probe": "schedule-vs-run",
+                   "window_start": scheduled_wall, "fired_at": datetime.now(UTC).isoformat(),
+                   "process_exited": 0}
+        try:
+            payload["dump_file"] = str(_write_loop_lag_dump(dump_root, payload))
+        except Exception:
+            logger.debug("Loop-lag dump file write failed", exc_info=True)
+        with contextlib.suppress(Exception):  # the law's "log + dump, no process exit"
+            logger.warning("Gateway loop lag %d ms > %d ms threshold on thread %r — dumped "
+                           "all-thread stacks under %s; continuing (no process exit).",
+                           lag, _as_int_ms(threshold_ms), named, dump_root)
+        dump_id = None
+        if record_path is not None:
+            try:
+                dump_id = record_loop_lag_dump(
+                    record_path, lag_ms=lag, lag_threshold_ms=_as_int_ms(threshold_ms),
+                    named_thread=named, window_start=scheduled_wall, dump_payload=payload)
+            except Exception:
+                logger.error("Gateway loop-lag dump row refused at %s", record_path, exc_info=True)
+        with state["lock"]:
+            state["dumps"].append({**payload, "dump_id": dump_id})
+
+    def _watchdog() -> None:
+        period_s, threshold_s = period_ms / 1000.0, threshold_ms / 1000.0
+        while not stop_event.wait(timeout=period_s):
+            scheduled_mono = time.monotonic()
+            scheduled_wall = datetime.now(UTC).isoformat()
+            ran: dict[str, Any] = {"done": threading.Event()}
+            try:
+                loop.call_soon_threadsafe(_probe, ran)
+            except RuntimeError:  # loop closed for good: nothing left to diagnose
+                return
+            except Exception:
+                logger.debug("Failed to schedule loop-lag probe", exc_info=True)
+                return
+            dumped = False
+            while not ran["done"].wait(timeout=poll_s):  # chunked wait: a stop() mid-block is honoured
+                if stop_event.is_set():
+                    return
+                elapsed = time.monotonic() - scheduled_mono
+                if not dumped and elapsed > threshold_s:  # fire while the block is LIVE
+                    dumped = True
+                    with contextlib.suppress(Exception):
+                        _fire(scheduled_wall, elapsed)
+            if stop_event.is_set():
+                return
+            with state["lock"]:  # probes refine the loop-thread name (arm-time capture is the fallback)
+                if "thread_name" in ran:
+                    state["loop_thread_name"] = ran["thread_name"]
+                state["probes"].append(
+                    {"scheduled_at": scheduled_wall,
+                     "delta_ms": (ran["ran_at"] - scheduled_mono) * 1000.0,
+                     "lag_dump_fired": dumped})
+
+    thread = threading.Thread(target=_watchdog, daemon=True, name=name)
+    try:
+        thread.start()
+    except Exception:
+        logger.debug("Failed to start gateway loop lag watchdog", exc_info=True)
+        return None
+    return _LoopLagWatchdogHandle(stop_event, thread, state)
