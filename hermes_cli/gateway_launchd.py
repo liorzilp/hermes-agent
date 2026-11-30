@@ -399,6 +399,15 @@ def generate_launchd_plist() -> str:
     from hermes_cli.gateway_bundled_env import launchd_bundled_env_xml
     bundled_env_xml = launchd_bundled_env_xml(_gw().get_launchd_plist_path())  # #85357
 
+    # The gateway slot's explicit profile identity, for gateway-spawned tool children that
+    # pin the (HERMES_HOME, HERMES_PROFILE) pair (e.g. MCP server launch authentication):
+    # a named slot pins HERMES_HOME to the profile dir (the dir's name IS the profile);
+    # the root home's bare invocation is the root profile — named "default" for pair
+    # consumers (see hermes_cli.main._under_gateway_supervisor for the same doctrine).
+    _home_path = Path(hermes_home)
+    hermes_profile = _home_path.name if _home_path.parent.name == "profiles" else "default"
+
+
     # Persist the configured RLIMIT_NOFILE floor: launchd defaults to soft 256, and every plist
     # rewrite would otherwise strip a manual limit and reintroduce EMFILE crashes.
     nofile_block = ""
@@ -439,7 +448,9 @@ def generate_launchd_plist() -> str:
         <key>HERMES_HOME</key>
         <string>{hermes_home}</string>
         <key>HERMES_SUPERVISED_CHILD</key>
-        <string>1</string>{bundled_env_xml}
+        <string>1</string>
+        <key>HERMES_PROFILE</key>
+        <string>{hermes_profile}</string>{bundled_env_xml}
     </dict>
 
     <key>LimitLoadToSessionType</key>
