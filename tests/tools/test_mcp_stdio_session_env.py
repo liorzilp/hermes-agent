@@ -77,6 +77,33 @@ def test_no_marker_context_stays_fail_closed():
     assert partial["OTHER"] == "x-${UNRELATED}"   # a ref the session env lacks keeps its placeholder
 
 
+def test_mixed_context_var_member_keeps_its_resolution_under_the_marker(monkeypatch):
+    """A member MIXING a Cursor context var with the session ref — ``${workspaceFolder}/mcp-
+    ${HERMES_SESSION_SOURCE}`` — re-renders with BOTH resolved when a session marker rides:
+    after a session-env miss the re-render falls back to the context-var resolvers (mirroring
+    ``_interpolate_env_vars._replace``), so a session-marked spawn can never un-resolve a
+    context var the base render had resolved (t_c026d4f8, the t_d34b69b2 round-1 caveat).  The
+    markerless path is unchanged: the context var stays resolved by the base render and only
+    the env ref keeps its literal placeholder."""
+    from tools import mcp_tool_config
+    from tools.mcp_tool_config import _build_safe_env, _interpolate_env_vars
+
+    monkeypatch.setattr(mcp_tool_config, "_workspace_folder", lambda: "/ws/adp")
+
+    rendered = _interpolate_env_vars(
+        {"MIXED": "${workspaceFolder}/mcp-${HERMES_SESSION_SOURCE}"})
+    # The base render resolved the context var; only the session ref missed.
+    assert rendered["MIXED"] == "/ws/adp/mcp-${HERMES_SESSION_SOURCE}"
+    assert rendered["MIXED"].missed and not rendered["MIXED"].unset_ref
+
+    with patch.dict("os.environ", PARENT, clear=True):
+        marker = _build_safe_env(dict(rendered), session_env={"HERMES_SESSION_SOURCE": "cli"})
+        markerless = _build_safe_env(dict(rendered))
+
+    assert marker["MIXED"] == "/ws/adp/mcp-cli"  # context var resolved AND marker substituted
+    assert markerless["MIXED"] == "/ws/adp/mcp-${HERMES_SESSION_SOURCE}"  # the historical fate
+
+
 def test_bound_but_empty_source_rides_as_the_empty_marker():
     """A session that bound an explicitly EMPTY source is a real snapshot: the marker rides as
     ``""`` (the child's closed kind→class table denies it — the fail-closed outcome for every

@@ -203,9 +203,13 @@ def _session_scoped_env_member(value, session_env: Optional[dict]):
     sources stays final, byte for byte.  The re-render resolves from the entry's ORIGINAL
     template (the config dict is never touched: entry bytes stay unchanged, identity
     fingerprints stable), per spawn, so ``ADPWA_SESSION_KIND: ${HERMES_SESSION_SOURCE}`` rides
-    the session that triggered the spawn.  Refs the session env does not carry keep their
-    placeholder; a member that was one whole unset ref stays ``unset_ref`` (dropped) — the
-    fail-closed behavior is untouched when no session marker rides."""
+    the session that triggered the spawn.  Refs the session env does not carry fall back to the
+    Cursor context-var resolvers (``_CONTEXT_VAR_RESOLVERS``, mirroring ``_interpolate_env_vars.
+    _replace``) so a re-render from template can never un-resolve a context var the base render
+    had resolved — a member mixing ``${workspaceFolder}`` with the session ref keeps its resolved
+    workspace root, not a literal placeholder; only then does a ref keep its placeholder.  A
+    member that was one whole unset ref stays ``unset_ref`` (dropped) — the fail-closed behavior
+    is untouched when no session marker rides."""
     if not session_env:
         return value
     template = getattr(value, "template", None)
@@ -214,7 +218,10 @@ def _session_scoped_env_member(value, session_env: Optional[dict]):
 
     def _sub(m):
         resolved = session_env.get(_env_ref_name(m.group(1)))
-        return resolved if resolved is not None else m.group(0)
+        if resolved is not None:
+            return resolved
+        resolver = _CONTEXT_VAR_RESOLVERS.get(m.group(1).strip())
+        return resolver() if resolver is not None else m.group(0)
 
     text = _ENV_VAR_PATTERN.sub(_sub, template)
     remaining = [m.group(0) for m in _ENV_VAR_PATTERN.finditer(text)]
