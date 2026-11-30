@@ -331,7 +331,13 @@ def _check_circuit_breaker(server_name: str) -> Optional[str]:
 def _acquire_call_server(server_name: str, tool_timeout: float):
     """``(server, None)`` when a call may be dispatched, else ``(None, error)``. No session: a
     reconnect may be completing, so wait briefly before a breaker strike; still down -> ask the
-    server task to rebuild (probing a dead transport would re-arm the breaker forever)."""
+    server task to rebuild (probing a dead transport would re-arm the breaker forever).
+
+    A PARKED-but-enabled server routes through the parked surface's session-scoped wake
+    (t_623aba9b): the first caller pays the entry's warm-up (``connect_timeout + 30``), later
+    callers join the in-flight wake, and the verdict names the park reason and the child's
+    stderr tail instead of the generic "give it a few seconds" (dishonest for a slow-warm
+    server whose readiness legitimately outlives the tool timeout)."""
     from tools import mcp_tool_discovery as _discovery  # lazy: discovery -> registration -> handlers cycle
     not_connected = tool_error(f"MCP server '{server_name}' is not connected")
     from tools.mcp_liveness import unavailable_details
@@ -354,6 +360,15 @@ def _acquire_call_server(server_name: str, tool_timeout: float):
     wait = min(5.0, float(tool_timeout or 5.0))
     if server and (server.session or _loop._wait_for_server_session_ready(server, timeout=wait)):
         return server, None
+    if server is not None and getattr(server, "_park_reason", None) is not None and not server._shutdown_event.is_set():
+        # Parked (enabled): the session-scoped wake — one budgeted attempt with honest verdicts,
+        # breaker charges only on an actual refusal, none while a slow warm-up is still in flight.
+        from tools.mcp_tool_parked_surface import wake_parked_server
+
+        live, verdict = wake_parked_server(server, server_name, op_description=f"tool call to '{server_name}'")
+        if live is not None:
+            return live, None
+        return None, verdict or not_connected
     _core._bump_server_error(server_name)
     if server and _loop._signal_reconnect(server):
         return None, tool_error(f"MCP server '{server_name}' transport is down; reconnect requested. Do NOT retry this "

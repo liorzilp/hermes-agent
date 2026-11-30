@@ -288,6 +288,11 @@ class MCPServerTransportMixin:
         await self._discover_tools()
         self._ready.set()
         self._ever_connected = True
+        # The server serves again: its real tools are (being) registered, so the parked surface
+        # — the affordance and any optimistic cache listing — must stop riding (t_623aba9b).
+        from tools.mcp_tool_parked_surface import deregister_parked_surface as _drop_surface
+
+        _drop_surface(self)
         _core._reset_server_error(self.name)
         # Session is live again: clear any breaker state from a prior outage so the first call after
         # recovery isn't gated on a stale consecutive-failure count (#16788).

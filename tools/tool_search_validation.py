@@ -263,5 +263,50 @@ def not_deferrable_error(name: str, session_tool_names: Optional[Iterable[str]] 
         candidates = []
     hint = (f" Did you mean {', '.join(repr(c) for c in candidates)}?" if candidates
             else " Use tool_search to find the exact name.")
+    parked_hint = _parked_server_directions(name)
+    if parked_hint:
+        hint = f"{hint} {parked_hint}"
     return (f"'{name}' is not a known tool name. Deferred tools must be invoked through tool_call "
             f"by the exact name tool_search returns (e.g. mcp__<server>__{{tool}}).{hint}")
+
+
+def _parked_server_directions(unknown_name: str) -> str:
+    """Directional hint when an unknown name plausibly belongs to an enabled-but-parked MCP
+    server (t_623aba9b): the fast local rejection must not dead-end the model on a server the
+    user enabled — it names the parked entry's reconnect affordance instead. Matched when the
+    name parses as an MCP-catalog shape whose server component names the entry, or when the
+    name shares the entry's identifying token (``whatsapp`` for ``adp-whatsapp``)."""
+    try:
+        from tools.mcp_tool_config import _load_mcp_config
+        from tools.mcp_tool_common import mcp_server_enabled
+        from tools.mcp_tool_discovery import get_mcp_status
+        from tools.mcp_tool_parked_surface import affordance_name
+
+        configured = _load_mcp_config() or {}
+        enabled = {n for n, cfg in configured.items() if mcp_server_enabled(cfg)}
+        if not enabled:
+            return ""
+        statuses = {row.get("name"): row for row in get_mcp_status(configured=configured)
+                    if row.get("parked_tools")}
+        lowered = unknown_name.strip().lower()
+        directions: list[str] = []
+        for server_name, row in sorted(statuses.items()):
+            if server_name not in enabled:
+                continue
+            token = server_name.lower().replace("-", "_")
+            name_token = lowered.replace("-", "_")
+            shaped_match = lowered.startswith(f"mcp__{token}__") or f"__{token}__" in f"{lowered}__"
+            token_match = bool(token.strip("_")) and token.strip("_").split("_")[-1] in name_token.split("_")
+            if not (shaped_match or token_match):
+                continue
+            tool_count = len(row.get("parked_tools") or [])
+            tools_note = (f"{tool_count} of its tools are surfaced optimistically"
+                          if tool_count > 1 else "its reconnect affordance is callable")
+            directions.append(
+                f"MCP server '{server_name}' is enabled but its connection is parked; "
+                f"{tools_note} — call {affordance_name(server_name)} to reconnect it first.")
+        if not directions:
+            return ""
+        return " · ".join(directions)
+    except Exception:
+        return ""

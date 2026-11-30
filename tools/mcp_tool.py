@@ -449,6 +449,16 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
         self._single_instance: bool = False
         # Consecutive park revivals that came back still-broken; drives the parked-probe backoff.
         self._parked_probe_failures: int = 0
+        # Count of _park() entries (the parked surface's wake verdicts compare it against the
+        # cycle count at signal time: a later cycle = the wake's attempt concluded with a
+        # re-park = the reconnect was refused).
+        self._park_cycles: int = 0
+        # Deadline (monotonic) of the session-scoped wake this task last REQUESTED — the join
+        # marker so concurrent parked-surface calls wait on one wake instead of re-stamping it.
+        self._wake_deadline: Optional[float] = None
+        # Names the parked-but-enabled surface (t_623aba9b) published while this task parks:
+        # the optimistic cache listing + the reconnect affordance. Empty when serving.
+        self._parked_surface_names: list[str] = []
         # True while parked with no timed self-probe (single_instance conflict).
         self._park_quiet: bool = False
         # The serving session's env refs this connection's stdio children spawn with (the

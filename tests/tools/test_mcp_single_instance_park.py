@@ -62,6 +62,11 @@ def _rediscover(monkeypatch, name, task, config):
     discovery.register_mcp_servers({name: config})
     woke = task._reconnect_event.is_set()
     mcp_tool._servers.pop(name, None)
+    # The abandoned parked task keeps self-probing; its parked surface (the reconnect
+    # affordance, t_623aba9b) must not outlive this test's registry view of the server.
+    from tools.mcp_tool_parked_surface import deregister_parked_surface
+
+    deregister_parked_surface(task)
     return woke
 
 

@@ -192,11 +192,18 @@ class MCPServerRunMixin:
         probe, so the wait is TIMED (one self-probe per ``_next_park_probe_timeout``); an explicit
         ``_reconnect_event.set()`` wakes it immediately. ``quiet=True`` parks WITHOUT any timed
         self-probe — the failure is a provably unwinnable resource conflict (a duplicate instance
-        holds a single-writer resource), so only an explicit reconnect can revive it."""
+        holds a single-writer resource), so only an explicit reconnect can revive it.
+
+        While the ENTRY is enabled the park publishes the parked surface (t_623aba9b): the
+        optimistic cache listing plus the ``mcp__<server>__reconnect`` affordance, so sessions
+        keep an addressable handle for the server and a chat tool call can fire the
+        session-scoped reconnect this wait exists to receive."""
         self._was_parked = True
         self._park_reason = revival_reason
+        self._park_cycles += 1
         self._park_quiet = quiet
         self._deregister_tools()
+        self._register_parked_surface()
         self._reconnect_event.clear()
         paused = False
         while True:
@@ -217,6 +224,9 @@ class MCPServerRunMixin:
                     "MCP server '%s': parked entry is disabled or gone from mcp_servers; pausing the "
                     "self-probe until it is re-enabled", self.name)
                 paused = True
+                # A disabled/gone entry must stop advertising itself: drop the parked surface
+                # (affordance included) the moment the park notices the entry went away.
+                self._deregister_parked_surface()
                 continue
             # Nobody asked for this revival: a self-probe must never open a browser OAuth flow. The
             # OAuth provider runs inside THIS task (the SDK's auth flow sits in the transport), so a
@@ -267,6 +277,20 @@ class MCPServerRunMixin:
         if self._parked_probe_failures <= 0:
             return base
         return min(base * (2 ** self._parked_probe_failures), _core._PARKED_PROBE_BACKOFF_MAX)
+
+    def _register_parked_surface(self) -> None:
+        """Publish the parked-but-enabled surface (t_623aba9b) — see
+        :mod:`tools.mcp_tool_parked_surface`. Split out (and never raising) so a surface
+        failure cannot break the park loop; patchable like the other lifecycle helpers."""
+        from tools.mcp_tool_parked_surface import register_parked_surface
+
+        register_parked_surface(self)
+
+    def _deregister_parked_surface(self) -> None:
+        """Drop the parked surface (revival, shutdown, disable). Never raising."""
+        from tools.mcp_tool_parked_surface import deregister_parked_surface
+
+        deregister_parked_surface(self)
 
     async def _prepare_run(self, config: dict) -> bool:
         """Bind config, build sampling/elicitation handlers, validate HTTP. False when the server
@@ -349,50 +373,57 @@ class MCPServerRunMixin:
         """Long-lived: connecting -> connected -> (degraded -> parked -> revived)*. Unproven drops
         and transport errors charge a rapid-drop budget with jittered backoff; exhausting it (or
         a permanent error) parks via :meth:`_park` rather than exiting, so the server stays
-        revivable. Branch helpers return True to keep looping, False to exit."""
-        if not await self._prepare_run(config):
-            return
-        self._reconnect_retries = 0
-        budget = _RetryBudget()
-        rebuild = False
-        while True:
-            try:
-                if rebuild:
-                    # Under the owner's FRESH scope: the run task's copied one is the connect-time
-                    # snapshot, so a header rendered before the profile's secret source answered
-                    # would re-render to the same literal ${VAR} on every probe (#119092).
-                    from tools import mcp_tool_config as _config
-                    from tools.mcp_tool_discovery import _install_owner_secret_scope
-                    scope_token = await _install_owner_secret_scope()
-                    try:
-                        config = _config._require_rendered_remote(self.name, self._refresh_remote_config(config))
-                    finally:
-                        if scope_token is not None:
-                            from agent.secret_scope import reset_secret_scope
-                            reset_secret_scope(scope_token)
-                rebuild = True
-                self._auth_park = None
-                run_transport = self._run_http if self._is_http() else self._run_stdio
-                self._resolved_identity = None  # the transport publishes the inputs it connects with
-                if not await self._on_clean_return(await run_transport(config), budget):
-                    break
-            except asyncio.CancelledError:
-                # Not a connection failure: re-raise so shutdown()'s ``await self._task`` completes.
-                # Task was cancelled (shutdown, gateway restart, explicit task.cancel()). Don't treat this
-                # as a connection failure — CancelledError inherits from BaseException (not Exception) in
-                # Python 3.11+, so the broad ``except Exception`` below would NOT catch it; we'd silently
-                # exit the reconnect loop and the MCP server would stay dead until Hermes is fully
-                # restarted. See #9930.
-                self.session = None
-                raise
-            except Exception as exc:
-                self.session = None
-                if not await self._on_transport_error(exc, budget):
-                    break
-            finally:
-                self.session = None
-                # Stale PIDs must never fast-fail the NEXT transport's calls.
-                self._stdio_child_pids = set()
+        revivable. Branch helpers return True to keep looping, False to exit.
+
+        The parked surface (t_623aba9b) is torn down on EVERY exit of this loop — a clean serve,
+        a shutdown-park exit, a cancellation — so no path (including tests that mock the
+        transport) can leave the reconnect affordance registered for a dead task."""
+        try:
+            if not await self._prepare_run(config):
+                return
+            self._reconnect_retries = 0
+            budget = _RetryBudget()
+            rebuild = False
+            while True:
+                try:
+                    if rebuild:
+                        # Under the owner's FRESH scope: the run task's copied one is the connect-time
+                        # snapshot, so a header rendered before the profile's secret source answered
+                        # would re-render to the same literal ${VAR} on every probe (#119092).
+                        from tools import mcp_tool_config as _config
+                        from tools.mcp_tool_discovery import _install_owner_secret_scope
+                        scope_token = await _install_owner_secret_scope()
+                        try:
+                            config = _config._require_rendered_remote(self.name, self._refresh_remote_config(config))
+                        finally:
+                            if scope_token is not None:
+                                from agent.secret_scope import reset_secret_scope
+                                reset_secret_scope(scope_token)
+                    rebuild = True
+                    self._auth_park = None
+                    run_transport = self._run_http if self._is_http() else self._run_stdio
+                    self._resolved_identity = None  # the transport publishes the inputs it connects with
+                    if not await self._on_clean_return(await run_transport(config), budget):
+                        break
+                except asyncio.CancelledError:
+                    # Not a connection failure: re-raise so shutdown()'s ``await self._task`` completes.
+                    # Task was cancelled (shutdown, gateway restart, explicit task.cancel()). Don't treat this
+                    # as a connection failure — CancelledError inherits from BaseException (not Exception) in
+                    # Python 3.11+, so the broad ``except Exception`` below would NOT catch it; we'd silently
+                    # exit the reconnect loop and the MCP server would stay dead until Hermes is fully
+                    # restarted. See #9930.
+                    self.session = None
+                    raise
+                except Exception as exc:
+                    self.session = None
+                    if not await self._on_transport_error(exc, budget):
+                        break
+                finally:
+                    self.session = None
+                    # Stale PIDs must never fast-fail the NEXT transport's calls.
+                    self._stdio_child_pids = set()
+        finally:
+            self._deregister_parked_surface()
 
     async def _on_clean_return(self, lifecycle_reason: str, budget: _RetryBudget) -> bool:
         """Clean transport return: shutdown, stdio recycle, or a requested rebuild (not a failure
@@ -610,6 +641,7 @@ class MCPServerRunMixin:
             await asyncio.gather(*self._pending_refresh_tasks, return_exceptions=True)
             self._pending_refresh_tasks.clear()
         self._deregister_tools()
+        self._deregister_parked_surface()
         self.session = None
 
     def _deregister_tools(self) -> None:
