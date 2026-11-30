@@ -124,9 +124,13 @@ def _http_endpoint(server_name: str, config: dict) -> tuple[str, dict]:
     return url, headers
 
 
-def _stdio_launch(config: dict) -> tuple:
-    """(command, env, cwd) a stdio child is spawned with, resolved in the current profile's scope."""
-    command, env = _config._resolve_stdio_command(config["command"], _config._build_safe_env(config.get("env")))
+def _stdio_launch(config: dict, session_env: Optional[dict] = None) -> tuple:
+    """(command, env, cwd) a stdio child is spawned with, resolved in the current profile's
+    scope.  ``session_env``: the serving session's transported env refs (t_d34b69b2) — missed
+    ``${VAR}`` members of the entry's env re-render against them, per spawn, so the child
+    carries the serving session's marker."""
+    command, env = _config._resolve_stdio_command(
+        config["command"], _config._build_safe_env(config.get("env"), session_env=session_env))
     # A stdio child inherits this process's cwd when none is configured. Hosted sessions (ACP,
     # gateway) pin a logical cwd via agent.runtime_cwd; without it the child resolves relative
     # paths against the daemon's launch dir, not the session workspace. Explicit config always
@@ -138,17 +142,22 @@ def _stdio_launch(config: dict) -> tuple:
     return command, env, cwd
 
 
-def _connect_inputs(server_name: str, config: dict) -> tuple[list, set]:
+def _connect_inputs(server_name: str, config: dict, session_env: Optional[dict] = None) -> tuple[list, set]:
     """What a connection is opened with, resolved in the current profile's scope: stdio
     ``[command, env, cwd]``; HTTP ``[url, headers]`` after the live endpoint and the identity
     header. The owner hashes this very list and an adopter recomputes it, so both digests are
     built from one code path. Also returns the configured header names (HTTP only), captured
-    before the identity header is merged in, for the strict-redirect boundary."""
+    before the identity header is merged in, for the strict-redirect boundary.
+
+    ``session_env``: the serving session's transported env refs for a stdio spawn (t_d34b69b2) —
+    passed by the transport's own run task; identity-digest re-computations (adoption) pass
+    nothing, so an adopter resolves the marker-less identity and refuses to borrow a
+    session-marked connection."""
     if "url" in config:
         url, headers = _http_endpoint(server_name, config)
         configured_header_names = {key.lower() for key in headers}
         return [url, _apply_identity_header(server_name, config, headers)], configured_header_names
-    return list(_stdio_launch(config)), set()
+    return list(_stdio_launch(config, session_env=session_env)), set()
 
 
 def _sdk_unavailable_error(server_name: str) -> ImportError:
@@ -165,6 +174,11 @@ def _sdk_unavailable_error(server_name: str) -> ImportError:
 
 class MCPServerTransportMixin:
     """Methods of :class:`tools.mcp_tool.MCPServerTask` (mixed in; relies on its attributes)."""
+
+    # Class-level default so a ``__new__``-constructed task (tests, probes) still reads as
+    # "no session marker" — the transport must never attribute a spawn to a session that did
+    # not request one (t_d34b69b2).  ``MCPServerTask.__init__`` re-initializes it.
+    _session_spawn_env: Optional[dict] = None
 
     def _advertises_tools(self) -> bool:
         """False only when captured capabilities omit ``tools`` (prompt-/resource-only servers,
@@ -384,7 +398,11 @@ class MCPServerTransportMixin:
         command = config.get("command")
         if not command:
             raise ValueError(f"MCP server '{self.name}' has no 'command' in config")
-        inputs, _ = _connect_inputs(self.name, config)
+        # The serving session's env refs this connection spawns with: a session-triggered
+        # connect's stamp (via _connect_server) or the latest session-context reconnect wake
+        # (via _signal_reconnect / _request_lazy_reconnect); an unattended self-probe revival
+        # cleared it — the member then stays unset and the child fails closed (t_d34b69b2).
+        inputs, _ = _connect_inputs(self.name, config, session_env=self._session_spawn_env)
         # Hash the inputs this attempt spawns with, never a second resolution of them.
         self._resolved_identity = _registration._identity_digest(inputs)
         command, safe_env, stdio_cwd = inputs

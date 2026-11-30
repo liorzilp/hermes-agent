@@ -149,6 +149,13 @@ async def _connect_server(name: str, config: dict) -> _core.MCPServerTask:
     """Create an MCPServerTask, start it, return once ready (tear down with ``server.shutdown()``
     on the same loop). Raises on bad config, missing HTTP support or connect failure."""
     server = _core.MCPServerTask(name)
+    # A serving session that triggered this connect (a chat tool call's lazy start, a scoped
+    # registration) stamped its env refs into THIS task: the run task inherits them, so every
+    # stdio child it spawns carries the session's marker (t_d34b69b2).  No session bound here
+    # (boot discovery, the reconcile chore, probes) leaves the field None — fail-closed.
+    from tools.mcp_tool_session_env import current_spawn_env
+
+    server._session_spawn_env = current_spawn_env()
     claim = _core._connect_server_claim.get()
     if claim is not None:
         claim(server)
@@ -190,6 +197,12 @@ def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bo
     loop = _loop._running_loop() if server._is_recycled_stdio() else None
     if loop is None:
         return False
+
+    # The serving session waking a recycled transport hands it ITS env refs, so the respawned
+    # child carries that session's marker (t_d34b69b2) — same handoff as _signal_reconnect.
+    from tools.mcp_tool_session_env import stamp_wake_session_env
+
+    stamp_wake_session_env(server)
 
     def _wake() -> None:
         server._ready.clear()

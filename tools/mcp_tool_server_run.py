@@ -227,6 +227,11 @@ class MCPServerRunMixin:
                 from tools.mcp_oauth import _oauth_interactive_enabled
 
                 _oauth_interactive_enabled.set(False)
+                # An unattended revival has no serving session: drop the session marker so this
+                # rebuild spawns fail-closed (marker unset) instead of reusing the session that
+                # woke an earlier attempt (t_d34b69b2).  A session's next tool call re-wakes the
+                # transport with a fresh stamp, so nothing is lost.
+                self._session_spawn_env = None
             # Every revival is a re-attempt of a still-failed server (a discovery nudge included):
             # count it now so the NEXT park waits longer; a proven session resets the streak.
             self._parked_probe_failures += 1

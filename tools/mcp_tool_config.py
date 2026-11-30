@@ -196,10 +196,40 @@ class _RenderedStr(str):
         return rendered
 
 
-def _build_safe_env(user_env: Optional[dict]) -> dict:
+def _session_scoped_env_member(value, session_env: Optional[dict]):
+    """*value* re-rendered against a serving session's transported env refs (t_d34b69b2).
+
+    Only MISSED members re-render — a member that resolved from the profile scope / secret
+    sources stays final, byte for byte.  The re-render resolves from the entry's ORIGINAL
+    template (the config dict is never touched: entry bytes stay unchanged, identity
+    fingerprints stable), per spawn, so ``ADPWA_SESSION_KIND: ${HERMES_SESSION_SOURCE}`` rides
+    the session that triggered the spawn.  Refs the session env does not carry keep their
+    placeholder; a member that was one whole unset ref stays ``unset_ref`` (dropped) — the
+    fail-closed behavior is untouched when no session marker rides."""
+    if not session_env:
+        return value
+    template = getattr(value, "template", None)
+    if not template or not getattr(value, "missed", False):
+        return value
+
+    def _sub(m):
+        resolved = session_env.get(_env_ref_name(m.group(1)))
+        return resolved if resolved is not None else m.group(0)
+
+    text = _ENV_VAR_PATTERN.sub(_sub, template)
+    remaining = [m.group(0) for m in _ENV_VAR_PATTERN.finditer(text)]
+    return _RenderedStr(text, template, missed=bool(remaining),
+                        unset_ref=bool(remaining) and remaining == [template])
+
+
+def _build_safe_env(user_env: Optional[dict], session_env: Optional[dict] = None) -> dict:
     """Filtered env for stdio subprocesses so API keys/tokens don't leak: the safe baseline
     keys, ``XDG_*``, vars injected by an external secret source (users configured that backend
-    precisely so subprocesses can consume them), plus the server config's own ``env``."""
+    precisely so subprocesses can consume them), plus the server config's own ``env``.
+
+    ``session_env``: the serving session's transported env refs (t_d34b69b2) — missed ``${VAR}``
+    members re-render against them at spawn time, per session.  ``None``/``{}`` keeps the
+    historical fail-closed resolution exactly."""
     from agent.secret_scope import get_secret
     from hermes_cli.env_loader import secret_source_names
     from tools.environments.local_env_policy import hermes_consumed_credentials
@@ -238,8 +268,12 @@ def _build_safe_env(user_env: Optional[dict]) -> dict:
         # The key keeps its baseline value, if any: the MCP SDK re-adds its own inherited set
         # (PATH, HOME, TERM, ...) at spawn anyway, so popping here would not unset it.
         for key, value in user_env.items():
-            if not getattr(value, "unset_ref", False):
-                env[key] = value
+            # The serving session's refs re-render THIS member at spawn time (t_d34b69b2); the
+            # config's own env dict is never touched.  A member still carrying a whole unset ref
+            # (no session marker, or a ref the session env does not carry) counts as absent.
+            rendered = _session_scoped_env_member(value, session_env)
+            if not getattr(rendered, "unset_ref", False):
+                env[key] = rendered
     from agent.delegation_context import delegated_child_subprocess_env
     return delegated_child_subprocess_env(env)
 

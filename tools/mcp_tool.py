@@ -451,6 +451,13 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
         self._parked_probe_failures: int = 0
         # True while parked with no timed self-probe (single_instance conflict).
         self._park_quiet: bool = False
+        # The serving session's env refs this connection's stdio children spawn with (the
+        # ${HERMES_SESSION_SOURCE} marker, t_d34b69b2): set at connect from the triggering
+        # context, replaced by a session-context reconnect wake, cleared when an unattended
+        # revival (parked self-probe) rebuilds.  ``None`` = no serving session — the member
+        # keeps its placeholder and the child fails closed.  Never os.environ: that would be an
+        # invented fallback (the gateway itself serves many sessions and has no source).
+        self._session_spawn_env: Optional[dict] = None
         # In-flight RPC tasks so a deliberate teardown fails them fast; _reconnecting is True
         # during that teardown so _track_inflight_rpc turns the cancel into a retryable error.
         # In-flight RPC bookkeeping (#48069 salvage): user-visible requests registered while running so a
