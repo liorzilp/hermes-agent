@@ -26,8 +26,11 @@ invented here.
 """
 from __future__ import annotations
 
+import logging
 from contextvars import ContextVar
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 # The serving-session env refs a session-triggered connect must stamp into its children.  Set
 # INSIDE the coroutine scheduled onto the MCP loop (task-local: the connect task and every task
@@ -81,4 +84,5 @@ def stamp_wake_session_env(server: Any) -> None:
     try:
         server._session_spawn_env = snapshot
     except Exception:  # pragma: no cover — a bare object without the slot: nothing to stamp
-        pass
+        # Logged, not silent, so a stamp that unexpectedly fails on a real server surfaces.
+        logger.debug("wake stamp skipped for %r", server, exc_info=True)
