@@ -3886,53 +3886,29 @@ class GatewayRunner(
         Platform.FEISHU, Platform.WECOM, Platform.WECOM_CALLBACK, Platform.WEIXIN, Platform.BLUEBUBBLES, Platform.QQBOT, Platform.LOCAL,
     })
 
+    # The session-env binding lives in gateway/session_turn_env.py (session*.py); the methods
+    # stay so callers keep binding off the runner and tests can stub them.
     def _set_session_env(self, context: SessionContext) -> list:
-        """Set session context variables (contextvars, not os.environ, so concurrent messages can't
-        overwrite each other). Returns reset tokens for ``_clear_session_env`` in a ``finally``."""
-        from gateway.session_context import set_session_vars
-        from gateway.session_detached import session_env_source
-        source = session_env_source(self, context.source)
-        # Can async tools wake a later turn here? Default True (CLI/unknown); api_server declares False.
-        _adapter = (getattr(self, "adapters", None) or {}).get(source.platform)
-        _async_delivery = getattr(_adapter, "supports_async_delivery", True)
-        # #98619: an admitted API turn carries its session-id provenance; other platforms leave it unset.
-        from gateway.session_api_turn import api_session_vars
-        _history_delivery = api_session_vars().get("session_history_delivery")
-        return set_session_vars(
-            platform=source.platform.value,
-            chat_id=source.chat_id,
-            chat_type=str(source.chat_type) if source.chat_type else "",
-            chat_name=source.chat_name or "",
-            thread_id=str(source.thread_id) if source.thread_id else "",
-            user_id=str(source.user_id) if source.user_id else "",
-            user_id_alt=str(source.user_id_alt) if source.user_id_alt else "",
-            user_name=str(source.user_name) if source.user_name else "",
-            actor_id=context.actor_user_id, actor_name=context.actor_user_name, turn_event=context.turn_event,  # None: route user
-            scope_id=str(getattr(source, "scope_id", "") or ""),
-            parent_chat_id=str(getattr(source, "parent_chat_id", "") or ""),
-            session_key=context.session_key,
-            # A cached agent binds HERMES_SESSION_ID only on the turn that built it; every later turn
-            # (and a command it yields to the background) must still see its own session.
-            session_id=context.session_id or "",
-            message_id=str(source.message_id) if source.message_id else "",
-            profile=getattr(source, "profile", "") or "",
-            async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery)
+        """Set session context variables (contextvars, not os.environ); returns reset tokens."""
+        from gateway.session_turn_env import set_session_env
+
+        return set_session_env(self, context)
 
     def _clear_session_env(self, tokens: list) -> None:
         """Restore session context variables to their pre-handler values."""
-        from gateway.session_context import clear_session_vars
-        clear_session_vars(tokens)
+        from gateway.session_turn_env import clear_session_env
+
+        clear_session_env(tokens)
 
     @_contextmanager
     def _session_env_scope(self, context: SessionContext):
         """Bind session context variables for the duration of the block, e.g. a plugin command
         handler invoked outside the normal agent-turn path (``_set_session_env`` is otherwise only
         reached there). Always cleared on exit, including on exception."""
-        tokens = self._set_session_env(context)
-        try:
+        from gateway.session_turn_env import session_env_scope
+
+        with session_env_scope(self, context):
             yield
-        finally:
-            self._clear_session_env(tokens)
 
     async def _run_in_executor_with_context(self, func, *args):
         """Run blocking work in the thread pool while preserving session contextvars."""
