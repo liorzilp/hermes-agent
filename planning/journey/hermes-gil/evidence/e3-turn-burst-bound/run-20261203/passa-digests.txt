@@ -1,0 +1,23 @@
+Pass A overall: green — 22 checks, all machine-derived
+GREEN  digest:gateway/config.py: observed 657e4cd9782e308a1f5be1e63a9f628947abf45d518af489b034db5c5516a4bf
+GREEN  digest:gateway/session_api_turn.py: observed edfa5a20330640547b9e21074beda518299ed434ce3381db53d7c066f7938172
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/permit_leak_probe.py: observed 17ccad9aeaf447d4a5a217b9f81b7ffe68a35fac316ddff2e6a9c54d3d6b9e9b
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/PACK-CONTEXT.md: observed 5b51afe99ea66817a8c35fc16e971797e6ec1bc97dcacbd155a2a7efcaa8f8b2
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/e3-landing.diff: observed 86c13a5bb06f726a8a056d464432b816884dd0f58ec4c5de13de797548c1dcf1
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/probe-red.output: observed 7ff22f056e1fad0794d655cc4c586f60dd7bf12397f9e37402e60a91d4c65a83
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/probe-green.output: observed 9984f504478614101dc98b35a389d1ff0d8f372d606316b1ebc50454f69f275c
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/suite-three-trees.output: observed 2061be5fccd8be103dcbea3976017a60005ebced2b4cef9963b73514693e5fec
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/typo-failsafe.output: observed d8ac81025f459bcc9729ebb56b62443d7af9ccd9b29e91135bfdd7626614e4c4
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/typo_failsafe_check.py: observed c6fb3d71245c2230426f7e6004ddb186a5e2eb1c2f621aa002482d6be57e07ef
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/permit_leak_probe_redpath.py: observed dddd1d71bcd091aa55d5ee5efb77c7ba6ecf13c9bf5e2b240f44a5859e63e2d1
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/sibling-sweep.output: observed 892194fccf9009aae2e9f68705d3b0c52cda4c0d4689efe563924be4c801d02e
+GREEN  digest:planning/journey/hermes-gil/evidence/e3-turn-burst-bound/repro_harness.py: observed 413d982755a0891faf219de5468949de9d9b2db7d09a6337b430d42677cee2f2
+GREEN  head: observed 620f158d6650db9714562c859fc502449805f6ed
+GREEN  tree_state: observed 22 tracked modifications  [expected=dirty-ok]
+GREEN  count:release-once-call-lines: observed 9
+GREEN  count:turn-pipeline-config-lines: observed 7
+GREEN  count:probe-admit-exception-clause-lines: observed 4
+GREEN  count:ride-contract-lines: observed 2
+GREEN  alias:the per-gateway turn-pipeline bound: observed turn_pipeline_bound=15, turn_concurrency_limit=0, max_turn_pipelines=0  [expected=exactly one live name]
+GREEN  alias:the permit release-once method: observed release_once=11, release_permit_once=0, releasePermit=0  [expected=exactly one live name]
+GREEN  alias:the turn-admission semaphore class: observed TurnPipelineSemaphore=5, TurnAdmissionSemaphore=0  [expected=exactly one live name]

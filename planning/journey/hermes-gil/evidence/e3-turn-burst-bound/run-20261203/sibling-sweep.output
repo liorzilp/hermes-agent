@@ -1,0 +1,14 @@
+=== sibling sweep: every tracked-modified/staged/untracked non-ignored file whose bytes contain turn_pipeline ===
+command: git status --porcelain | cut -c4- | xargs grep -lI turn_pipeline
+gateway/config.py
+gateway/session_api_turn.py
+planning/journey/hermes-gil/evidence/e3-turn-burst-bound/permit_leak_probe.py
+planning/journey/hermes-gil/evidence/e3-turn-burst-bound/repro_harness.py
+planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/PACK-CONTEXT.md
+planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/e3-landing.diff
+planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/permit_leak_probe_redpath.py
+planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/sibling-sweep.output
+planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/typo-failsafe.output
+planning/journey/hermes-gil/evidence/e3-turn-burst-bound/run-20261203/typo_failsafe_check.py
+sweep-exit:1
+note: sweep-exit 1 is xargs/grep's 'some scanned file carried no match' (grep -lI exits nonzero when any file in its batch has no hit — e.g. the suite timing outputs); the FILE LIST above is the evidence

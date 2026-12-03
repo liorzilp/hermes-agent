@@ -1,0 +1,402 @@
+diff --git a/gateway/config.py b/gateway/config.py
+index 41608f5089..dff43ff05a 100644
+--- a/gateway/config.py
++++ b/gateway/config.py
+@@ -131,8 +131,27 @@ def _coerce_optional_positive_int(value: Any, key: str) -> Optional[int]:
+     return parsed if parsed > 0 else None
+ 
+ 
++def _coerce_turn_pipeline_bound(value: Any) -> int:
++    """``gateway.turn_pipeline_bound``: >= 1 caps concurrent authority turn pipelines, 0 disables
++    the semaphore. Malformed values keep the default — the bound is a safety limit, never a crash."""
++    if value is None:
++        return TURN_PIPELINE_BOUND_DEFAULT
++    try:
++        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
++            raise ValueError(value)
++        parsed = int(value.strip(), 10) if isinstance(value, str) else int(value)
++    except (TypeError, ValueError):
++        logger.warning("Ignoring invalid turn_pipeline_bound=%r (expected an integer; 0 disables)", value)
++        return TURN_PIPELINE_BOUND_DEFAULT
++    return parsed if parsed >= 0 else TURN_PIPELINE_BOUND_DEFAULT
++
++
+ _SYSTEMD_WATCHDOG_MAX_SECONDS = 2_147_483_647
+ 
++# The default concurrent authority turn pipeline bound (hermes-gil E3): the law parameter
++# ``semaphore_default_bound``. Admissions past it queue at the admission door.
++TURN_PIPELINE_BOUND_DEFAULT = 4
++
+ 
+ def coerce_systemd_watchdog_seconds(
+     value: Any, key: str = "gateway.systemd_watchdog_seconds"
+@@ -637,6 +656,13 @@ class GatewayConfig:
+     group_sessions_per_user: bool = True  # Isolate group sessions per participant when user IDs exist
+     thread_sessions_per_user: bool = False  # False = threads shared across participants
+     max_concurrent_sessions: Optional[int] = None  # Positive int caps simultaneous active sessions
++    # Concurrent authority turn pipelines per gateway (hermes-gil E3): ``admit_api_turn_async``'s
++    # admissions pass a semaphore of this bound (gateway/session_api_turn.py — the admission the
++    # semaphore bounds); the excess queue at the admission door and drain in arrival order, every
++    # queued admission completing (no starvation; a log line proves it). One process, one GIL:
++    # unbounded overlapping CPU-bound turn pipelines are the residual /api/status stall class.
++    # 0 disables the bound (the repro harness's RED run); HERMES_TURN_PIPELINE_BOUND overrides.
++    turn_pipeline_bound: int = TURN_PIPELINE_BOUND_DEFAULT
+     # The default profile's gateway serves every profile on the host (profiles stamped into session
+     # keys, per-profile adapters/credentials). On by default (DEFAULT_CONFIG), but UNSET here is
+     # ``None``: a request the gateway settles at boot, not a verdict. ``hermes_cli.gateway_multiplex_mode
+@@ -686,6 +712,7 @@ class GatewayConfig:
+         "room_link_url", "systemd_watchdog_seconds", "loop_watchdog",
+         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
+         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
++        "turn_pipeline_bound",
+     )
+ 
+     def __post_init__(self) -> None:
+@@ -797,6 +824,7 @@ class GatewayConfig:
+         max_concurrent_sessions = _coerce_optional_positive_int(
+             pick("max_concurrent_sessions"), key_label("max_concurrent_sessions")
+         )
++        turn_pipeline_bound = _coerce_turn_pipeline_bound(pick("turn_pipeline_bound"))
+ 
+         try:
+             session_store_max_age_days = max(int(data.get("session_store_max_age_days", 90)), 0)
+@@ -822,6 +850,7 @@ class GatewayConfig:
+             loop_watchdog_max_strikes=max_strikes,
+             on_all_adapters_down=on_all_adapters_down,
+             max_concurrent_sessions=max_concurrent_sessions,
++            turn_pipeline_bound=turn_pipeline_bound,
+             unauthorized_dm_behavior=_normalize_choice(data.get("unauthorized_dm_behavior"), UNAUTHORIZED_DM_BEHAVIORS, "pair"),
+             unauthorized_dm_decline_message=str(data.get("unauthorized_dm_decline_message") or "").strip(),
+             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
+diff --git a/gateway/session_api_turn.py b/gateway/session_api_turn.py
+index d5c90d22f1..73474838c7 100644
+--- a/gateway/session_api_turn.py
++++ b/gateway/session_api_turn.py
+@@ -5,10 +5,15 @@ from contextlib import contextmanager
+ from functools import partial
+ import hmac
+ import json
++import logging
++import os
+ import re
++import time
+ import uuid
++import weakref
++from typing import Optional
+ 
+-from gateway.config import Platform
++from gateway.config import Platform, TURN_PIPELINE_BOUND_DEFAULT
+ from gateway.session_api import bind_api_steps, restore_api_session, run_steps, run_steps_off_loop
+ from gateway.session_authority import admission_row
+ from gateway.session_persistence import authority_persistence
+@@ -127,12 +132,222 @@ def admit_api_turn(adapter, **kwargs):
+     return run_steps(admit_api_steps(adapter, **kwargs))
+ 
+ 
++# --- The turn-admission semaphore (hermes-gil E3) -----------------------------------------
++# One process, one GIL: the authority turn pipelines' Python work shares it with the API loop,
++# and enough overlapping CPU-bound admissions starve /api/status — the residual stall class
++# once the on-loop storage reads are gone (E1's off-loop conversion). ``admit_api_turn_async``
++# below is the admission this semaphore bounds, under the release-ownership contract
++# (OQ-1): the permit is taken at that door and rides the admitted result — the admission's
++# row keeps it referenced through every observer's window — so at most
++# ``gateway.turn_pipeline_bound`` (default 4, ``semaphore_default_bound``) turn pipelines are
++# in flight per gateway; the excess queues at the admission door in arrival order and drains
++# as pipelines complete. A drive that raises releases its permit before the raise propagates;
++# a carrier abandoned without a release is reclaimed by the permit's finalizer; no path
++# double-releases, and none can wedge the bound. No starvation: every queued admission
++# completes, and the release log line below proves it.
++
++_TURN_PIPELINE_LOG = logging.getLogger(__name__)
++
++
++class TurnPipelineSemaphore:
++    """``asyncio.Semaphore`` with the admission-queue depth observable: the depth is logged at
++    the door (``queue-depth logged``) and the repro harness samples it for its drain ledger."""
++
++    def __init__(self, bound: int):
++        self.bound = bound
++        self._semaphore = asyncio.Semaphore(bound)
++        self.waiting = 0  # admissions queued at the door
++
++    async def acquire(self) -> float:
++        """Take a permit; returns the seconds spent queued (0.0 when it passed immediately)."""
++        waited = 0.0
++        if self._semaphore.locked():
++            self.waiting += 1
++            _TURN_PIPELINE_LOG.info(
++                'turn-pipeline admission queueing at the bound (bound=%d, queue depth now %d)',
++                self.bound, self.waiting)
++            started = time.monotonic()
++            try:
++                await self._semaphore.acquire()
++            finally:
++                waited = time.monotonic() - started
++                self.waiting -= 1
++        else:
++            await self._semaphore.acquire()
++        return waited
++
++    def release(self):
++        self._semaphore.release()
++
++    async def acquire_permit(self) -> "TurnPipelinePermit":
++        """Take one permit and return its release-once handle (OQ-1 clause 2's handoff): the
++        handle is weakref-reclaimable — a carrier abandoned without a release is reclaimed by
++        its finalizer at the next collection — and ``release_once`` never double-releases."""
++        waited = await self.acquire()
++        return self.attach_release_once(waited)
++
++    def attach_release_once(self, waited: float = 0.0) -> "TurnPipelinePermit":
++        """Bind a permit just acquired through ``acquire()`` to its release-once handle."""
++        return TurnPipelinePermit(self, waited)
++
++
++class _PermitReleaser:
++    """One permit's one-shot release, shared by the explicit path and the finalizer: the first
++    call wins, the second is a no-op (OQ-1 clause 4 — the handle never double-releases).
++    Loop-aware: a finalizer firing off the owning loop hands the permit back to it rather than
++    touching the asyncio.Semaphore from a foreign thread (a lost wakeup would wedge the bound)."""
++
++    __slots__ = ('loop', 'released', 'semaphore')
++
++    def __init__(self, semaphore: "TurnPipelineSemaphore"):
++        self.semaphore = semaphore
++        self.released = False
++        try:
++            self.loop = asyncio.get_running_loop()
++        except RuntimeError:
++            self.loop = None
++
++    def release_once(self):
++        if self.released:
++            return
++        self.released = True
++        loop = self.loop
++        if loop is None:
++            self.semaphore.release()
++            return
++        try:
++            running = asyncio.get_running_loop()
++        except RuntimeError:
++            running = None
++        if running is loop:
++            self.semaphore.release()  # the owning loop: direct
++        elif not loop.is_closed():
++            loop.call_soon_threadsafe(self.semaphore.release)  # a foreign thread: hand it back
++        # else: the owning loop is closed — the gateway is gone; the permit dies with it
++
++
++class TurnPipelinePermit:
++    """One admission's turn-pipeline permit handle (the E3 release-ownership contract):
++    ``release_once()`` is idempotent, a handle abandoned without a release is reclaimed by its
++    finalizer (weakref-reclaimable — the carrier dropping is the reclamation event), and the
++    two paths never double-release."""
++
++    __slots__ = ('__weakref__', '_finalizer', '_releaser', 'waited')
++
++    def __init__(self, semaphore: "TurnPipelineSemaphore", waited: float):
++        self._releaser = _PermitReleaser(semaphore)
++        self.waited = waited
++        self._finalizer = weakref.finalize(self, self._releaser.release_once)
++
++    def release_once(self):
++        """Release this permit exactly once; the finalizer stands down."""
++        self._finalizer.detach()
++        self._releaser.release_once()
++
++    def ride(self, admitted) -> bool:
++        """OQ-1 clause 2's handoff: the permit rides the admitted result. The admission's row
++        (``admitted[2]`` — a plain dict in every admitted shape this door returns) keeps the
++        handle referenced through every observer's window, so a carrier dropped without an
++        explicit release is reclaimed by the finalizer at the next collection."""
++        row = admitted[2] if isinstance(admitted, tuple) and len(admitted) >= 3 else None
++        if isinstance(row, dict):
++            row['_turn_pipeline_permit'] = self
++            return True
++        return False
++
++
++_turn_pipeline_semaphores = weakref.WeakKeyDictionary()
++# Runners that can neither carry the semaphore attribute nor be weakly referenced (a test
++# double frozen behind slots): keyed by identity WITH the runner held alongside the entry —
++# an id is never reused while its entry lives, so a stale runner can never hand its semaphore
++# to a successor. Production runners are plain classes and never reach this table.
++_turn_pipeline_semaphores_by_id: dict = {}
++
++
++def turn_pipeline_bound(runner) -> int:
++    """The per-gateway concurrent-turn-pipeline bound: ``HERMES_TURN_PIPELINE_BOUND`` wins
++    (0 disables it — the repro harness's RED run; a negative or unparsable value falls to
++    the configured bound), else the runner's configured ``gateway.turn_pipeline_bound``
++    (default 4, ``semaphore_default_bound``)."""
++    raw = os.environ.get('HERMES_TURN_PIPELINE_BOUND')
++    if raw is not None and raw.strip():
++        try:
++            parsed = int(raw)
++        except ValueError:
++            _TURN_PIPELINE_LOG.warning('Ignoring unparsable HERMES_TURN_PIPELINE_BOUND=%r', raw)
++        else:
++            if parsed >= 0:
++                return parsed
++            _TURN_PIPELINE_LOG.warning('Ignoring negative HERMES_TURN_PIPELINE_BOUND=%r', raw)
++    config = getattr(runner, 'config', None)
++    bound = getattr(config, 'turn_pipeline_bound', None)
++    return bound if isinstance(bound, int) and bound >= 0 else TURN_PIPELINE_BOUND_DEFAULT
++
++
++def turn_pipeline_semaphore(adapter) -> Optional[TurnPipelineSemaphore]:
++    """The adapter's gateway turn-admission semaphore, or ``None`` when the bound is off (<= 0).
++
++    The semaphore lives on the runner (one per gateway; it dies with it). Runners that cannot
++    carry attributes fall back to a weak registry, and runners that are also unreferenceable
++    weakly (test doubles) to the identity table — never to a fresh semaphore, which would
++    quietly unbound the pipeline.
++    """
++    runner = getattr(adapter, 'gateway_runner', None)
++    if runner is None:
++        return None
++    bound = turn_pipeline_bound(runner)
++    if bound <= 0:
++        return None
++    semaphore = getattr(runner, '_turn_pipeline_admission_semaphore', None)
++    if semaphore is not None and semaphore.bound == bound:
++        return semaphore
++    semaphore = TurnPipelineSemaphore(bound)
++    try:
++        runner._turn_pipeline_admission_semaphore = semaphore
++        return semaphore
++    except AttributeError:
++        pass
++    try:
++        cached = _turn_pipeline_semaphores.get(runner)
++        if cached is not None and cached.bound == bound:
++            return cached
++        _turn_pipeline_semaphores[runner] = semaphore
++        return semaphore
++    except TypeError:
++        pass
++    entry = _turn_pipeline_semaphores_by_id.get(id(runner))
++    if entry is not None and entry[1].bound == bound:
++        return entry[1]
++    _turn_pipeline_semaphores_by_id[id(runner)] = (runner, semaphore)
++    return semaphore
++
++
+ async def admit_api_turn_async(adapter, steps=None, **kwargs):
+     """``admit_api_turn`` (or *steps*, a generator ending in ``admit_api_steps``) with every SQLite
+-    write off the owner loop, in admission order."""
+-    from gateway.session_authorities import require_active_authority
+-    authority = require_active_authority(adapter.gateway_runner)
+-    return await run_steps_off_loop(authority, steps or admit_api_steps(adapter, **kwargs), orphaned=schedule_orphan)
++    write off the owner loop, in admission order. This is the admission the turn-admission
++    semaphore bounds, under the release-ownership contract (OQ-1): the permit is taken at this
++    door; a drive that raises releases it before the raise propagates; on success the permit
++    rides the admitted result (weakref-reclaimable) through the observation."""
++    semaphore = turn_pipeline_semaphore(adapter)
++    permit = None
++    if semaphore is not None:
++        permit = await semaphore.acquire_permit()
++    try:
++        from gateway.session_authorities import require_active_authority
++        authority = require_active_authority(adapter.gateway_runner)
++        admitted = await run_steps_off_loop(authority, steps or admit_api_steps(adapter, **kwargs),
++                                            orphaned=schedule_orphan)
++    except BaseException:
++        if permit is not None:
++            permit.release_once()
++        raise
++    if permit is not None and not permit.ride(admitted):
++        # An admitted shape with no row to carry the permit: hold nothing (fail-safe —
++        # never a wedge, never a leak), and say so.
++        permit.release_once()
++        _TURN_PIPELINE_LOG.warning('turn-pipeline permit could not ride the admitted result; '
++                                   'released at the door (bound=%d)', semaphore.bound)
++    return admitted
+ 
+ 
+ def schedule_orphan(admitted):
+@@ -291,29 +506,65 @@ def recover_authority_api_turns(adapter, authority):
+             logging.getLogger(__name__).warning('API session %s paused: %s', sid, _refused_check(exc))
+ 
+ 
++def release_admitted_permit(admitted):
++    """Release the permit an admitted result carries (the observation's end): a no-op when the
++    admission carries none. Returns the door-queue wait the permit recorded, or ``None``.
++
++    The carrier contract: a door that observes its admission through ``run_api_turn`` gets
++    this called in its ``finally`` (the permit spans admission-through-observation). A door
++    that keeps the admitted result WITHOUT observing it through ``run_api_turn`` (the
++    ``/v1/runs`` launch carrier and the Responses ``run_agent`` partial both hold the
++    admitted tuple directly) does not call this — its permit returns through the handle's
++    FINALIZER when the carrier is dropped, which is the release-ownership contract's
++    clause-2 reclamation path (weakref-reclaimable by design; verified: the carrier dropping
++    frees the permit even with ``gc.disable()`` — plain refcounting)."""
++    row = admitted[2] if isinstance(admitted, tuple) and len(admitted) >= 3 else None
++    permit = row.pop('_turn_pipeline_permit', None) if isinstance(row, dict) else None
++    if permit is None:
++        return None
++    permit.release_once()
++    return permit.waited
++
++
+ async def run_api_turn(adapter, *, approval_notify_callback=None, approval_session_key=None, **kwargs):
++    """The authority turn pipeline: the admission's permit is taken at the door by
++    ``admit_api_turn_async`` (the E3 release-ownership contract — it rides the admitted result)
++    and spans the admission through this observation; the finally below releases it through
++    the admitted handle, and a carrier abandoned without a release is reclaimed by the permit's
++    finalizer — never double-releasing, never wedging the bound."""
++    semaphore = turn_pipeline_semaphore(adapter)
++    pipeline_started = time.monotonic()
+     admitted = await admit_api_turn_async(adapter, **kwargs)
+-    if approval_notify_callback is None or not approval_session_key:
+-        return await observe_api_turn(admitted, **kwargs)
+-    # A streaming surface advertises its own run id (``chatcmpl-*`` / ``run_*``): bind it to this
+-    # exact admission so ``/v1/runs/{id}/approval`` answers the shared, generation-fenced prompt,
+-    # and hand that prompt to the stream's notifier in the event shape it already emits.
+-    aliases = adapter._run_admission_aliases
+-    aliases[approval_session_key] = admitted[2]['admission_id']
+-
+-    def sink(event_type, prompt):
+-        if event_type == 'approval.request':
+-            choices = prompt.get('choices') or ()
+-            approval_notify_callback({
+-                **{k: v for k, v in prompt.items() if k not in ('kind', 'prompt_id', 'choices')},
+-                'request_id': prompt['prompt_id'], 'allow_session': 'session' in choices,
+-                'allow_permanent': 'always' in choices})
+     try:
+-        with observe_api_controls(admitted, sink):
++        if approval_notify_callback is None or not approval_session_key:
+             return await observe_api_turn(admitted, **kwargs)
++        # A streaming surface advertises its own run id (``chatcmpl-*`` / ``run_*``): bind it to this
++        # exact admission so ``/v1/runs/{id}/approval`` answers the shared, generation-fenced prompt,
++        # and hand that prompt to the stream's notifier in the event shape it already emits.
++        aliases = adapter._run_admission_aliases
++        aliases[approval_session_key] = admitted[2]['admission_id']
++
++        def sink(event_type, prompt):
++            if event_type == 'approval.request':
++                choices = prompt.get('choices') or ()
++                approval_notify_callback({
++                    **{k: v for k, v in prompt.items() if k not in ('kind', 'prompt_id', 'choices')},
++                    'request_id': prompt['prompt_id'], 'allow_session': 'session' in choices,
++                    'allow_permanent': 'always' in choices})
++        try:
++            with observe_api_controls(admitted, sink):
++                return await observe_api_turn(admitted, **kwargs)
++        finally:
++            if aliases.get(approval_session_key) == admitted[2]['admission_id']:
++                aliases.pop(approval_session_key)
+     finally:
+-        if aliases.get(approval_session_key) == admitted[2]['admission_id']:
+-            aliases.pop(approval_session_key)
++        waited = release_admitted_permit(admitted)
++        if waited is not None and waited > 0.0 and semaphore is not None:
++            # The starvation-freedom proof: a queued admission completed, and this line says so.
++            _TURN_PIPELINE_LOG.info(
++                'queued turn admission completed: %.3fs at the door + %.3fs in the pipeline '
++                '(bound=%d, queue depth now %d)', waited, time.monotonic() - pipeline_started,
++                semaphore.bound, semaphore.waiting)
+ 
+ 
+ async def observe_api_turn(admitted, **kwargs):

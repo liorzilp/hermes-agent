@@ -1,0 +1,33 @@
+Ignoring invalid turn_pipeline_bound='banana' (expected an integer; 0 disables)
+Ignoring invalid turn_pipeline_bound='  ' (expected an integer; 0 disables)
+Ignoring invalid turn_pipeline_bound=True (expected an integer; 0 disables)
+Ignoring invalid turn_pipeline_bound=4.5 (expected an integer; 0 disables)
+Ignoring unparsable HERMES_TURN_PIPELINE_BOUND='banana'
+Ignoring unparsable HERMES_TURN_PIPELINE_BOUND='4x'
+Ignoring unparsable HERMES_TURN_PIPELINE_BOUND='-'
+Ignoring negative HERMES_TURN_PIPELINE_BOUND='-1'
+Ignoring negative HERMES_TURN_PIPELINE_BOUND='-4'
+Ignoring unparsable HERMES_TURN_PIPELINE_BOUND='banana'
+PASS  coerce('banana') -> default 4: got 4
+PASS  coerce(whitespace) -> default 4: got 4
+PASS  coerce(-3) -> default 4: got 4
+PASS  coerce(True) -> default 4 (bool refused): got 4
+PASS  coerce(4.5) -> default 4 (non-integral float refused): got 4
+PASS  coerce('0') -> 0 (deliberate disable): got 0
+PASS  coerce(None) -> default 4: got 4
+PASS  coerce('9') -> 9 (legit override): got 9
+PASS  config bound 6 -> 6: got 6
+PASS  env typo 'banana' falls to config 6 (never 0/None): got 6
+PASS  env typo '4x' falls to config 6 (never 0/None): got 6
+PASS  env typo '' falls to config 6 (never 0/None): got 6
+PASS  env typo '  ' falls to config 6 (never 0/None): got 6
+PASS  env typo '-' falls to config 6 (never 0/None): got 6
+PASS  env '0' -> 0 (deliberate disable, the red-run mechanism): got 0
+PASS  env '12' -> 12 (legit override): got 12
+PASS  env negative '-1' falls to config 6 (never a silent disable): got 6
+PASS  env negative '-4' falls to config 6 (never a silent disable): got 6
+PASS  no config -> default 4: got 4
+PASS  default bound yields a semaphore of 4: got <gateway.session_api_turn.TurnPipelineSemaphore object at 0x10cc61e80>
+PASS  typo env over 0-config keeps the door ON at the default bound: got <gateway.session_api_turn.TurnPipelineSemaphore object at 0x10cc61e80>
+TYPO_FAILSAFE: PASS (21/21 checks)
+exit:0

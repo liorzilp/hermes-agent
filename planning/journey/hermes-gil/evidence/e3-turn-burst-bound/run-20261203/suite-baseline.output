@@ -1,0 +1,4 @@
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_chat_admission_and_turn_settlement_never_touch_sqlite_on_the_loop
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_a_replayed_terminal_turn_reads_its_result_off_the_loop
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_the_authority_claim_pump_reads_off_the_loop
+249 passed, 1 skipped, 1 warning, 3 errors in 65.39s (0:01:05)
