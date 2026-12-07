@@ -55,11 +55,13 @@ def _event(kind, ts=None, **payload):
     }
 
 
-def _run(outcome="completed", run_id=1, error=None):
+def _run(outcome="completed", run_id=1, error=None, ended_at=None, metadata=None):
     return {
         "id": run_id,
         "outcome": outcome,
         "error": error,
+        "ended_at": ended_at,
+        "metadata": metadata,
     }
 
 
@@ -258,21 +260,170 @@ def test_guarded_ready_card_reports_held_by_guard_instead_of_stranded(monkeypatc
 def test_held_by_guard_carries_reason_and_absolute_expiry():
     """The held diagnostic carries the guard reason and the absolute epoch its
     window lapses at — for ``recent_success`` the dispatcher's 1h success
-    window (kanban_db_respawn_guard._RESPAWN_GUARD_SUCCESS_WINDOW)."""
+    window (kanban_db_respawn_guard._RESPAWN_GUARD_SUCCESS_WINDOW) anchored to
+    the COMPLETED RUN the guard measured, never to the verdict event (which
+    the dispatcher re-stamps on every tick it skips the card)."""
     now = 100_000
-    guard_ts = now - 600  # success guard fired 10 min ago
+    run_ended = now - 1800  # completed 30 min ago
+    guard_ts = now - 600  # verdict re-stamped 10 min ago — AFTER the run
     task = _task(status="ready", assignee="demo", claim_lock=None)
     events = [
         _event("created", ts=now - 6 * 3600),
         _event("respawn_guarded", ts=guard_ts, reason="recent_success"),
     ]
-    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    runs = [_run(outcome="completed", run_id=1, ended_at=run_ended)]
+    diags = kd.compute_task_diagnostics(task, events, runs, now=now)
     held = [d for d in diags if d.kind == "held_by_guard"]
     assert len(held) == 1, f"kinds: {[d.kind for d in diags]}"
     assert held[0].data["guard_reason"] == "recent_success"
     assert held[0].data["guard_event_ts"] == guard_ts
-    # Independent literal: the dispatcher guard's success window is 3600s.
-    assert held[0].data["guard_expires_at"] == guard_ts + 3600
+    # Independent literal: the dispatcher guard's success window is 3600s,
+    # anchored to the run's end — NOT to the (newer) verdict event.
+    assert held[0].data["guard_expires_at"] == run_ended + 3600
+    assert held[0].data["guard_expires_at"] != guard_ts + 3600
+
+
+def test_repeated_verdicts_do_not_extend_derived_expiry():
+    """The dispatcher appends a fresh respawn_guarded verdict on every tick it
+    skips a card. Re-stamping must not move the reported expiry: it is
+    anchored to the run evidence, so two verdicts 10 minutes apart report the
+    identical lapse time (review of #165337)."""
+    now = 100_000
+    run_ended = now - 1800
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    runs = [_run(outcome="completed", run_id=1, ended_at=run_ended)]
+
+    def _expiry(events):
+        diags = kd.compute_task_diagnostics(task, events, runs, now=now)
+        held = next(d for d in diags if d.kind == "held_by_guard")
+        return held.data["guard_expires_at"]
+
+    first = _expiry([
+        _event("created", ts=now - 6 * 3600),
+        _event("respawn_guarded", ts=now - 1700, reason="recent_success"),
+    ])
+    second = _expiry([
+        _event("created", ts=now - 6 * 3600),
+        _event("respawn_guarded", ts=now - 1700, reason="recent_success"),
+        _event("respawn_guarded", ts=now - 100, reason="recent_success"),
+    ])
+    assert first == second == run_ended + 3600
+
+
+def test_fresh_verdict_cannot_hold_past_derived_expiry():
+    """A verdict stamped RIGHT NOW cannot hold a card whose underlying guard
+    evidence has already lapsed: the completed run is older than the success
+    window, so the card reports normally as stranded, not held (the verdict
+    is stale evidence — exactly the re-stamping trap from the #165337
+    review)."""
+    now = 100_000
+    run_ended = now - 3700  # completed over the 1h window ago
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    events = [
+        _event("created", ts=now - 6 * 3600),
+        _event("respawn_guarded", ts=now, reason="recent_success"),
+    ]
+    runs = [_run(outcome="completed", run_id=1, ended_at=run_ended)]
+    diags = kd.compute_task_diagnostics(task, events, runs, now=now)
+    kinds = [d.kind for d in diags]
+    assert "held_by_guard" not in kinds, f"kinds: {kinds}"
+    assert kinds == ["stranded_in_ready"]
+
+
+def test_active_pr_reports_no_absolute_expiry():
+    """``active_pr`` anchors to a PR comment the diagnostics rule cannot see,
+    so it must not invent an absolute expiry: verdict freshness bounds the
+    hold and the text says the dispatcher re-evaluates it every tick."""
+    now = 100_000
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    events = [
+        _event("created", ts=now - 6 * 3600),
+        _event("respawn_guarded", ts=now - 120, reason="active_pr"),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    held = [d for d in diags if d.kind == "held_by_guard"]
+    assert len(held) == 1, f"kinds: {[d.kind for d in diags]}"
+    assert held[0].data["guard_reason"] == "active_pr"
+    assert held[0].data["guard_expires_at"] is None
+    assert "lapses in" not in held[0].detail
+
+
+def test_rate_limit_expiry_is_anchored_to_the_rate_limited_run(monkeypatch):
+    """``rate_limit_cooldown`` expires when the latest rate-limited run's
+    cooldown elapses — anchored to that run's end, not the verdict. A
+    superseding run of a different outcome means no derivable anchor and the
+    verdict-freshness fallback applies."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "3600")
+    now = 100_000
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    events = [
+        _event("created", ts=now - 6 * 3600),
+        _event("respawn_guarded", ts=now - 100, reason="rate_limit_cooldown"),
+    ]
+    run_ended = now - 1200
+    runs = [_run(outcome="rate_limited", run_id=1, ended_at=run_ended)]
+    diags = kd.compute_task_diagnostics(task, events, runs, now=now)
+    held = next(d for d in diags if d.kind == "held_by_guard")
+    assert held.data["guard_expires_at"] == run_ended + 3600
+    # A superseding completed run: the rate-limit verdict is stale evidence,
+    # no anchor is derivable, and the hold falls back to verdict freshness.
+    superseded = [_run(outcome="completed", run_id=2, ended_at=now - 200)]
+    diags2 = kd.compute_task_diagnostics(task, events, superseded, now=now)
+    kinds2 = [d.kind for d in diags2]
+    assert "held_by_guard" in kinds2  # fresh verdict, freshness fallback
+    held2 = next(d for d in diags2 if d.kind == "held_by_guard")
+    assert held2.data["guard_expires_at"] is None
+
+
+def test_guard_expiry_is_run_anchored_through_real_db(kanban_home):
+    """Integration: through the real kanban_db (sqlite Row objects, the shape
+    the API layer passes), a completed run plus a respawn_guarded verdict
+    reports the expiry anchored to the run's end — and re-stamping the verdict
+    a second time does not move it (the dispatcher emits one verdict per tick
+    it skips the card; review of #165337)."""
+    conn = kbc.connect()
+    try:
+        task_id = kb.create_task(conn, title="guard probe", assignee="demo")
+        now = int(time.time())
+        run_ended = now - 1800
+        # Make the card old-and-ready so the stranded rule reaches its
+        # guard-verdict check (age well past its threshold).
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET created_at = ?, status = 'ready' WHERE id = ?",
+                (now - 7200, task_id),
+            )
+            conn.execute(
+                "UPDATE task_events SET created_at = ? WHERE task_id = ? AND kind = 'created'",
+                (now - 7200, task_id),
+            )
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (task_id, "demo", "done", now - 3010, run_ended, "completed"),
+            )
+        with kb.write_txn(conn):
+            kb._append_event(conn, task_id, "respawn_guarded", {"reason": "recent_success"})
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        events = list(conn.execute(
+            "SELECT * FROM task_events WHERE task_id = ? ORDER BY id", (task_id,)))
+        runs = list(conn.execute(
+            "SELECT * FROM task_runs WHERE task_id = ? ORDER BY id", (task_id,)))
+        diags = kd.compute_task_diagnostics(row, events, runs, now=now)
+        held = next(d for d in diags if d.kind == "held_by_guard")
+        assert held.data["guard_expires_at"] == run_ended + 3600
+
+        # The dispatcher's next tick re-stamps the verdict; the expiry must not move.
+        with kb.write_txn(conn):
+            kb._append_event(conn, task_id, "respawn_guarded", {"reason": "recent_success"})
+        events = list(conn.execute(
+            "SELECT * FROM task_events WHERE task_id = ? ORDER BY id", (task_id,)))
+        diags2 = kd.compute_task_diagnostics(row, events, runs, now=now)
+        held2 = next(d for d in diags2 if d.kind == "held_by_guard")
+        assert held2.data["guard_expires_at"] == run_ended + 3600
+    finally:
+        conn.close()
 
 
 def test_held_by_guard_without_fixed_window_reports_no_expiry():

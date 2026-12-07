@@ -165,6 +165,56 @@ def _respawn_guard_window_seconds(reason: str) -> Optional[int]:
     return None
 
 
+def _to_epoch_or_none(value) -> Optional[int]:
+    """Normalize a run's ``ended_at`` (epoch or ISO text) the way the guard does."""
+    if value is None:
+        return None
+    from hermes_cli import kanban_db as kb
+    try:
+        v = kb._to_epoch(value)
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _guard_anchor_ts(reason: str, runs: Iterable[Any]) -> Optional[int]:
+    """The epoch the named guard reason's window is anchored to, derived from
+    the run evidence this rule can see, or None when it is not derivable.
+
+    The dispatcher appends a fresh ``respawn_guarded`` verdict on every tick it
+    skips a card, so the verdict's own timestamp keeps moving forward and must
+    never anchor the window — a verdict-anchored expiry would drift with every
+    tick and could hold the card well past the guard's true lapse (review of
+    #165337). The guard itself anchors the cooldown reasons to the latest
+    ended run and ``recent_success`` to the latest completed run; those
+    anchors are re-derived here from the same runs the rule receives.
+    ``active_pr`` anchors to a PR comment (not visible to this rule) and
+    ``blocker_auth`` has no window at all; both fall back to verdict
+    freshness with no absolute expiry claim.
+    """
+    latest_ended = None
+    latest_ended_outcome = ""
+    latest_completed = None
+    for run in runs:
+        ended = _to_epoch_or_none(_task_field(run, "ended_at", None))
+        if ended is None:
+            continue
+        outcome = (_task_field(run, "outcome", "") or "")
+        if latest_ended is None or ended > latest_ended:
+            latest_ended = ended
+            latest_ended_outcome = outcome
+        if outcome == "completed" and (latest_completed is None or ended > latest_completed):
+            latest_completed = ended
+    if reason in ("rate_limit_cooldown", "infrastructure_cooldown"):
+        expected = "rate_limited" if reason == "rate_limit_cooldown" else "spawn_failed"
+        # Only anchor when the latest ended run still matches the verdict's
+        # reason — a superseding run means the verdict is stale evidence.
+        return latest_ended if latest_ended_outcome == expected else None
+    if reason == "recent_success":
+        return latest_completed
+    return None
+
+
 def _latest_gave_up_is_terminal_provider(events: Iterable[Any]) -> bool:
     """True when the most recent breaker trip was a terminal provider error (credential
     revoked, model gone) and nothing has resumed the task since."""
@@ -778,18 +828,37 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     guard = _latest_respawn_guard(events)
     if guard is not None and guard["after_ready"]:
         window = _respawn_guard_window_seconds(guard["reason"])
-        if window is None or (now - guard["ts"]) < window:
-            expires_at = (guard["ts"] + window) if window is not None else None
+        anchor = _guard_anchor_ts(guard["reason"], runs)
+        if anchor is not None and window is not None:
+            # Window anchored to the underlying evidence (the run the guard
+            # itself measured): repeated verdicts cannot move the expiry, and
+            # a fresh verdict cannot hold the card past the true lapse.
+            expires_at = anchor + window
+            held = now < expires_at
+        else:
+            # No derivable anchor (``active_pr`` comments are invisible here;
+            # a verdict whose run evidence moved on) or no window at all
+            # (``blocker_auth``): verdict freshness bounds the hold. The
+            # dispatcher re-stamps the verdict every tick it skips, so this
+            # can outlive the true lapse by at most one window — and no
+            # absolute expiry is claimed for it.
+            expires_at = None
+            held = window is None or (now - guard["ts"]) < window
+        if held:
             if expires_at is not None:
                 remaining = max(0, int(expires_at) - int(now))
                 remaining_str = (f"{remaining / 3600:.1f}h" if remaining >= 3600
                                  else f"{int(remaining / 60)}m")
                 expiry_str = (f" The guard lapses in {remaining_str} and the dispatcher "
                              f"re-evaluates the card on its next tick.")
-            else:
+            elif window is None:
                 expiry_str = (" It has no time window — clear the recorded failure "
                               "(unblock or reassign the card) or let the breaker "
                               "intervene to release it.")
+            else:
+                expiry_str = (" The dispatcher re-evaluates this hold on every tick; "
+                              "it lifts when the underlying evidence ages out of "
+                              "the guard window.")
             task_id = _task_field(task, "id") or ""
             actions = []
             if task_id:
