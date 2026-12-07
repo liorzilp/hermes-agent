@@ -9,6 +9,7 @@ engine works on sqlite3.Row objects as well as dataclasses.
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -422,6 +423,89 @@ def test_guard_expiry_is_run_anchored_through_real_db(kanban_home):
         diags2 = kd.compute_task_diagnostics(row, events, runs, now=now)
         held2 = next(d for d in diags2 if d.kind == "held_by_guard")
         assert held2.data["guard_expires_at"] == run_ended + 3600
+    finally:
+        conn.close()
+
+
+def test_guard_anchor_matches_dispatcher_selection(kanban_home, monkeypatch):
+    """The derived anchor must agree with the guard's own run selection:
+    ``ended_at DESC, id DESC`` (a same-second later-inserted run supersedes),
+    and ``infrastructure_cooldown`` requires the run's ``metadata.infrastructure``
+    flag — a plain newer ``spawn_failed`` run is superseding evidence, not an
+    anchor (review of #165337)."""
+    from hermes_cli import kanban_db_respawn_guard as rg
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "3600")
+    conn = kbc.connect()
+    try:
+        now = int(time.time())
+
+        def _mk(title, runs_rows, verdict_reason):
+            tid = kb.create_task(conn, title=title, assignee="demo")
+            with kb.write_txn(conn):
+                conn.execute(
+                    "UPDATE tasks SET created_at = ?, status = 'ready' WHERE id = ?",
+                    (now - 7200, tid),
+                )
+                conn.execute(
+                    "UPDATE task_events SET created_at = ? WHERE task_id = ? AND kind = 'created'",
+                    (now - 7200, tid),
+                )
+                for (started, ended, outcome, metadata) in runs_rows:
+                    conn.execute(
+                        "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (tid, "demo", "done", started, ended, outcome,
+                         json.dumps(metadata) if metadata is not None else None),
+                    )
+                kb._append_event(conn, tid, "respawn_guarded", {"reason": verdict_reason})
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+            events = list(conn.execute(
+                "SELECT * FROM task_events WHERE task_id = ? ORDER BY id", (tid,)))
+            runs = list(conn.execute(
+                "SELECT * FROM task_runs WHERE task_id = ? ORDER BY id", (tid,)))
+            return row, events, runs, tid
+
+        # A: agreement with the real guard — a rate-limited run 20m ago makes
+        # the guard itself return the reason, and the diagnostic anchor is
+        # that run's end.
+        row, events, runs, tid = _mk("agree", [(now - 3000, now - 1200, "rate_limited", None)],
+                                     "rate_limit_cooldown")
+        assert rg.check_respawn_guard(conn, tid) == "rate_limit_cooldown"
+        held = next(d for d in kd.compute_task_diagnostics(row, events, runs, now=now)
+                    if d.kind == "held_by_guard")
+        assert held.data["guard_expires_at"] == now - 1200 + 3600
+
+        # B: same-second tie — the later-inserted run (higher id) supersedes
+        # the rate-limited one, so the verdict is stale evidence: no absolute
+        # expiry is claimed.
+        row, events, runs, tid = _mk(
+            "tie",
+            [(now - 1201, now - 1200, "rate_limited", None),
+             (now - 1201, now - 1200, "completed", None)],
+            "rate_limit_cooldown")
+        held = next(d for d in kd.compute_task_diagnostics(row, events, runs, now=now)
+                    if d.kind == "held_by_guard")
+        assert held.data["guard_expires_at"] is None
+
+        # C: infrastructure flag gating — a verdict of infrastructure_cooldown
+        # with a plain (non-infrastructure) newer spawn_failed run must NOT
+        # derive an anchor; the flagged run does.
+        row, events, runs, tid = _mk(
+            "infra-plain",
+            [(now - 1201, now - 1200, "spawn_failed", None)],
+            "infrastructure_cooldown")
+        held = next(d for d in kd.compute_task_diagnostics(row, events, runs, now=now)
+                    if d.kind == "held_by_guard")
+        assert held.data["guard_expires_at"] is None
+
+        row, events, runs, tid = _mk(
+            "infra-flagged",
+            [(now - 1201, now - 1200, "spawn_failed", {"infrastructure": True})],
+            "infrastructure_cooldown")
+        held = next(d for d in kd.compute_task_diagnostics(row, events, runs, now=now)
+                    if d.kind == "held_by_guard")
+        assert held.data["guard_expires_at"] == now - 1200 + 3600
     finally:
         conn.close()
 

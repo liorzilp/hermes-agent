@@ -177,6 +177,20 @@ def _to_epoch_or_none(value) -> Optional[int]:
         return None
 
 
+def _run_metadata_dict(run) -> dict:
+    """Parse a run's ``metadata`` (dict or JSON text) the way the guard does."""
+    raw = _task_field(run, "metadata", None)
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        from hermes_cli import kanban_db as kb
+        try:
+            return kb._json_dict(raw)
+        except (TypeError, ValueError):
+            return {}
+    return {}
+
+
 def _guard_anchor_ts(reason: str, runs: Iterable[Any]) -> Optional[int]:
     """The epoch the named guard reason's window is anchored to, derived from
     the run evidence this rule can see, or None when it is not derivable.
@@ -187,31 +201,37 @@ def _guard_anchor_ts(reason: str, runs: Iterable[Any]) -> Optional[int]:
     tick and could hold the card well past the guard's true lapse (review of
     #165337). The guard itself anchors the cooldown reasons to the latest
     ended run and ``recent_success`` to the latest completed run; those
-    anchors are re-derived here from the same runs the rule receives.
-    ``active_pr`` anchors to a PR comment (not visible to this rule) and
-    ``blocker_auth`` has no window at all; both fall back to verdict
-    freshness with no absolute expiry claim.
+    anchors are re-derived here, matching the guard's own selection
+    (``ended_at DESC, id DESC`` ties resolve to the later-inserted run, and
+    ``infrastructure_cooldown`` additionally requires the run's
+    ``metadata.infrastructure`` flag). A verdict whose run evidence has moved
+    on is stale and derives no anchor. ``active_pr`` anchors to a PR comment
+    (not visible to this rule) and ``blocker_auth`` has no window at all; both
+    fall back to verdict freshness with no absolute expiry claim.
     """
-    latest_ended = None
-    latest_ended_outcome = ""
-    latest_completed = None
+    latest = None          # ((ended_at, id), outcome, run)
+    latest_completed = None  # (ended_at, id)
     for run in runs:
         ended = _to_epoch_or_none(_task_field(run, "ended_at", None))
         if ended is None:
             continue
+        key = (ended, _task_field(run, "id", 0) or 0)
         outcome = (_task_field(run, "outcome", "") or "")
-        if latest_ended is None or ended > latest_ended:
-            latest_ended = ended
-            latest_ended_outcome = outcome
-        if outcome == "completed" and (latest_completed is None or ended > latest_completed):
-            latest_completed = ended
+        if latest is None or key > latest[0]:
+            latest = (key, outcome, run)
+        if outcome == "completed" and (latest_completed is None or key > latest_completed):
+            latest_completed = key
     if reason in ("rate_limit_cooldown", "infrastructure_cooldown"):
-        expected = "rate_limited" if reason == "rate_limit_cooldown" else "spawn_failed"
-        # Only anchor when the latest ended run still matches the verdict's
-        # reason — a superseding run means the verdict is stale evidence.
-        return latest_ended if latest_ended_outcome == expected else None
+        if latest is None:
+            return None
+        (ended, _run_id), outcome, run = latest
+        if reason == "rate_limit_cooldown":
+            matches = outcome == "rate_limited"
+        else:
+            matches = outcome == "spawn_failed" and bool(_run_metadata_dict(run).get("infrastructure"))
+        return ended if matches else None
     if reason == "recent_success":
-        return latest_completed
+        return latest_completed[0] if latest_completed is not None else None
     return None
 
 
