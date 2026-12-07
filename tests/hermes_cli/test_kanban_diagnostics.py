@@ -221,3 +221,165 @@ def test_severity_at_or_above_uses_threshold_semantics():
     assert kd.severity_at_or_above("error", "critical") is False
     assert kd.severity_at_or_above("mystery", "warning") is False
     assert kd.severity_at_or_above("warning", None) is True
+
+
+# ---------------------------------------------------------------------------
+# respawn-guard verdict awareness in _rule_stranded_in_ready (#165337)
+#
+# The dispatcher records why it skipped a ready card as a ``respawn_guarded``
+# event. A card the guard is holding on purpose must not be reported as
+# stranded ("assignee misspelled / profile deleted / worker pool down") —
+# reassigning it does not help.
+# ---------------------------------------------------------------------------
+
+
+def test_guarded_ready_card_reports_held_by_guard_instead_of_stranded(monkeypatch):
+    """A ready card whose latest dispatcher verdict is an in-window
+    ``respawn_guarded`` event (here: a rate-limit cooldown) must fire
+    ``held_by_guard`` with the reason, never ``stranded_in_ready``."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "600")
+    now = 100_000
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    # 6h ready — deep in the "critical" age band on the stranded scale.
+    events = [
+        _event("created", ts=now - 6 * 3600),
+        _event("respawn_guarded", ts=now - 120, reason="rate_limit_cooldown"),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    kinds = [d.kind for d in diags]
+    assert kinds.count("held_by_guard") == 1, f"kinds: {kinds}"
+    assert "stranded_in_ready" not in kinds, f"kinds: {kinds}"
+    held = next(d for d in diags if d.kind == "held_by_guard")
+    assert held.severity == "warning"
+    assert held.data["guard_reason"] == "rate_limit_cooldown"
+    assert "rate_limit_cooldown" in held.title
+
+
+def test_held_by_guard_carries_reason_and_absolute_expiry():
+    """The held diagnostic carries the guard reason and the absolute epoch its
+    window lapses at — for ``recent_success`` the dispatcher's 1h success
+    window (kanban_db_respawn_guard._RESPAWN_GUARD_SUCCESS_WINDOW)."""
+    now = 100_000
+    guard_ts = now - 600  # success guard fired 10 min ago
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    events = [
+        _event("created", ts=now - 6 * 3600),
+        _event("respawn_guarded", ts=guard_ts, reason="recent_success"),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    held = [d for d in diags if d.kind == "held_by_guard"]
+    assert len(held) == 1, f"kinds: {[d.kind for d in diags]}"
+    assert held[0].data["guard_reason"] == "recent_success"
+    assert held[0].data["guard_event_ts"] == guard_ts
+    # Independent literal: the dispatcher guard's success window is 3600s.
+    assert held[0].data["guard_expires_at"] == guard_ts + 3600
+
+
+def test_held_by_guard_without_fixed_window_reports_no_expiry():
+    """``blocker_auth`` has no time window — the breaker or an operator unblock
+    owns the release — so the diagnostic must say so instead of inventing one."""
+    now = 100_000
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    events = [
+        _event("created", ts=now - 6 * 3600),
+        _event("respawn_guarded", ts=now - 120, reason="blocker_auth"),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    held = [d for d in diags if d.kind == "held_by_guard"]
+    assert len(held) == 1, f"kinds: {[d.kind for d in diags]}"
+    assert held[0].data["guard_reason"] == "blocker_auth"
+    assert held[0].data["guard_expires_at"] is None
+
+
+def test_same_second_ready_then_guard_verdict_still_holds():
+    """Events have one-second resolution; the dispatcher's tie policy is
+    fail-closed (a same-second tie stays guarded). A guard event that arrives
+    after the ready entry in the same second must still hold the card."""
+    now = 100_000
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    events = [
+        _event("created", ts=now - 6 * 3600),
+        _event("unblocked", ts=now - 120),
+        _event("respawn_guarded", ts=now - 120, reason="active_pr"),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    kinds = [d.kind for d in diags]
+    assert kinds.count("held_by_guard") == 1, f"kinds: {kinds}"
+    assert "stranded_in_ready" not in kinds, f"kinds: {kinds}"
+
+
+def test_guard_verdict_older_than_its_window_keeps_stranded_reporting(monkeypatch):
+    """Control (regression guard): once the guard's own window has lapsed, the
+    latest verdict is stale — the card goes back to normal stranded reporting
+    (the dispatcher may simply not be ticking)."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "600")
+    now = 100_000
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    events = [
+        _event("created", ts=now - 7 * 3600),
+        _event("respawn_guarded", ts=now - 3600, reason="rate_limit_cooldown"),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    assert [d.kind for d in diags] == ["stranded_in_ready"]
+    assert "guard_reason" not in diags[0].data
+
+
+def test_ready_entry_after_guard_clears_the_hold():
+    """Control (regression guard): an operator unblock/requeue after the guard
+    verdict supersedes it — the card is measured (and reported) as normally
+    stranded-in-ready, not held by the stale verdict."""
+    now = 100_000
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    events = [
+        _event("created", ts=now - 6 * 3600),
+        _event("respawn_guarded", ts=now - 2 * 3600, reason="active_pr"),
+        _event("unblocked", ts=now - 45 * 60),
+    ]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    assert [d.kind for d in diags] == ["stranded_in_ready"]
+    assert diags[0].data["ready_since"] == now - 45 * 60
+    assert "guard_reason" not in diags[0].data
+
+
+# ---------------------------------------------------------------------------
+# compute_task_diagnostics error tolerance (#165337)
+#
+# A broken rule must never 500 a whole /board request — but the lost coverage
+# has to stay visible: log the failure and surface a diagnostic naming the
+# rule instead of swallowing it silently.
+# ---------------------------------------------------------------------------
+
+
+def _rule_always_boom(task, events, runs, now, cfg):
+    raise RuntimeError("synthetic diagnostics rule failure")
+
+
+def test_broken_rule_is_surfaced_as_diagnostics_rule_error(monkeypatch):
+    """A raising rule yields a ``diagnostics_rule_error`` diagnostic carrying
+    the rule name and error text, while the surviving rules keep reporting."""
+    now = 100_000
+    monkeypatch.setattr(kd, "_RULES", [_rule_always_boom, kd._rule_stranded_in_ready])
+    task = _task(status="ready", assignee="demo", claim_lock=None)
+    events = [_event("created", ts=now - 45 * 60)]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    errors = [d for d in diags if d.kind == "diagnostics_rule_error"]
+    assert len(errors) == 1, f"kinds: {[d.kind for d in diags]}"
+    assert errors[0].data["rule"] == "_rule_always_boom"
+    assert "synthetic diagnostics rule failure" in errors[0].data["error"]
+    # Lost coverage is additional visibility, not a shutdown of the engine.
+    assert [d.kind for d in diags if d.kind == "stranded_in_ready"] == ["stranded_in_ready"]
+
+
+def test_broken_rule_exception_is_logged(monkeypatch, caplog):
+    """The rule failure is also logged with the rule name, so the traceback
+    lands in the hermes logs instead of vanishing."""
+    import logging
+
+    def _rule_always_boom_logged(task, events, runs, now, cfg):
+        raise RuntimeError("logged synthetic diagnostics failure")
+
+    monkeypatch.setattr(kd, "_RULES", [_rule_always_boom_logged])
+    with caplog.at_level(logging.WARNING, logger="hermes_cli.kanban_diagnostics"):
+        kd.compute_task_diagnostics(_task(), [], [], now=100_000)
+    assert "_rule_always_boom_logged" in caplog.text
+    assert "logged synthetic diagnostics failure" in caplog.text
