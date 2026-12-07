@@ -299,8 +299,8 @@ def test_same_second_ready_then_guard_verdict_still_holds():
     task = _task(status="ready", assignee="demo", claim_lock=None)
     events = [
         _event("created", ts=now - 6 * 3600),
-        _event("unblocked", ts=now - 120),
-        _event("respawn_guarded", ts=now - 120, reason="active_pr"),
+        _event("unblocked", ts=now - 45 * 60),
+        _event("respawn_guarded", ts=now - 45 * 60, reason="active_pr"),
     ]
     diags = kd.compute_task_diagnostics(task, events, [], now=now)
     kinds = [d.kind for d in diags]

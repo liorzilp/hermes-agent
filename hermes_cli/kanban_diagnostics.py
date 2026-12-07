@@ -13,7 +13,10 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Iterable, Optional
 import json
+import logging
 import time
+
+logger = logging.getLogger(__name__)
 
 
 # Least → most urgent; sorted outputs put critical first.
@@ -107,9 +110,59 @@ def _first_field(task, primary: str, legacy: str, default=None):
     return v if v is not None else _task_field(task, legacy, default)
 
 
-def _latest_event_ts(events: Iterable[Any], kinds: set[str]) -> int:
+def _latest_event_ts(events: Iterable[Any], kinds: Iterable[str]) -> int:
     """Max ``created_at`` over events whose kind is in ``kinds`` (0 if none)."""
     return max([0, *(_event_ts(ev) for ev in events if _event_kind(ev) in kinds)])
+
+
+# Events that put a card (back) into ready — the anchors the stranded rule
+# measures its age from. Shared with the respawn-guard verdict scan below so
+# the two notions of "last ready entry" cannot drift apart.
+_READY_ENTRY_KINDS = frozenset({"created", "promoted", "reclaimed", "unblocked"})
+
+
+def _latest_respawn_guard(events: Iterable[Any]) -> Optional[dict]:
+    """The dispatcher's latest respawn-guard verdict over ``events``, or None.
+
+    Returns ``{"ts": int, "reason": str, "after_ready": bool}`` for the last
+    ``respawn_guarded`` event (the dispatcher appends one per tick it skips the
+    card). ``after_ready`` is decided by ARRIVAL order — callers hand us rows
+    ordered ``created_at ASC, id ASC`` — so a verdict only counts while nothing
+    re-entered the card into ready after it; a same-second tie stays guarded,
+    mirroring the guard's own fail-closed tie policy.
+    """
+    guard_ts = 0
+    guard_reason = ""
+    guard_idx = -1
+    ready_idx = -1
+    for idx, ev in enumerate(events):
+        kind = _event_kind(ev)
+        if kind == "respawn_guarded":
+            guard_idx = idx
+            guard_ts = _event_ts(ev)
+            guard_reason = str(_parse_payload(ev).get("reason", "") or "")
+        elif kind in _READY_ENTRY_KINDS:
+            ready_idx = idx
+    if guard_idx < 0:
+        return None
+    return {"ts": guard_ts, "reason": guard_reason, "after_ready": guard_idx > ready_idx}
+
+
+def _respawn_guard_window_seconds(reason: str) -> Optional[int]:
+    """Seconds the named guard reason keeps a card held, or None when it has no
+    fixed window (``blocker_auth`` — the breaker and an operator unblock own
+    the release). Late-bound: the windows belong to the dispatcher's guard
+    (``kanban_db_respawn_guard``), only importable once the rules run.
+    """
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_respawn_guard as kb_rg
+    if reason in ("rate_limit_cooldown", "infrastructure_cooldown"):
+        return kb._resolve_rate_limit_cooldown_seconds()
+    if reason == "recent_success":
+        return kb_rg._RESPAWN_GUARD_SUCCESS_WINDOW
+    if reason == "active_pr":
+        return kb_rg._RESPAWN_GUARD_PR_WINDOW
+    return None
 
 
 def _latest_gave_up_is_terminal_provider(events: Iterable[Any]) -> bool:
@@ -698,7 +751,7 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     # Most recent event that put the task into ready; with none (old task /
     # truncated events) fall back to created_at — over-flagging an ancient
     # task beats missing a stranded one.
-    last_ready_ts = _latest_event_ts(events, {"created", "promoted", "reclaimed", "unblocked"})
+    last_ready_ts = _latest_event_ts(events, _READY_ENTRY_KINDS)
     if last_ready_ts == 0:
         last_ready_ts = int(_task_field(task, "created_at", default=0) or 0)
     if last_ready_ts == 0:
@@ -716,6 +769,46 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
         severity = "error"
     else:
         severity = "warning"
+
+    # Dispatcher verdict awareness (#165337): a ``respawn_guarded`` event newer
+    # than the last ready entry is the dispatcher saying "I am holding this
+    # card on purpose". Reassigning it — the stranded remedy — does not help;
+    # report the guard reason and when it lapses instead of the generic
+    # missing-worker escalation.
+    guard = _latest_respawn_guard(events)
+    if guard is not None and guard["after_ready"]:
+        window = _respawn_guard_window_seconds(guard["reason"])
+        if window is None or (now - guard["ts"]) < window:
+            expires_at = (guard["ts"] + window) if window is not None else None
+            if expires_at is not None:
+                remaining = max(0, int(expires_at) - int(now))
+                remaining_str = (f"{remaining / 3600:.1f}h" if remaining >= 3600
+                                 else f"{int(remaining / 60)}m")
+                expiry_str = (f" The guard lapses in {remaining_str} and the dispatcher "
+                             f"re-evaluates the card on its next tick.")
+            else:
+                expiry_str = (" It has no time window — clear the recorded failure "
+                              "(unblock or reassign the card) or let the breaker "
+                              "intervene to release it.")
+            task_id = _task_field(task, "id") or ""
+            actions = []
+            if task_id:
+                actions.append(_cli_hint("Inspect the guarded card",
+                                         f"hermes kanban show {task_id}", suggested=True))
+            return [Diagnostic(
+                kind="held_by_guard", severity="warning",
+                title=f"Ready for {age_str}, held by respawn guard ({guard['reason']})",
+                detail=f"This card has been ready for {age_str}, but the dispatcher's latest "
+                       f"verdict is holding it back on purpose: respawn guard "
+                       f"{guard['reason']!r}. This is not a missing worker — reassigning "
+                       f"will not help.{expiry_str}",
+                actions=actions,
+                first_seen_at=last_ready_ts, last_seen_at=int(guard["ts"]), count=1,
+                data={"ready_since": last_ready_ts, "age_seconds": int(age_seconds),
+                      "assignee": assignee, "threshold_seconds": int(threshold_seconds),
+                      "guard_reason": guard["reason"], "guard_event_ts": int(guard["ts"]),
+                      "guard_expires_at": expires_at},
+            )]
 
     actions = [
         DiagnosticAction(kind="reassign", label="Reassign to a different worker",
@@ -902,8 +995,28 @@ def compute_task_diagnostics(
     for rule in _RULES:
         try:
             out.extend(rule(task, events, runs, now_ts, cfg))
-        except Exception:
-            # A broken rule must never 500 a whole /board request.
+        except Exception as exc:
+            # A broken rule must never 500 a whole /board request — but the
+            # lost coverage stays visible (#165337): log the failure and
+            # surface a board-level diagnostic naming the rule.
+            rule_name = getattr(rule, "__name__", None) or str(rule)
+            task_id = str(_task_field(task, "id") or "")
+            logger.warning(
+                "kanban diagnostics rule %s failed on task %s: %s",
+                rule_name, task_id or "?", exc, exc_info=True,
+            )
+            out.append(Diagnostic(
+                kind="diagnostics_rule_error", severity="warning",
+                title=f"Diagnostics rule failed: {rule_name}",
+                detail=f"The diagnostics rule {rule_name!r} raised {type(exc).__name__} "
+                       f"while inspecting this task, so its signal is missing here (lost "
+                       f"coverage, not delayed). Check the hermes logs for the traceback "
+                       f"and the reported error text.",
+                actions=[_log_hint_action(task_id)] if task_id else [],
+                first_seen_at=now_ts, last_seen_at=now_ts, count=1,
+                data={"rule": rule_name, "error": _error_snippet(str(exc)),
+                      "error_type": type(exc).__name__},
+            ))
             continue
     severity_idx = {s: i for i, s in enumerate(SEVERITY_ORDER)}
     out.sort(key=lambda d: (-severity_idx.get(d.severity, -1), -(d.last_seen_at or 0)))
