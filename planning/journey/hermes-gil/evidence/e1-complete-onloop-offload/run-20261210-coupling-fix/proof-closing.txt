@@ -1,0 +1,31 @@
+# card t_9f101e52 G5 closing - proof.py at HEAD (node + file + guard + range + T5 + bounds)
+# HEAD: a75a58f5326bde6cc8ac94b66cc13d429ebf1127
+# argv: .venv/bin/python planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/proof.py
+[rewritten test] rc=0 (expect 0) tail='1 passed in 1.67s' (expect '1 passed') -> OK
+[affected file] rc=0 (expect 0) tail='27 passed in 23.02s' (expect '27 passed') -> OK
+[M1 guard suite] rc=0 (expect 0) tail='4 passed in 11.92s' (expect '4 passed') -> OK
+[M2 range suites] rc=0 (expect 0) tail='6 passed in 3.18s' (expect '6 passed') -> OK
+[T5 e5-deploy-verification] rc=0 stdout=0B stderr=0B (expect 0/0/0) -> OK
+[T5 e5-deploy-verification-r2] rc=0 stdout=0B stderr=0B (expect 0/0/0) -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/README.md -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/ddl-and-plan-probe.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/freeze_bounds.py -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/green-new-test-landed.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/hook-precommit-first-run-findings.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/hook-precommit.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/machine-state.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/proof.py -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/red-new-test-pre-conversion.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/red-stale-expectation-landed.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/regression-guard-suite.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/regression-range-neighbors.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/regression-test-backend-file.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/t5-live-g1-red-stale.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/t5-live-g2-red-pre.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/t5-live-g3-green.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/t5-live-g4-regression.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/the-diff.txt -> OK
+[bounds] planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/tsuite-first-run.txt -> OK
+[bounds] tests/persistence_sqlite/core/test_backend.py -> OK
+T9F101E52-COUPLING-FIX PROOF: ALL CHECKS PASS (20 pinned bytes)
+# rc: 0

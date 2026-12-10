@@ -1,0 +1,7 @@
+# card t_9f101e52 G5 closing - the T-suite SECOND run, fresh at HEAD post-commit (the twice law)
+# HEAD: a75a58f5326bde6cc8ac94b66cc13d429ebf1127
+# argv: .venv/bin/python -m pytest -q -p no:cacheprovider tests/persistence_sqlite/core/test_backend.py
+# cwd: /Users/user/.hermes/hermes-agent
+...........................                                              [100%]
+27 passed in 20.74s
+# rc: 0

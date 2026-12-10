@@ -1,0 +1,7 @@
+# card t_9f101e52 G5 closing - the M1 guard suite fresh at HEAD
+# HEAD: a75a58f5326bde6cc8ac94b66cc13d429ebf1127
+# argv: .venv/bin/python -m pytest -q -p no:cacheprovider tests/gateway/test_no_onloop_sqlite.py
+# cwd: /Users/user/.hermes/hermes-agent
+....                                                                     [100%]
+4 passed in 10.59s
+# rc: 0
