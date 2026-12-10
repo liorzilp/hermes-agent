@@ -1,0 +1,7 @@
+# card t_9f101e52 G4 - regression neighbor: M2's own range-semantics suites (the prefix probe + the bound arithmetic)
+# HEAD: 44f4016398c1317fcf7fd18c6efefbb426f64949
+# argv: .venv/bin/python -m pytest -q -p no:cacheprovider tests/hermes_state/test_list_meta_prefix_range_scan.py tests/hermes_state/test_prefix_upper_bound.py
+# cwd: /Users/user/.hermes/hermes-agent
+......                                                                   [100%]
+6 passed in 3.52s
+# rc: 0

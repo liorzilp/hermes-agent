@@ -1,0 +1,36 @@
+# card t_9f101e52 G2 (RED) - the NEW range-semantics test against the PRE-CONVERSION engine shape
+# worktree: /Users/user/projects/zbubu/wt-9f101e52-pre @ b2b64a9e63 (pre-epic - the tree M1 started from, the LIKE case-fold engine)
+# the worktree's test file replaced by the rewritten bytes (the file is otherwise identical pre-epic..HEAD)
+# argv: /Users/user/.hermes/hermes-agent/.venv/bin/python -m pytest -q -p no:cacheprovider tests/persistence_sqlite/core/test_backend.py::test_list_prefix_answers_the_store_range_rows_in_key_order
+# cwd: /Users/user/projects/zbubu/wt-9f101e52-pre
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________ test_list_prefix_answers_the_store_range_rows_in_key_order __________
+
+backend = <persistence.sqlite._backend.SQLiteBackend object at 0x10d8dd550>
+scope_a = ProfileScope(profile_dir=PosixPath('/contract-homes/profiles/profile-a'), name='profile-a')
+
+    def test_list_prefix_answers_the_store_range_rows_in_key_order(backend, scope_a):
+        # M2's LIKE->range conversion (80b3e0e619): the prefix door is the half-open BINARY key range
+        # key >= prefix AND key < prefix_upper_bound(prefix), so matching is case-SENSITIVE -- 'LOOP:x'
+        # is stored but no longer answers 'loop:' (the retired ASCII case-fold matched it) -- and the
+        # rows answer in the store's BINARY key order, the PRIMARY KEY order the range seeks, not the
+        # order they were stored: 'loop:a' before 'loop:b' although 'loop:b' was stored first.
+        repository = backend.open(scope_a).state_meta
+        for key in ("loop:b", "LOOP:x", "loop:a", "loopy"):
+            repository.set(key, key.upper())
+        repository.set("loop:b", "again")
+        assert repository.get("LOOP:x") == "LOOP:X"
+>       assert [(entry.key, entry.value) for entry in repository.list_prefix("loop:")] == [
+            ("loop:a", "LOOP:A"), ("loop:b", "again")]
+E       AssertionError: assert [('loop:b', '...a', 'LOOP:A')] == [('loop:a', '...:b', 'again')]
+E         
+E         At index 0 diff: ('loop:b', 'again') != ('loop:a', 'LOOP:A')
+E         Left contains one more item: ('loop:a', 'LOOP:A')
+E         Use -v to get more diff
+
+tests/persistence_sqlite/core/test_backend.py:172: AssertionError
+=========================== short test summary info ============================
+FAILED tests/persistence_sqlite/core/test_backend.py::test_list_prefix_answers_the_store_range_rows_in_key_order
+1 failed in 2.13s
+# rc: 1

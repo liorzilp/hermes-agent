@@ -1,0 +1,7 @@
+# card t_9f101e52 G4 - regression neighbor: the WHOLE affected file post-rewrite (the A/B against tsuite-first-run.txt)
+# HEAD: 44f4016398c1317fcf7fd18c6efefbb426f64949
+# argv: .venv/bin/python -m pytest -q -p no:cacheprovider tests/persistence_sqlite/core/test_backend.py
+# cwd: /Users/user/.hermes/hermes-agent
+...........................                                              [100%]
+27 passed in 13.52s
+# rc: 0

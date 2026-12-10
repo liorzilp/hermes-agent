@@ -1,0 +1,29 @@
+# card t_9f101e52 G1 (RED) - the stale LIKE case-fold expectation on the LANDED tree (the pre receipt)
+# HEAD: 44f4016398c1317fcf7fd18c6efefbb426f64949
+# argv: .venv/bin/python -m pytest -q -p no:cacheprovider tests/persistence_sqlite/core/test_backend.py::test_list_prefix_answers_the_store_like_rows_in_table_order
+# cwd: /Users/user/.hermes/hermes-agent
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_________ test_list_prefix_answers_the_store_like_rows_in_table_order __________
+
+backend = <persistence.sqlite._backend.SQLiteBackend object at 0x1091a8440>
+scope_a = ProfileScope(profile_dir=PosixPath('/contract-homes/profiles/profile-a'), name='profile-a')
+
+    def test_list_prefix_answers_the_store_like_rows_in_table_order(backend, scope_a):
+        # The store's LIKE matches 'LOOP:x' for 'loop:' too, and the rows come back in the order they were stored.
+        repository = backend.open(scope_a).state_meta
+        for key in ("loop:b", "LOOP:x", "loop:a", "loopy"):
+            repository.set(key, key.upper())
+        repository.set("loop:b", "again")
+>       assert [entry.key for entry in repository.list_prefix("loop:")] == ["loop:b", "LOOP:x", "loop:a"]
+E       AssertionError: assert ['loop:a', 'loop:b'] == ['loop:b', 'LOOP:x', 'loop:a']
+E         
+E         At index 0 diff: 'loop:a' != 'loop:b'
+E         Right contains one more item: 'loop:a'
+E         Use -v to get more diff
+
+tests/persistence_sqlite/core/test_backend.py:167: AssertionError
+=========================== short test summary info ============================
+FAILED tests/persistence_sqlite/core/test_backend.py::test_list_prefix_answers_the_store_like_rows_in_table_order
+1 failed in 1.02s
+# rc: 1

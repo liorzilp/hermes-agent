@@ -1,0 +1,12 @@
+# card t_9f101e52 - the engine-semantics probe on the landed tree (grounds the rewritten expectation)
+# argv: .venv/bin/python /Users/user/.hermes/kanban/workspaces/t_9f101e52/probe_ddl.py (open_persistence over a throwaway TMPDIR store; no repo bytes written)
+list_prefix('loop:') -> [('loop:a', 'LOOP:A'), ('loop:b', 'again')]
+get('LOOP:x')        -> LOOP:X
+get('loopy')        -> LOOPY
+state_meta DDL: CREATE TABLE state_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+)
+range PLAN: SEARCH state_meta USING INDEX sqlite_autoindex_state_meta_1 (key>? AND key<?)
+PROBE_OK
+# rc: 0

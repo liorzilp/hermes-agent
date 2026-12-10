@@ -1,0 +1,27 @@
+diff --git a/tests/persistence_sqlite/core/test_backend.py b/tests/persistence_sqlite/core/test_backend.py
+index 2a3feb8876..ebb8264a34 100644
+--- a/tests/persistence_sqlite/core/test_backend.py
++++ b/tests/persistence_sqlite/core/test_backend.py
+@@ -158,13 +158,19 @@ def test_read_only_backend_reads_refuses_writes_and_never_creates(backend, scope
+         reader.close()
+ 
+ 
+-def test_list_prefix_answers_the_store_like_rows_in_table_order(backend, scope_a):
+-    # The store's LIKE matches 'LOOP:x' for 'loop:' too, and the rows come back in the order they were stored.
++def test_list_prefix_answers_the_store_range_rows_in_key_order(backend, scope_a):
++    # M2's LIKE->range conversion (80b3e0e619): the prefix door is the half-open BINARY key range
++    # key >= prefix AND key < prefix_upper_bound(prefix), so matching is case-SENSITIVE -- 'LOOP:x'
++    # is stored but no longer answers 'loop:' (the retired ASCII case-fold matched it) -- and the
++    # rows answer in the store's BINARY key order, the PRIMARY KEY order the range seeks, not the
++    # order they were stored: 'loop:a' before 'loop:b' although 'loop:b' was stored first.
+     repository = backend.open(scope_a).state_meta
+     for key in ("loop:b", "LOOP:x", "loop:a", "loopy"):
+         repository.set(key, key.upper())
+     repository.set("loop:b", "again")
+-    assert [entry.key for entry in repository.list_prefix("loop:")] == ["loop:b", "LOOP:x", "loop:a"]
++    assert repository.get("LOOP:x") == "LOOP:X"
++    assert [(entry.key, entry.value) for entry in repository.list_prefix("loop:")] == [
++        ("loop:a", "LOOP:A"), ("loop:b", "again")]
+ 
+ 
+ @pytest.mark.parametrize(("raised", "expected"), [
