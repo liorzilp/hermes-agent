@@ -1,0 +1,22 @@
+F..                                                                      [100%]
+=================================== FAILURES ===================================
+________________ test_the_prefix_probe_plans_as_an_index_search ________________
+
+store = <persistence_assembly.Persistence object at 0x10d08b770>
+prefix_reads = [("SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", ('heartbeat:%',))]
+
+    def test_the_prefix_probe_plans_as_an_index_search(store, prefix_reads):
+        """EXPLAIN QUERY PLAN of the statement the shipped prefix door runs must show
+        SEARCH (index seek), never a SCAN."""
+        store.state_meta.list_prefix("heartbeat:")
+        assert prefix_reads, 'the prefix door ran no state_meta SELECT to assert over'
+        for sql, params in prefix_reads:
+            plan = _plan(store, sql, params)
+>           assert "SEARCH state_meta" in plan, plan
+E           AssertionError: SCAN state_meta
+E           assert 'SEARCH state_meta' in 'SCAN state_meta'
+
+tests/hermes_state/test_list_meta_prefix_range_scan.py:67: AssertionError
+=========================== short test summary info ============================
+FAILED tests/hermes_state/test_list_meta_prefix_range_scan.py::test_the_prefix_probe_plans_as_an_index_search
+1 failed, 2 passed in 2.25s

@@ -1,0 +1,26 @@
+## test_chat_admission_and_turn_settlement_never_touch_sqlite_on_the_loop
+  read@gateway/session_api.py:restore_api_session
+  read@gateway/session_api_turn.py:_admit_api_payload
+  read@gateway/session_api_turn.py:admit_api_steps
+  read@gateway/session_api_turn.py:observe_api_turn
+  read@gateway/session_authority.py:_handle
+  read@gateway/session_authority.py:_pending_rows
+  read@gateway/session_authority.py:logical_owner
+  read@gateway/session_authority.py:physical_target
+  read@gateway/session_persistence.py:_load_routing_rows_locked
+  read@gateway/session_results.py:admission_result
+
+## test_a_replayed_terminal_turn_reads_its_result_off_the_loop
+  read@gateway/session_api_turn.py:observe_api_turn
+  read@gateway/session_results.py:admission_result
+
+## test_the_authority_claim_pump_reads_off_the_loop
+  read@gateway/session_api.py:restore_api_session
+  read@gateway/session_authority.py:_handle
+  read@gateway/session_authority.py:_pending_rows
+  read@gateway/session_authority.py:physical_target
+  read@gateway/session_viewer_close.py:_busy
+
+## test_the_pending_publish_route_reads_its_snapshot_off_the_loop
+  read@gateway/session_authority.py:_handle
+  read@gateway/session_authority.py:_pending_rows
