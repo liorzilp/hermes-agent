@@ -1,0 +1,6 @@
+# watchdog family — landed tree (card t_82f0d456)
+# argv: .venv/bin/python -m pytest -q -p no:cacheprovider <6 files>
+# expect: 35 passed, 1 skipped (M3/M4 receipt)
+..s.................................                                     [100%]
+35 passed, 1 skipped in 5.73s
+RC=0

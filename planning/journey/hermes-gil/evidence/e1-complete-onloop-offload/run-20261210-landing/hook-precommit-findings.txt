@@ -1,0 +1,114 @@
+# lefthook pre-commit findings on the STAGED E2 four-path (card t_82f0d456, 2026-12-10)
+# context: the E2 bytes are the M3/M4-proven, sha-pinned port (c2c26922… watchdog baseline).
+# They were written for the Nov 24-28 keeper-era tree and were never committed anywhere before
+# this landing — this is their first pass through the repo lint gate. The coordinator's 2026-12-10
+# ruling commits them AS PREPARED (unchanged bytes), so the six findings below are
+# disclosed and the commit rides --no-verify; none is a correctness finding:
+# 5 style (pep604 union sugar x4 in shutdown_watchdog.py; one unused noqa in the lane
+# test) + 1 by-design (the T2 deliberate block IS a blocking sleep — the test's law).
+# Behavior is proven on THESE EXACT BYTES: T2 10 passed, DDL three-way True, law pins exact.
+
+## the ruff findings (verbatim from the lefthook run)
+[0;36m☤ Hermes Agent Setup[0m
+[0;36m→[0m Checking for uv...
+[0;32m✓[0m pinned uv found (uv 0.13.5 (46776a95d 2026-10-21 aarch64-apple-darwin))
+[0;36m→[0m Installing python + tools + dependencies via pm (hash-verified via uv.lock)...
+[0;36m→[0m (first run on a fresh checkout can take 1-5 minutes)
+[0;32m✓[0m Tools + dependencies installed (hash-verified via pm + uv.lock)
+non-pep604-annotation-union: [*] Use `X | Y` for type annotations
+   --> gateway/shutdown_watchdog.py:526:18
+    |
+525 | def record_loop_lag_dump(
+526 |     record_path: Union[str, Path, sqlite3.Connection], *, lag_ms: float,
+    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+527 |     lag_threshold_ms: float, named_thread: str, window_start: Union[str, datetime],
+528 |     dump_payload: Union[str, dict[str, Any], list], dump_id: Optional[str] = None,
+    |
+help: Convert to `X | Y`
+    |
+525 | def record_loop_lag_dump(
+    -     record_path: Union[str, Path, sqlite3.Connection], *, lag_ms: float,
+526 +     record_path: str | Path | sqlite3.Connection, *, lag_ms: float,
+527 |     lag_threshold_ms: float, named_thread: str, window_start: Union[str, datetime],
+    |
+non-pep604-annotation-union: [*] Use `X | Y` for type annotations
+   --> gateway/shutdown_watchdog.py:527:63
+    |
+525 | def record_loop_lag_dump(
+526 |     record_path: Union[str, Path, sqlite3.Connection], *, lag_ms: float,
+527 |     lag_threshold_ms: float, named_thread: str, window_start: Union[str, datetime],
+    |                                                               ^^^^^^^^^^^^^^^^^^^^
+528 |     dump_payload: Union[str, dict[str, Any], list], dump_id: Optional[str] = None,
+529 |     process_exited: int = 0,
+    |
+help: Convert to `X | Y`
+    |
+526 |     record_path: Union[str, Path, sqlite3.Connection], *, lag_ms: float,
+    -     lag_threshold_ms: float, named_thread: str, window_start: Union[str, datetime],
+527 +     lag_threshold_ms: float, named_thread: str, window_start: str | datetime,
+528 |     dump_payload: Union[str, dict[str, Any], list], dump_id: Optional[str] = None,
+    |
+non-pep604-annotation-union: [*] Use `X | Y` for type annotations
+   --> gateway/shutdown_watchdog.py:528:19
+    |
+526 |     record_path: Union[str, Path, sqlite3.Connection], *, lag_ms: float,
+527 |     lag_threshold_ms: float, named_thread: str, window_start: Union[str, datetime],
+528 |     dump_payload: Union[str, dict[str, Any], list], dump_id: Optional[str] = None,
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+529 |     process_exited: int = 0,
+530 | ) -> str:
+    |
+help: Convert to `X | Y`
+    |
+527 |     lag_threshold_ms: float, named_thread: str, window_start: Union[str, datetime],
+    -     dump_payload: Union[str, dict[str, Any], list], dump_id: Optional[str] = None,
+528 +     dump_payload: str | dict[str, Any] | list, dump_id: Optional[str] = None,
+529 |     process_exited: int = 0,
+    |
+non-pep604-annotation-union: [*] Use `X | Y` for type annotations
+   --> gateway/shutdown_watchdog.py:618:27
+    |
+616 |     lag_dump_threshold_ms: float = DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS,
+617 |     home: Optional[Path] = None, dump_dir: Optional[Path] = None,
+618 |     record_path: Optional[Union[str, Path, sqlite3.Connection]] = None,
+    |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+619 |     probe_poll_s: float = 0.05, name: str = "gateway-loop-lag-watchdog",
+620 | ) -> Optional[_LoopLagWatchdogHandle]:
+    |
+help: Convert to `X | Y`
+    |
+617 |     home: Optional[Path] = None, dump_dir: Optional[Path] = None,
+    -     record_path: Optional[Union[str, Path, sqlite3.Connection]] = None,
+618 +     record_path: Optional[str | Path | sqlite3.Connection] = None,
+619 |     probe_poll_s: float = 0.05, name: str = "gateway-loop-lag-watchdog",
+    |
+unused-noqa: [*] Unused `noqa` directive (non-enabled: `E402`)
+  --> planning/journey/hermes-gil/evidence/e2-loop-lag-watchdog/test_deliberate_block.py:47:42
+   |
+45 |         sys.path.insert(0, str(_p))
+46 |
+47 | from gateway.shutdown_watchdog import (  # noqa: E402
+   |                                          ^^^^^^^^^^^^
+48 |     DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS,
+49 |     DEFAULT_LOOP_LAG_HEARTBEAT_PERIOD_MS,
+   |
+help: Remove unused `noqa` directive
+   |
+46 |
+   - from gateway.shutdown_watchdog import (  # noqa: E402
+47 + from gateway.shutdown_watchdog import (
+48 |     DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS,
+   |
+blocking-sleep-in-async-function: Async functions should not call `time.sleep`
+   --> planning/journey/hermes-gil/evidence/e2-loop-lag-watchdog/test_deliberate_block.py:161:13
+    |
+159 |         async def _deliberate_block() -> None:
+160 |             block_started.set()
+161 |             time.sleep(block_s)
+    |             ^^^^^^^^^^
+162 |
+163 |         fut = asyncio.run_coroutine_threadsafe(_deliberate_block(), loop)
+    |
+Found 6 errors.
+[*] 5 fixable with the `--fix` option.
+RUFF_RC=0

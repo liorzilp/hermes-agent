@@ -1,0 +1,2819 @@
+# persistence family — landed tree (card t_82f0d456)
+# argv: .venv/bin/python -m pytest -q -p no:cacheprovider tests/persistence_sqlite/housekeeping tests/persistence_sqlite/core
+# expect (M2 baseline): housekeeping 9 pre-existing auto-vacuum failures (A/B-identical), core green
+..F.FF.F.FF....F..FF.................................................... [  5%]
+........................................................................ [ 11%]
+....................................................................F... [ 17%]
+......................................................FFF............... [ 22%]
+.......................ss...sssss..ssssss..s.s.......................... [ 28%]
+....Fsssssss................................................FFF......... [ 34%]
+..............F.................FF...................................... [ 39%]
+..ss.......F.........F............................F..................... [ 45%]
+.......F.F..............F............................................... [ 51%]
+..............................................................s........s [ 56%]
+........sssssssssssssss................................................. [ 62%]
+...............F.......................s................................ [ 68%]
+........................................................................ [ 73%]
+.......F...........................s..Fsss.sss.........F....F.FF.FFF...F [ 79%]
+FFFFFFFFF....................ssssssssFFFF.F...F.............F........... [ 85%]
+...F..FFFFFFF..FF.F..FEF.FF.sF.....s........F........................... [ 90%]
+.s..............................................F......................s [ 96%]
+sss.ss....................................                               [100%]
+==================================== ERRORS ====================================
+____ ERROR at teardown of test_interrupted_snapshot_rolls_back_destination _____
+
+>   monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+                                                   ^^^^^^^^^^^
+E   StopIteration
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:742: StopIteration
+
+The above exception was the direct cause of the following exception:
+
+cls = <class '_pytest.runner.CallInfo'>
+func = <function call_and_report.<locals>.<lambda> at 0x1154f47d0>
+when = 'teardown'
+reraise = (<class '_pytest.outcomes.Exit'>, <class 'KeyboardInterrupt'>)
+
+    @classmethod
+    def from_call(
+        cls,
+        func: Callable[[], TResult],
+        when: Literal["collect", "setup", "call", "teardown"],
+        reraise: type[BaseException] | tuple[type[BaseException], ...] | None = None,
+    ) -> CallInfo[TResult]:
+        """Call func, wrapping the result in a CallInfo.
+    
+        :param func:
+            The function to call. Called without arguments.
+        :type func: Callable[[], _pytest.runner.TResult]
+        :param when:
+            The phase in which the function is called.
+        :param reraise:
+            Exception or exceptions that shall propagate if raised by the
+            function, instead of being wrapped in the CallInfo.
+        """
+        excinfo = None
+        instant = timing.Instant()
+        try:
+>           result: TResult | None = func()
+                                     ^^^^^^
+
+.venv/lib/python3.14/site-packages/_pytest/runner.py:361: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+.venv/lib/python3.14/site-packages/_pytest/runner.py:250: in <lambda>
+    lambda: runtest_hook(item=item, **kwds),
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.venv/lib/python3.14/site-packages/pluggy/_caller.py:197: in __call__
+    return self._hookexec(
+.venv/lib/python3.14/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.venv/lib/python3.14/site-packages/_pytest/logging.py:873: in pytest_runtest_teardown
+    yield
+.venv/lib/python3.14/site-packages/_pytest/capture.py:905: in pytest_runtest_teardown
+    return (yield)
+            ^^^^^
+.venv/lib/python3.14/site-packages/_pytest/runner.py:199: in pytest_runtest_teardown
+    item.session._setupstate.teardown_exact(nextitem)
+.venv/lib/python3.14/site-packages/_pytest/runner.py:579: in teardown_exact
+    raise exceptions[0]
+.venv/lib/python3.14/site-packages/_pytest/runner.py:568: in teardown_exact
+    fin()
+.venv/lib/python3.14/site-packages/_pytest/fixtures.py:1166: in finish
+    raise exceptions[0]
+.venv/lib/python3.14/site-packages/_pytest/fixtures.py:1156: in finish
+    fin()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+fixturefunc = <function _close_leaked_session_dbs at 0x10bafac40>
+it = <generator object _close_leaked_session_dbs at 0x11549f6a0>
+
+    def _teardown_yield_fixture(fixturefunc, it) -> None:
+        """Execute the teardown of a fixture function by advancing the iterator
+        after the yield and ensure the iteration ends (if not it means there is
+        more than one yield in the function)."""
+        try:
+>           next(it)
+E           RuntimeError: generator raised StopIteration
+
+.venv/lib/python3.14/site-packages/_pytest/fixtures.py:1014: RuntimeError
+=================================== FAILURES ===================================
+__________ TestVacuum.test_auto_maintenance_records_successful_vacuum __________
+
+self = <tests.persistence_sqlite.housekeeping.test_auto_prune_and_vacuum.TestVacuum object at 0x10c8c8910>
+db = <persistence.sqlite._holder.StoreHolder object at 0x11078a660>
+store = <persistence.sqlite._backend.SQLiteStore object at 0x1107a6ad0>
+admin = <persistence.sqlite.admin.store.SQLiteStoreAdmin object at 0x110789a90>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1103a5c70>
+
+    def test_auto_maintenance_records_successful_vacuum(self, db, store, admin, monkeypatch):
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(3))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: 0.5)  # ratio gate open
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+    
+        result = _maintain(store, admin, min_interval_hours=0)
+    
+>       assert result["vacuumed"] is True
+E       assert False is True
+
+tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py:47: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+________ TestVacuum.test_auto_maintenance_retries_after_vacuum_interval ________
+
+self = <tests.persistence_sqlite.housekeeping.test_auto_prune_and_vacuum.TestVacuum object at 0x10c8cc770>
+db = <persistence.sqlite._holder.StoreHolder object at 0x11078a7b0>
+store = <persistence.sqlite._backend.SQLiteStore object at 0x1107a5e50>
+admin = <persistence.sqlite.admin.store.SQLiteStoreAdmin object at 0x1107a6490>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110706be0>
+
+    def test_auto_maintenance_retries_after_vacuum_interval(self, db, store, admin, monkeypatch):
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(3))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: 0.5)  # ratio gate open
+        db.set_meta("last_vacuum", str(time.time() - 31 * 86400))
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+    
+        result = _maintain(store, admin,
+            min_interval_hours=0,
+            min_vacuum_interval_days=30,
+        )
+    
+>       assert result["vacuumed"] is True
+E       assert False is True
+
+tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py:78: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+_________ TestVacuum.test_auto_maintenance_retries_after_failed_vacuum _________
+
+self = <tests.persistence_sqlite.housekeeping.test_auto_prune_and_vacuum.TestVacuum object at 0x10c8cc640>
+db = <persistence.sqlite._holder.StoreHolder object at 0x11078acf0>
+store = <persistence.sqlite._backend.SQLiteStore object at 0x1107a6710>
+admin = <persistence.sqlite.admin.store.SQLiteStoreAdmin object at 0x11098e2c0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11097db50>
+
+    def test_auto_maintenance_retries_after_failed_vacuum(self, db, store, admin, monkeypatch):
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(3))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: 0.5)  # ratio gate open
+        vacuum_calls = []
+    
+        def fail_first_vacuum():
+            vacuum_calls.append(True)
+            if len(vacuum_calls) == 1:
+                raise RuntimeError("vacuum failed")
+    
+        monkeypatch.setattr(admin, "vacuum", fail_first_vacuum)
+    
+        first = _maintain(store, admin, min_interval_hours=0)
+    
+        assert first["vacuumed"] is False
+        assert db.get_meta("last_vacuum") is None
+    
+        second = _maintain(store, admin, min_interval_hours=0)
+    
+>       assert second["vacuumed"] is True
+E       assert False is True
+
+tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py:100: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+________ TestVacuum.test_auto_maintenance_vacuums_above_freelist_ratio _________
+
+self = <tests.persistence_sqlite.housekeeping.test_auto_prune_and_vacuum.TestVacuum object at 0x10c82dae0>
+db = <persistence.sqlite._holder.StoreHolder object at 0x11078aba0>
+store = <persistence.sqlite._backend.SQLiteStore object at 0x110831950>
+admin = <persistence.sqlite.admin.store.SQLiteStoreAdmin object at 0x1105ecdd0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110982c60>
+
+    def test_auto_maintenance_vacuums_above_freelist_ratio(self, db, store, admin, monkeypatch):
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(1))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: 0.40)
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+    
+        result = _maintain(store, admin, min_interval_hours=0)
+    
+>       assert result["vacuumed"] is True
+E       assert False is True
+
+tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py:130: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+_ TestVacuum.test_auto_maintenance_unknown_freelist_ratio_falls_back_to_time_throttle _
+
+self = <tests.persistence_sqlite.housekeeping.test_auto_prune_and_vacuum.TestVacuum object at 0x10c83ad50>
+db = <persistence.sqlite._holder.StoreHolder object at 0x110788d70>
+store = <persistence.sqlite._backend.SQLiteStore object at 0x1107a65d0>
+admin = <persistence.sqlite.admin.store.SQLiteStoreAdmin object at 0x1109a8af0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10f935a90>
+
+    def test_auto_maintenance_unknown_freelist_ratio_falls_back_to_time_throttle(self, db, store, admin, monkeypatch):
+        """If the pragmas cannot be read, don't silently disable VACUUM forever."""
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(1))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: None)
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+    
+        result = _maintain(store, admin, min_interval_hours=0)
+    
+>       assert result["vacuumed"] is True
+E       assert False is True
+
+tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py:157: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+_____ TestVacuum.test_auto_maintenance_ratio_gate_threshold_is_overridable _____
+
+self = <tests.persistence_sqlite.housekeeping.test_auto_prune_and_vacuum.TestVacuum object at 0x10c83ac50>
+db = <persistence.sqlite._holder.StoreHolder object at 0x110789e80>
+store = <persistence.sqlite._backend.SQLiteStore object at 0x1107a60d0>
+admin = <persistence.sqlite.admin.store.SQLiteStoreAdmin object at 0x1108e4750>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10f937930>
+
+    def test_auto_maintenance_ratio_gate_threshold_is_overridable(self, db, store, admin, monkeypatch):
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(1))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: 0.10)
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+    
+        result = _maintain(store, admin,
+            min_interval_hours=0, min_vacuum_freelist_ratio=0.05
+        )
+    
+>       assert result["vacuumed"] is True
+E       assert False is True
+
+tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py:171: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+_ TestAutoMaintenance.test_first_run_prunes_and_vacuums_when_mostly_reclaimable _
+
+self = <tests.persistence_sqlite.housekeeping.test_auto_prune_and_vacuum.TestAutoMaintenance object at 0x10c8c9bd0>
+db = <persistence.sqlite._holder.StoreHolder object at 0x110789be0>
+store = <persistence.sqlite._backend.SQLiteStore object at 0x1108e2d50>
+admin = <persistence.sqlite.admin.store.SQLiteStoreAdmin object at 0x1109a7cb0>
+
+    def test_first_run_prunes_and_vacuums_when_mostly_reclaimable(self, db, store, admin):
+        """Pruning the bulk of the file's pages crosses the 25% gate → VACUUM runs."""
+        create_session(db, session_id="new", source="cli")  # active, must survive
+        append_message(db, session_id="new", role="user", content="hi")
+        for i in range(6):
+            sid = f"old{i}"
+            self._make_old_ended(db, sid, days_old=100)
+            for _ in range(20):
+                append_message(db, session_id=sid, role="assistant", content="z" * 4000)
+            # Keep the row aged: append_message bumps activity, prune ages by
+            # latest message, so push the message timestamps back too.
+            db._conn.execute(
+                "UPDATE messages SET timestamp = ? WHERE session_id = ?",
+                (time.time() - 100 * 86400, sid),
+            )
+        db._conn.commit()
+    
+        result = _maintain(store, admin, retention_days=90)
+        assert result["skipped"] is False
+        assert result["pruned"] == 6
+        assert result["freelist_ratio"] > 0.25
+>       assert result["vacuumed"] is True
+E       assert False is True
+
+tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py:284: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+________ test_auto_vacuum_skips_while_a_foreign_process_holds_the_store ________
+
+backend = <persistence.sqlite._backend.SQLiteBackend object at 0x110ceb5f0>
+scope_a = ProfileScope(profile_dir=PosixPath('/contract-homes/profiles/profile-a'), name='profile-a')
+
+    def test_auto_vacuum_skips_while_a_foreign_process_holds_the_store(backend, scope_a):
+        store = _seeded_store(backend, scope_a)
+        db = store.holder()
+        admin = backend.open_store_admin(scope_a, read_only=False)
+        holder = subprocess.Popen(
+            [sys.executable, "-c", _HOLDER, str(db.db_path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            assert holder.stdout.readline().strip() == "ready"
+            result = _auto_maintenance(store, admin)
+            assert result["pruned"] == 1
+            assert result["vacuumed"] is False
+            assert result.get("vacuum_skipped_holders")
+    
+            # Control: the same call VACUUMs once the holder is gone.
+            holder.stdin.close()
+            holder.wait(timeout=10)
+            db.set_meta("last_auto_prune", "0")
+            create_session(db, "old2", "cli")
+            end_session(db, "old2", "done")
+            again = _auto_maintenance(store, admin)
+>           assert again["vacuumed"] is True
+E           assert False is True
+
+tests/persistence_sqlite/housekeeping/test_auto_vacuum_holder_gate.py:69: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+_____ test_auto_vacuum_is_not_starved_by_a_retired_write_fenced_generation _____
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_auto_vacuum_is_not_starve0')
+scope_a = ProfileScope(profile_dir=PosixPath('/contract-homes/profiles/profile-a'), name='profile-a')
+
+    def test_auto_vacuum_is_not_starved_by_a_retired_write_fenced_generation(tmp_path, scope_a):
+        """One inode replacement must not stop auto-VACUUM for the process lifetime.
+    
+        The retired generation is never released (a gateway holds its store until shutdown), so a gate that
+        counted it would report ``vacuum_skipped_holders`` on every later round and the store would grow
+        without bound.
+        """
+        db_path = tmp_path / "state.db"
+        _seed(db_path)
+    
+        parked = registry.acquire(db_path)
+        try:
+            # Recovery swap / backup restore shape: the file is replaced, so the next acquire RETIRES
+            # ``parked`` (still open, still held, already write-fenced) and opens a fresh generation.
+            replacement = tmp_path / "replacement.db"
+            shutil.copy2(db_path, replacement)
+            replacement.replace(db_path)
+            current = registry.acquire(db_path)
+            try:
+                assert current is not parked, "inode replacement did not mint a new generation"
+                backend = SQLiteBackend.lending(scope_a.hermes_home_key, current)
+                store = backend.open(scope_a)
+                admin = backend.open_store_admin(scope_a, read_only=False)
+                for round_index in range(3):  # consecutive rounds, fresh prunable rows each time
+                    _make_prunable(current, f"old-{round_index}")
+                    result = _auto_maintenance(store, admin)
+                    assert result["pruned"] >= 1, (round_index, result)
+>                   assert result["vacuumed"] is True, (round_index, result)
+E                   AssertionError: (0, {'skipped': False, 'pruned': 2, 'closed': 0, 'vacuumed': False, ...})
+E                   assert False is True
+
+tests/persistence_sqlite/housekeeping/test_auto_vacuum_in_process_holder_gate.py:75: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+_________ test_list_prefix_answers_the_store_like_rows_in_table_order __________
+
+backend = <persistence.sqlite._backend.SQLiteBackend object at 0x110dca6d0>
+scope_a = ProfileScope(profile_dir=PosixPath('/contract-homes/profiles/profile-a'), name='profile-a')
+
+    def test_list_prefix_answers_the_store_like_rows_in_table_order(backend, scope_a):
+        # The store's LIKE matches 'LOOP:x' for 'loop:' too, and the rows come back in the order they were stored.
+        repository = backend.open(scope_a).state_meta
+        for key in ("loop:b", "LOOP:x", "loop:a", "loopy"):
+            repository.set(key, key.upper())
+        repository.set("loop:b", "again")
+>       assert [entry.key for entry in repository.list_prefix("loop:")] == ["loop:b", "LOOP:x", "loop:a"]
+E       AssertionError: assert ['loop:a', 'loop:b'] == ['loop:b', 'LOOP:x', 'loop:a']
+E         
+E         At index 0 diff: 'loop:a' != 'loop:b'
+E         Right contains one more item: 'loop:a'
+E         Use -v to get more diff
+
+tests/persistence_sqlite/core/test_backend.py:167: AssertionError
+_ TestDetectCrossVmFs.test_only_virtiofs_and_9p_mounts_are_flagged[/data/agent-True] _
+
+self = <tests.persistence_sqlite.core.test_cross_vm_fs_wal_refusal.TestDetectCrossVmFs object at 0x10cee1810>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_only_virtiofs_and_9p_moun0')
+path = '/data/agent', expected = True
+
+    @pytest.mark.parametrize("path,expected", [
+        ("/data/agent", True),          # fuse.virtiofs bind mount
+        ("/mnt/host/db", True),         # 9p bind mount
+        ("/mnt/my share/db", True),     # octal-escaped mount point
+        ("/home/user/.hermes", False),  # ext4 root
+        ("/data/native/db", False),     # ext4 mounted over the virtiofs tree — longest prefix wins
+        ("/datastore", False),          # sibling path sharing a prefix string, not a mount prefix
+    ])
+    def test_only_virtiofs_and_9p_mounts_are_flagged(self, tmp_path, path, expected):
+        mi = _mountinfo(tmp_path, [ROOT_EXT4, BIND_VIRTIOFS, BIND_9P, NESTED_EXT4, SPACE_VIRTIOFS])
+>       assert _detect_cross_vm_fs(path, mountinfo_path=mi) is expected
+E       AssertionError: assert False is True
+E        +  where False = _detect_cross_vm_fs('/data/agent', mountinfo_path='/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_only_virtiofs_and_9p_moun0/mountinfo')
+
+tests/persistence_sqlite/core/test_cross_vm_fs_wal_refusal.py:42: AssertionError
+_ TestDetectCrossVmFs.test_only_virtiofs_and_9p_mounts_are_flagged[/mnt/host/db-True] _
+
+self = <tests.persistence_sqlite.core.test_cross_vm_fs_wal_refusal.TestDetectCrossVmFs object at 0x10cee1950>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_only_virtiofs_and_9p_moun1')
+path = '/mnt/host/db', expected = True
+
+    @pytest.mark.parametrize("path,expected", [
+        ("/data/agent", True),          # fuse.virtiofs bind mount
+        ("/mnt/host/db", True),         # 9p bind mount
+        ("/mnt/my share/db", True),     # octal-escaped mount point
+        ("/home/user/.hermes", False),  # ext4 root
+        ("/data/native/db", False),     # ext4 mounted over the virtiofs tree — longest prefix wins
+        ("/datastore", False),          # sibling path sharing a prefix string, not a mount prefix
+    ])
+    def test_only_virtiofs_and_9p_mounts_are_flagged(self, tmp_path, path, expected):
+        mi = _mountinfo(tmp_path, [ROOT_EXT4, BIND_VIRTIOFS, BIND_9P, NESTED_EXT4, SPACE_VIRTIOFS])
+>       assert _detect_cross_vm_fs(path, mountinfo_path=mi) is expected
+E       AssertionError: assert False is True
+E        +  where False = _detect_cross_vm_fs('/mnt/host/db', mountinfo_path='/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_only_virtiofs_and_9p_moun1/mountinfo')
+
+tests/persistence_sqlite/core/test_cross_vm_fs_wal_refusal.py:42: AssertionError
+_ TestDetectCrossVmFs.test_only_virtiofs_and_9p_mounts_are_flagged[/mnt/my share/db-True] _
+
+self = <tests.persistence_sqlite.core.test_cross_vm_fs_wal_refusal.TestDetectCrossVmFs object at 0x10cf716e0>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_only_virtiofs_and_9p_moun2')
+path = '/mnt/my share/db', expected = True
+
+    @pytest.mark.parametrize("path,expected", [
+        ("/data/agent", True),          # fuse.virtiofs bind mount
+        ("/mnt/host/db", True),         # 9p bind mount
+        ("/mnt/my share/db", True),     # octal-escaped mount point
+        ("/home/user/.hermes", False),  # ext4 root
+        ("/data/native/db", False),     # ext4 mounted over the virtiofs tree — longest prefix wins
+        ("/datastore", False),          # sibling path sharing a prefix string, not a mount prefix
+    ])
+    def test_only_virtiofs_and_9p_mounts_are_flagged(self, tmp_path, path, expected):
+        mi = _mountinfo(tmp_path, [ROOT_EXT4, BIND_VIRTIOFS, BIND_9P, NESTED_EXT4, SPACE_VIRTIOFS])
+>       assert _detect_cross_vm_fs(path, mountinfo_path=mi) is expected
+E       AssertionError: assert False is True
+E        +  where False = _detect_cross_vm_fs('/mnt/my share/db', mountinfo_path='/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_only_virtiofs_and_9p_moun2/mountinfo')
+
+tests/persistence_sqlite/core/test_cross_vm_fs_wal_refusal.py:42: AssertionError
+______ test_fresh_fts_bootstrap_does_not_publish_schema_without_admission ______
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_fresh_fts_bootstrap_does_0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10cfe9080>
+
+    def test_fresh_fts_bootstrap_does_not_publish_schema_without_admission(tmp_path, monkeypatch):
+        """A fresh opener that loses admission leaves no partially initialized FTS surface."""
+        db_path = tmp_path / "state.db"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _HOLD_ADMISSION_SCRIPT, str(db_path)],
+            cwd=Path(__file__).resolve().parents[3],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            assert proc.stdout.readline().strip() == "locked"
+            monkeypatch.setattr(common, "_FTS_REBUILD_LOCK_TIMEOUT_SECONDS", 0.1)
+    
+            deferred = StoreHolder(db_path=db_path)
+            try:
+                assert deferred._fts_stale is True
+                assert deferred._fts_enabled is False
+                assert deferred._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name = 'messages_fts'"
+                ).fetchone() is None
+            finally:
+                deferred.close()
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+    
+        recovered = StoreHolder(db_path=db_path)
+        try:
+>           assert recovered._fts_stale is False
+E           assert True is False
+E            +  where True = <persistence.sqlite._holder.StoreHolder object at 0x111d31940>._fts_stale
+
+tests/persistence_sqlite/core/test_fts_fresh_bootstrap_admission.py:69: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state:common.py:393 FTS rebuild lock /private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_fresh_fts_bootstrap_does_0/state.db.fts_rebuild.lock held by another process for more than 0s — deferring this rebuild to avoid racing the holder (the stale-FTS breadcrumb keeps it retryable). Recorded holder: pid 54570, acquired 1s ago.
+WARNING  hermes_state:_schema.py:1483 Deferred startup FTS rebuild: another process holds the rebuild authority for this state.db; detaching FTS sync until the stale-index recovery path rebuilds it.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 1).
+______ test_progress_reports_teardown_rows_and_vacuum_liveness[vacuum-ok] ______
+
+legacy_db = <persistence.sqlite._holder.StoreHolder object at 0x111d31400>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1109ebbd0>
+vacuum_fails = False
+
+    @pytest.mark.parametrize("vacuum_fails", [False, True], ids=["vacuum-ok", "vacuum-fails"])
+    def test_progress_reports_teardown_rows_and_vacuum_liveness(legacy_db, monkeypatch, vacuum_fails):
+        monkeypatch.setattr(_maintenance, "_VACUUM_TICK_S", 0.01)
+        events, in_vacuum, ticked_in_vacuum = [], threading.Event(), threading.Event()
+    
+        def progress(info):
+            events.append(info)
+            if info["phase"] == "vacuum" and in_vacuum.is_set():
+                ticked_in_vacuum.set()
+    
+        # Hold the VACUUM statement (SQLite's own progress hook) until a tick arrives while it runs.
+        vacuum_started = []
+        legacy_db._conn.set_trace_callback(lambda sql: vacuum_started.append(sql) if sql.strip() == "VACUUM" else None)
+    
+        def hold_vacuum():
+            if not vacuum_started or in_vacuum.is_set():
+                return 0
+            in_vacuum.set()
+            ticked_in_vacuum.wait(10)
+            return 1 if vacuum_fails else 0  # non-zero interrupts the VACUUM
+    
+        legacy_db._conn.set_progress_handler(hold_vacuum, 100)
+        result = _FtsStorageOptimizer(legacy_db).optimize_fts_storage(progress_cb=progress, vacuum=True)
+    
+>       assert result == {"ok": True, "vacuumed": not vacuum_fails}
+E       AssertionError: assert {'ok': True, ...ed': 'in_use'} == {'ok': True, 'vacuumed': True}
+E         
+E         Omitting 1 identical items, use -vv to show
+E         Differing items:
+E         {'vacuumed': False} != {'vacuumed': True}
+E         Left contains 1 more item:
+E         {'vacuum_skipped': 'in_use'}
+E         Use -v to get more diff
+
+tests/persistence_sqlite/core/test_fts_optimize_progress.py:71: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+____ test_progress_reports_teardown_rows_and_vacuum_liveness[vacuum-fails] _____
+
+legacy_db = <persistence.sqlite._holder.StoreHolder object at 0x110c1acf0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10fa15320>
+vacuum_fails = True
+
+    @pytest.mark.parametrize("vacuum_fails", [False, True], ids=["vacuum-ok", "vacuum-fails"])
+    def test_progress_reports_teardown_rows_and_vacuum_liveness(legacy_db, monkeypatch, vacuum_fails):
+        monkeypatch.setattr(_maintenance, "_VACUUM_TICK_S", 0.01)
+        events, in_vacuum, ticked_in_vacuum = [], threading.Event(), threading.Event()
+    
+        def progress(info):
+            events.append(info)
+            if info["phase"] == "vacuum" and in_vacuum.is_set():
+                ticked_in_vacuum.set()
+    
+        # Hold the VACUUM statement (SQLite's own progress hook) until a tick arrives while it runs.
+        vacuum_started = []
+        legacy_db._conn.set_trace_callback(lambda sql: vacuum_started.append(sql) if sql.strip() == "VACUUM" else None)
+    
+        def hold_vacuum():
+            if not vacuum_started or in_vacuum.is_set():
+                return 0
+            in_vacuum.set()
+            ticked_in_vacuum.wait(10)
+            return 1 if vacuum_fails else 0  # non-zero interrupts the VACUUM
+    
+        legacy_db._conn.set_progress_handler(hold_vacuum, 100)
+        result = _FtsStorageOptimizer(legacy_db).optimize_fts_storage(progress_cb=progress, vacuum=True)
+    
+>       assert result == {"ok": True, "vacuumed": not vacuum_fails}
+E       AssertionError: assert {'ok': True, ...ed': 'in_use'} == {'ok': True, ...uumed': False}
+E         
+E         Omitting 2 identical items, use -vv to show
+E         Left contains 1 more item:
+E         {'vacuum_skipped': 'in_use'}
+E         Use -v to get more diff
+
+tests/persistence_sqlite/core/test_fts_optimize_progress.py:71: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+___ test_foreground_optimize_never_sleeps_and_chunks_by_rows_across_id_gaps ____
+
+legacy_db = <persistence.sqlite._holder.StoreHolder object at 0x11059e900>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110ce1400>
+
+    def test_foreground_optimize_never_sleeps_and_chunks_by_rows_across_id_gaps(legacy_db, monkeypatch):
+        slept = []
+        monkeypatch.setattr(time, "sleep", slept.append)
+        monkeypatch.setattr(_FtsStorageOptimizer, "_FTS_REBUILD_CHUNK_MIN_ROWS", 500)
+        monkeypatch.setattr(_FtsStorageOptimizer, "_FTS_REBUILD_CHUNK_MAX_ROWS", 500)
+        optimizer = _FtsStorageOptimizer(legacy_db)
+        markers, real_step = [0], optimizer.fts_rebuild_step
+    
+        def observed_step(*args):
+            more = real_step(*args)
+            status = fts_rebuild_status(legacy_db)
+            markers.append(status["indexed"] if status else GAP_IDS + 1200)
+            return more
+    
+        optimizer.fts_rebuild_step = observed_step
+        assert optimizer.optimize_fts_storage(vacuum=False)["ok"] is True
+>       assert slept == []
+E       assert [0.2, 0.2, 0....0.2, 0.2, ...] == []
+E         
+E         Left contains 40 more items, first extra item: 0.2
+E         Use -v to get more diff
+
+tests/persistence_sqlite/core/test_fts_optimize_progress.py:110: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+_ TestSchemaPathAdmission.test_stale_recovery_defers_then_succeeds_after_release _
+
+self = <tests.persistence_sqlite.core.test_fts_rebuild_admission.TestSchemaPathAdmission object at 0x10fd12d50>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_stale_recovery_defers_the0')
+fast_timeout = None
+
+    def test_stale_recovery_defers_then_succeeds_after_release(
+        self, tmp_path, fast_timeout
+    ):
+        """_recover_stale_fts defers under contention and completes once the
+        authority is free (next open)."""
+        db_path = tmp_path / "state.db"
+        d = StoreHolder(db_path=db_path)
+        if not d._fts_enabled:
+            d.close()
+            pytest.skip("FTS5 unavailable in this build")
+        create_session(d, "s1", source="test")
+        append_message(d, "s1", "user", "hello recovery path")
+        d.close()
+    
+        raw = sqlite3.connect(str(db_path))
+        raw.execute(
+            "INSERT INTO state_meta (key, value) VALUES (?, '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (FTS_STALE_KEY,),
+        )
+        for trig in _FTS_TRIGGERS:
+            raw.execute(f"DROP TRIGGER IF EXISTS {trig}")
+        raw.commit()
+        raw.close()
+    
+        with _rebuild_lock_held_by_other_process(db_path):
+            d2 = StoreHolder(db_path=db_path)
+            try:
+                assert d2._fts_enabled is False
+            finally:
+                d2.close()
+        # Deferred: breadcrumb still present, recovery not performed.
+        assert _meta_value(db_path, FTS_STALE_KEY) == "1"
+    
+        d3 = StoreHolder(db_path=db_path)
+        try:
+>           assert d3._fts_enabled is True
+E           assert False is True
+E            +  where False = <persistence.sqlite._holder.StoreHolder object at 0x11060c050>._fts_enabled
+
+tests/persistence_sqlite/core/test_fts_rebuild_admission.py:228: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 1).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 2).
+_ TestDeferredFtsRetryInProcess.test_retry_is_non_blocking_while_live_holder_and_backs_off _
+
+self = <tests.persistence_sqlite.core.test_fts_rebuild_admission.TestDeferredFtsRetryInProcess object at 0x10fd13390>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_retry_is_non_blocking_whi0')
+fast_timeout = None
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1107e6200>
+
+    def test_retry_is_non_blocking_while_live_holder_and_backs_off(
+        self, tmp_path, fast_timeout, monkeypatch
+    ):
+        from persistence.sqlite import _schema
+    
+        db_path = tmp_path / "state.db"
+        d = StoreHolder(db_path=db_path)
+        if not d._fts_enabled:
+            d.close()
+            pytest.skip("FTS5 unavailable in this build")
+        create_session(d, "s1", source="test")
+        append_message(d, "s1", "user", "hello gateway retry")
+        d.close()
+        self._mark_stale(db_path)
+    
+        with _rebuild_lock_held_by_other_process(db_path):
+            gw = StoreHolder(db_path=db_path)  # long-lived "gateway" open
+            try:
+                assert gw._fts_stale is True
+                # Live holder: the retry must return quickly (timeout=0),
+                # not wait out any admission budget.
+                monkeypatch.setattr(
+                    state_common, "_FTS_REBUILD_LOCK_TIMEOUT_SECONDS", 30.0
+                )
+                t0 = time.monotonic()
+                assert retry_deferred_fts_recovery(gw) is False
+                # Budget is 30s; a generous bound still proves it did not wait it out.
+                assert time.monotonic() - t0 < 15.0
+                assert gw._fts_stale is True
+                # Rate limit engaged: an immediate second call is a no-op.
+                assert retry_deferred_fts_recovery(gw) is False
+                # Backoff doubled (60s -> 120s) but capped at the max.
+                assert gw._fts_stale_retry_interval == min(
+                    2 * _schema._FTS_STALE_RETRY_SECONDS,
+                    _schema._FTS_STALE_RETRY_MAX_SECONDS,
+                )
+                assert gw._fts_stale_retry_after > time.monotonic()
+            except BaseException:
+                gw.close()
+                raise
+        # Holder gone. Same instance recovers on the next eligible tick.
+        try:
+            gw._fts_stale_retry_after = 0.0
+>           assert retry_deferred_fts_recovery(gw) is True
+E           assert False is True
+E            +  where False = retry_deferred_fts_recovery(<persistence.sqlite._holder.StoreHolder object at 0x11078a7b0>)
+
+tests/persistence_sqlite/core/test_fts_rebuild_admission.py:559: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 1).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 2).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 3).
+_ TestDeferredFtsRetryInProcess.test_gateway_housekeeping_tick_drives_the_retry _
+
+self = <tests.persistence_sqlite.core.test_fts_rebuild_admission.TestDeferredFtsRetryInProcess object at 0x10fd134d0>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_gateway_housekeeping_tick0')
+fast_timeout = None
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1108e9d30>
+
+    def test_gateway_housekeeping_tick_drives_the_retry(
+        self, tmp_path, fast_timeout, monkeypatch
+    ):
+        """The retry hangs off the EXISTING housekeeping loop (no new thread)
+        and reaches shared-registry instances."""
+        import threading
+    
+        import gateway.run as grun
+        from persistence.sqlite import _registry, _schema
+    
+        monkeypatch.setattr(_schema, "_FTS_STALE_RETRY_SECONDS", 0.0)
+        db_path = tmp_path / "state.db"
+        d = StoreHolder(db_path=db_path)
+        if not d._fts_enabled:
+            d.close()
+            pytest.skip("FTS5 unavailable in this build")
+        create_session(d, "s1", source="test")
+        append_message(d, "s1", "user", "hello housekeeping")
+        d.close()
+        self._mark_stale(db_path)
+    
+        with _rebuild_lock_held_by_other_process(db_path):
+            gw = _registry.acquire(db_path)
+        try:
+            assert gw._fts_stale is True
+            assert gw in _registry.live_shared_session_dbs()
+            stop = threading.Event()
+            th = threading.Thread(
+                target=grun._start_gateway_housekeeping,
+                args=(stop,),
+                kwargs={"interval": 0.05},
+                daemon=True,
+            )
+            th.start()
+            deadline = time.monotonic() + 10.0
+            while gw._fts_stale and time.monotonic() < deadline:
+                time.sleep(0.05)
+            stop.set()
+            th.join(timeout=5)
+>           assert gw._fts_stale is False
+E           assert True is False
+E            +  where True = <persistence.sqlite._holder.StoreHolder object at 0x10f171fd0>._fts_stale
+
+tests/persistence_sqlite/core/test_fts_rebuild_admission.py:609: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 1).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 2).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 3).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 4).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 5).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+___ TestRuntimeFtsRebuild.test_corruption_fails_open_and_rebuilds_on_reopen ____
+
+self = <tests.persistence_sqlite.core.test_fts_runtime_rebuild.TestRuntimeFtsRebuild object at 0x10fe19180>
+db = <persistence.sqlite._holder.StoreHolder object at 0x112e2fe00>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_corruption_fails_open_and0')
+
+    def test_corruption_fails_open_and_rebuilds_on_reopen(self, db, tmp_path):
+        if not db._fts_enabled:
+            pytest.skip("FTS5 unavailable in this build")
+        db_path = tmp_path / "state.db"
+        create_session(db, "s1", source="test")
+        append_message(db, "s1", "user", "seed")
+        _corrupt_fts(db_path)
+        append_message(db, "s1", "user", "corruption survives")
+        assert _message_contents(db_path) == [
+            "seed",
+            "corruption survives",
+        ]
+        assert db._fts_stale is True
+        assert _meta_value(db_path, FTS_STALE_KEY) == "1"
+        assert _base_fts_triggers(db_path) == set()
+    
+        # Search remains available from canonical rows while FTS is stale.
+        results = search_messages(db, "corruption survives")
+        assert results
+        assert any("corruption survives" in row["snippet"] for row in results)
+    
+        # A later open atomically rebuilds all canonical rows before triggers
+        # return, then clears the durable breadcrumb — including the retired
+        # tool high-water marker a pre-projection store may still carry.
+        db.set_meta("fts_tool_full_content_high_water", "1")
+        db.close()
+        reopened = StoreHolder(db_path=db_path)
+        try:
+>           assert reopened._fts_stale is False
+E           assert True is False
+E            +  where True = <persistence.sqlite._holder.StoreHolder object at 0x1120a4c20>._fts_stale
+
+tests/persistence_sqlite/core/test_fts_runtime_rebuild.py:541: AssertionError
+------------------------------ Captured log call -------------------------------
+ERROR    hermes_state:_schema.py:1688 state.db FTS indexes remain corrupt (fts5: corrupt structure record for table "messages_fts"); disabled FTS sync and retrying the canonical write. Search temporarily uses LIKE until a later SessionDB open rebuilds the indexes.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 1).
+_____ TestRuntimeFtsRebuild.test_legacy_inline_fts_fails_open_and_recovers _____
+
+self = <tests.persistence_sqlite.core.test_fts_runtime_rebuild.TestRuntimeFtsRebuild object at 0x10fe1a170>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_legacy_inline_fts_fails_o0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110e60e50>
+
+    def test_legacy_inline_fts_fails_open_and_recovers(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "legacy-state.db"
+        raw = sqlite3.connect(str(db_path))
+        raw.executescript(SCHEMA_SQL)
+        try:
+            raw.executescript(LEGACY_FTS_SQL + LEGACY_FTS_TRIGRAM_SQL)
+        except sqlite3.OperationalError as exc:
+            raw.close()
+            pytest.skip(f"required FTS tokenizer unavailable: {exc}")
+        raw.commit()
+        raw.close()
+    
+        legacy = StoreHolder(db_path=db_path)
+        try:
+            assert _db_has_legacy_inline_fts(legacy._conn.cursor())
+            create_session(legacy, "s1", source="test")
+            append_message(legacy, "s1", "user", "legacy seed")
+            _corrupt_fts(db_path)
+            monkeypatch.setattr(
+                search,
+                "rebuild_fts",
+                lambda _holder: (_ for _ in ()).throw(
+                    sqlite3.DatabaseError("legacy rebuild failed")
+                ),
+            )
+            append_message(legacy, "s1", "user", "legacy canonical survives")
+            assert _message_contents(db_path)[-1] == "legacy canonical survives"
+            assert _meta_value(db_path, FTS_STALE_KEY) == "1"
+        finally:
+            legacy.close()
+    
+        recovered = StoreHolder(db_path=db_path)
+        try:
+>           assert recovered._fts_stale is False
+E           assert True is False
+E            +  where True = <persistence.sqlite._holder.StoreHolder object at 0x1120a7b60>._fts_stale
+
+tests/persistence_sqlite/core/test_fts_runtime_rebuild.py:898: AssertionError
+------------------------------ Captured log call -------------------------------
+ERROR    hermes_state:_schema.py:1688 state.db FTS indexes remain corrupt (fts5: corrupt structure record for table "messages_fts"); disabled FTS sync and retrying the canonical write. Search temporarily uses LIKE until a later SessionDB open rebuilds the indexes.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 1).
+____________ test_guest_barriers_leave_synchronous_alone_when_unset ____________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110e637e0>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_guest_barriers_leave_sync0')
+
+    def test_guest_barriers_leave_synchronous_alone_when_unset(monkeypatch, tmp_path):
+        _config(monkeypatch, {})
+        conn = sqlite3.connect(tmp_path / "state.db")
+        try:
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute("PRAGMA synchronous=1")
+            apply_durability_barriers(conn)
+>           assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+E           assert 2 == 1
+
+tests/persistence_sqlite/core/test_guest_durability_barriers.py:49: AssertionError
+___ TestWriteLockReplay.test_write_replays_until_a_sibling_releases_the_lock ___
+
+self = <tests.persistence_sqlite.core.test_holder_lifecycle.TestWriteLockReplay object at 0x10fe60e10>
+holder = <persistence.sqlite._holder.StoreHolder object at 0x1120a5d30>
+db_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_write_replays_until_a_sib0/hermes_test/state.db')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110e61320>
+
+    def test_write_replays_until_a_sibling_releases_the_lock(self, holder, db_path, monkeypatch):
+        retries = []
+        original = holder._sleep_before_write_retry
+    
+        def counting(deadline, patience_s):
+            retries.append(patience_s)
+            return original(deadline, patience_s)
+    
+        monkeypatch.setattr(holder, "_sleep_before_write_retry", counting)
+        started = threading.Event()
+        # Held past the writer connection's 1s busy timeout, so BEGIN IMMEDIATE fails and is retried.
+        sibling = threading.Thread(target=_hold_write_lock, args=(db_path, 1.3, started))
+        sibling.start()
+        try:
+            assert started.wait(5.0)
+            holder.set_meta("k", "after-sibling")
+        finally:
+            sibling.join(10.0)
+>       assert retries, "the locked BEGIN IMMEDIATE was not retried"
+E       AssertionError: the locked BEGIN IMMEDIATE was not retried
+E       assert []
+
+tests/persistence_sqlite/core/test_holder_lifecycle.py:189: AssertionError
+_____ TestWriteLockReplay.test_exhausted_patience_raises_the_locked_error ______
+
+self = <tests.persistence_sqlite.core.test_holder_lifecycle.TestWriteLockReplay object at 0x10fdc36f0>
+holder = <persistence.sqlite._holder.StoreHolder object at 0x113466a50>
+db_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_exhausted_patience_raises0/hermes_test/state.db')
+
+    def test_exhausted_patience_raises_the_locked_error(self, holder, db_path):
+        started = threading.Event()
+        sibling = threading.Thread(target=_hold_write_lock, args=(db_path, 1.5, started))
+        sibling.start()
+        try:
+            assert started.wait(5.0)
+>           with pytest.raises(sqlite3.OperationalError) as excinfo:
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           Failed: DID NOT RAISE OperationalError
+
+tests/persistence_sqlite/core/test_holder_lifecycle.py:211: Failed
+_ TestConnectionLifecycle.test_failed_read_only_open_does_not_leak_tracked_connection _
+
+self = <tests.persistence_sqlite.core.test_holder_open_close.TestConnectionLifecycle object at 0x10fef4f50>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_failed_read_only_open_doe0')
+
+    def test_failed_read_only_open_does_not_leak_tracked_connection(
+        self, tmp_path
+    ):
+        """A malformed store makes the RO FTS probe raise DatabaseError.
+        The connection must be closed on that failure path: a leaked tracked
+        connection blocks _backup_db_file's raw-copy for the process
+        lifetime, so the writable heal that follows would repair WITHOUT its
+        forensic backup."""
+        import sqlite3
+    
+        from hermes_cli.sqlite_safe_read import has_live_connection
+    
+        db_path = tmp_path / "state.db"
+        writable = StoreHolder(db_path=db_path)
+        create_session(writable, "s1", source="cli")
+        append_message(writable, "s1", role="user", content="leak probe")
+        writable.close()
+    
+        # Corrupt sqlite_master: duplicate messages_fts definition. Any
+        # statement on a fresh connection then raises "malformed database
+        # schema" (DatabaseError, not the OperationalError the probe eats).
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        conn.execute("PRAGMA writable_schema=ON")
+        row = conn.execute(
+            "SELECT type,name,tbl_name,rootpage,sql FROM sqlite_master "
+            "WHERE name='messages_fts'"
+        ).fetchone()
+        assert row is not None
+        conn.execute(
+            "INSERT INTO sqlite_master (type,name,tbl_name,rootpage,sql) "
+            "VALUES (?,?,?,?,?)",
+            row,
+        )
+        conn.execute("PRAGMA writable_schema=OFF")
+        conn.close()
+    
+        with pytest.raises(sqlite3.DatabaseError):
+            StoreHolder(db_path=db_path, read_only=True)
+    
+        assert has_live_connection(db_path) is False
+    
+        # The writable heal must still take its forensic backup.
+>       healed = StoreHolder(db_path=db_path, read_only=False)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/persistence_sqlite/core/test_holder_open_close.py:272: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+persistence/sqlite/_holder.py:383: in __init__
+    self._open_writer()
+persistence/sqlite/_holder.py:434: in _open_writer
+    self._connect_and_init_with_lock_patience()
+persistence/sqlite/_holder.py:573: in _connect_and_init_with_lock_patience
+    self._connect_and_init()
+persistence/sqlite/_holder.py:556: in _connect_and_init
+    self._conn = self._open_writer_conn()
+                 ^^^^^^^^^^^^^^^^^^^^^^^^
+persistence/sqlite/_holder.py:533: in _open_writer_conn
+    mode = apply_wal_with_fallback(conn, db_label="state.db")
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite_support.py:397: in apply_wal_with_fallback
+    current_mode = _on_disk_journal_mode(conn)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+conn = <hermes_cli.sqlite_safe_read.TrackedConnection object at 0x1108c0830>
+
+    def _on_disk_journal_mode(conn: sqlite3.Connection) -> Optional[str]:
+        """Read the journal mode from the DB header; ``None`` if undeterminable (new DB, or PRAGMA failed) ->
+        callers take their fail-closed "refuse to downgrade" branch. ``disk i/o error`` can be transient on
+        virtualized block devices (XFS on cloud hosts), so it is retried a few times first."""
+        for _ in range(4):
+            try:
+>               row = conn.execute("PRAGMA journal_mode").fetchone()
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E               sqlite3.DatabaseError: malformed database schema (messages_fts) - table messages_fts already exists
+
+sqlite_support.py:76: DatabaseError
+------------------------------ Captured log call -------------------------------
+ERROR    hermes_state:_holder.py:440 state.db schema is malformed (malformed database schema (messages_fts) - table messages_fts already exists) — attempting automatic repair (a backup copy is made first).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+____ test_unavailable_post_strategy_probe_preserves_source_and_retry_budget ____
+
+cjk_db = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_unavailable_post_strategy0/state.db')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11411e040>
+
+    def test_unavailable_post_strategy_probe_preserves_source_and_retry_budget(cjk_db, monkeypatch):
+        # The legacy fixture's outside-write probe leaves a raw connection for GC.
+        gc.collect()
+        _corrupt_duplicate_fts(cjk_db)
+        before = _contents(cjk_db)
+        reason = repair._db_opens_cleanly(cjk_db)
+        assert reason is not None and "already exists" in reason
+>       assert not repair._live_writer_holds_db(cjk_db)
+E       AssertionError: assert not True
+E        +  where True = <function _live_writer_holds_db at 0x10be2e610>(PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_unavailable_post_strategy0/state.db'))
+E        +    where <function _live_writer_holds_db at 0x10be2e610> = repair._live_writer_holds_db
+
+tests/persistence_sqlite/core/test_repair_unavailable_health.py:30: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+____________ test_maintenance_steps_renew_the_armed_watchdog_lease _____________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_maintenance_steps_renew_t0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110e49f60>
+
+    def test_maintenance_steps_renew_the_armed_watchdog_lease(tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        sw._reset_for_tests()
+        handle = sw.arm_startup_watchdog(timeout_s=300.0)
+        db = _registry.acquire(tmp_path / "state.db")  # the admin's writer, so this handle never blocks VACUUM
+        try:
+            store, admin = lent_store(db), SQLiteStoreAdmin(db.db_path, read_only=False)
+            # Maintenance is throttled by state_meta; a fresh DB has never run it.
+            # VACUUM only runs after a real prune
+            monkeypatch.setattr(SQLiteSessionMaintenance, "prune_sessions", lambda self, **kw: PruneResult(count=120))
+            monkeypatch.setattr(SQLiteSessionMaintenance, "sweep_orphaned_sessions", lambda self, **kw: [])
+            monkeypatch.setattr(admin, "freelist_ratio", lambda: 1.0)
+            monkeypatch.setattr(admin, "vacuum", lambda: None)
+            monkeypatch.setattr(SQLiteSessionMaintenance, "list_idle_archive_candidates", lambda self, *a, **kw: ())
+            before = handle._lease_count
+    
+            run_auto_archive(store, idle_days=3, min_interval_hours=0)
+            run_auto_prune_and_vacuum(
+                store, admin, store_home=tmp_path, media_root=MEDIA_ROOT,
+                retention_days=90, min_interval_hours=0, vacuum=True, min_vacuum_interval_days=0,
+            )
+    
+            # One renewal per long step (archive, prune, sweep, vacuum), the last one
+            # taken right before VACUUM so a multi-minute rewrite never outlives the clamp.
+>           assert handle._lease_count - before == 4
+E           assert (4 - 1) == 4
+E            +  where 4 = <hermes_startup_watchdog.StartupWatchdogHandle object at 0x112e2fb60>._lease_count
+
+tests/persistence_sqlite/core/test_startup_maintenance_lease.py:47: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+___________ test_repair_heals_segment_collision_and_restores_appends ___________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_heals_segment_coll0')
+
+    def test_repair_heals_segment_collision_and_restores_appends(tmp_path):
+        db_path = tmp_path / "state.db"
+        sid = _build_db_with_trigram(db_path)
+        _plant_stale_trigram_segment(db_path)
+    
+        report = repair_state_db_schema(db_path, backup=False)
+>       assert report.get("repaired"), report
+E       AssertionError: {'repaired': False, 'strategy': None, 'backup_path': None, 'error': 'a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.'}
+E       assert False
+E        +  where False = <built-in method get of dict object at 0x114f91e40>('repaired')
+E        +    where <built-in method get of dict object at 0x114f91e40> = {'repaired': False, 'strategy': None, 'backup_path': None, 'error': 'a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.'}.get
+
+tests/persistence_sqlite/core/test_state_db_fts_segment_collision_probe.py:74: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+__________________ test_live_writer_probe_detects_real_holder __________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_live_writer_probe_detects0')
+
+    @pytest.mark.requires_wal
+    def test_live_writer_probe_detects_real_holder(tmp_path):
+        """The shared guard primitive must see a real holder (#88235, #90806)."""
+        db = _make_state_db(tmp_path)
+        _require_wal(db)
+>       assert repair_module._live_writer_holds_db(db) is False
+E       AssertionError: assert True is False
+E        +  where True = <function _live_writer_holds_db at 0x10be2e610>(PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_live_writer_probe_detects0/state.db'))
+E        +    where <function _live_writer_holds_db at 0x10be2e610> = repair_module._live_writer_holds_db
+
+tests/persistence_sqlite/core/test_state_db_maintenance_conformance.py:215: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+________________________ test_repaired_db_search_works _________________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repaired_db_search_works0')
+
+    def test_repaired_db_search_works(tmp_path):
+        db_path = tmp_path / "state.db"
+        _build_healthy_db(db_path)
+        _corrupt_duplicate_fts(db_path)
+        repair_state_db_schema(db_path)
+    
+        # Reopen and confirm the FTS index is usable (rebuilt or preserved).
+>       db = StoreHolder(db_path)
+             ^^^^^^^^^^^^^^^^^^^^
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:106: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+persistence/sqlite/_holder.py:383: in __init__
+    self._open_writer()
+persistence/sqlite/_holder.py:434: in _open_writer
+    self._connect_and_init_with_lock_patience()
+persistence/sqlite/_holder.py:573: in _connect_and_init_with_lock_patience
+    self._connect_and_init()
+persistence/sqlite/_holder.py:556: in _connect_and_init
+    self._conn = self._open_writer_conn()
+                 ^^^^^^^^^^^^^^^^^^^^^^^^
+persistence/sqlite/_holder.py:533: in _open_writer_conn
+    mode = apply_wal_with_fallback(conn, db_label="state.db")
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite_support.py:397: in apply_wal_with_fallback
+    current_mode = _on_disk_journal_mode(conn)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+conn = <hermes_cli.sqlite_safe_read.TrackedConnection object at 0x1108c17f0>
+
+    def _on_disk_journal_mode(conn: sqlite3.Connection) -> Optional[str]:
+        """Read the journal mode from the DB header; ``None`` if undeterminable (new DB, or PRAGMA failed) ->
+        callers take their fail-closed "refuse to downgrade" branch. ``disk i/o error`` can be transient on
+        virtualized block devices (XFS on cloud hosts), so it is retried a few times first."""
+        for _ in range(4):
+            try:
+>               row = conn.execute("PRAGMA journal_mode").fetchone()
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E               sqlite3.DatabaseError: malformed database schema (messages_fts) - table messages_fts already exists
+
+sqlite_support.py:76: DatabaseError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+ERROR    hermes_state:_holder.py:440 state.db schema is malformed (malformed database schema (messages_fts) - table messages_fts already exists) — attempting automatic repair (a backup copy is made first).
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_____________________ test_unrepairable_file_fails_safely ______________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_unrepairable_file_fails_s0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1101609f0>
+
+    def test_unrepairable_file_fails_safely(tmp_path, monkeypatch):
+        """A file too damaged to recover must report failure, keep a backup, and
+        never raise from the repair routine itself."""
+        db_path = tmp_path / "state.db"
+        db_path.write_bytes(b"SQLite format 3\x00" + b"\x00\xde\xad\xbe\xef" * 200)
+    
+        report = repair_state_db_schema(db_path)
+        assert report["repaired"] is False
+        assert report["error"]
+        # The (damaged) original bytes are preserved for manual restore.
+>       assert report["backup_path"] and Path(report["backup_path"]).exists()
+E       assert (None)
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:160: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+__________________ test_fts_read_corruption_repaired_in_place __________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_fts_read_corruption_repai0')
+
+    def test_fts_read_corruption_repaired_in_place(tmp_path):
+        """``repair_state_db_schema`` rebuilds the FTS index so reads resume."""
+        from persistence.sqlite._state.repair import _db_opens_cleanly
+    
+        db_path = tmp_path / "state.db"
+        _build_healthy_db(db_path)
+        _corrupt_fts_shadow_segments(db_path)
+    
+        assert _db_opens_cleanly(db_path) is not None  # unhealthy before
+    
+        report = repair_state_db_schema(db_path)
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:203: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_________________ test_fts_write_corruption_repaired_in_place __________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_fts_write_corruption_repa0')
+
+    def test_fts_write_corruption_repaired_in_place(tmp_path):
+        """repair_state_db_schema rebuilds the FTS index; reads + writes resume."""
+        from persistence.sqlite._state.repair import _db_opens_cleanly
+    
+        db_path = tmp_path / "state.db"
+        _build_healthy_db(db_path)
+        _corrupt_fts_index_data(db_path)
+    
+        report = repair_state_db_schema(db_path)
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:309: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+___________________ test_repair_rebuilds_stale_btree_indexes ___________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_rebuilds_stale_btr0')
+
+    def test_repair_rebuilds_stale_btree_indexes(tmp_path):
+        """repair_state_db_schema repairs a REAL stale B-tree index via REINDEX.
+    
+        End-to-end, no mocks: a genuinely stale index (empty b-tree under a full
+        index definition: the #63386 'wrong # of entries in index' class) is
+        detected by the real _db_opens_cleanly, repaired by Strategy 0.5
+        (REINDEX), and the DB verifies clean afterwards with real integrity
+        checks.
+        """
+        db_path = tmp_path / "state.db"
+        _build_healthy_db(db_path)
+    
+        _corrupt_btree_index(db_path, "idx_messages_session")
+    
+        # The real detector must see the real corruption...
+        reason = repair_module._db_opens_cleanly(db_path)
+        assert reason is not None
+        assert "wrong # of entries in index idx_messages_session" in reason
+    
+        # ...and the real repair ladder must fix it via REINDEX.
+        report = repair_state_db_schema(db_path)
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:392: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_________________ test_repair_stale_btree_index_preserves_rows _________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_stale_btree_index_0')
+
+    def test_repair_stale_btree_index_preserves_rows(tmp_path):
+        """The REINDEX strategy is non-destructive: sessions/messages survive."""
+        db_path = tmp_path / "state.db"
+        sid = _build_healthy_db(db_path)
+        _corrupt_btree_index(db_path, "idx_messages_session")
+    
+        report = repair_state_db_schema(db_path, backup=False)
+>       assert report["strategy"] == "reindex_btree"
+E       AssertionError: assert None == 'reindex_btree'
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:415: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_________________ test_schema_surgery_bumps_the_schema_cookie __________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_schema_surgery_bumps_the_0')
+
+    def test_schema_surgery_bumps_the_schema_cookie(tmp_path):
+        """Live connections in other processes must be told to reload the schema.
+    
+        Editing sqlite_master under writable_schema=ON does not bump the cookie
+        that every other connection checks before running a prepared statement,
+        so they keep compiling against objects the surgery just deleted.
+        """
+        db_path = tmp_path / "state.db"
+        _build_healthy_db(db_path)
+        _corrupt_duplicate_fts(db_path)
+    
+        probe = sqlite3.connect(str(db_path))
+        try:
+            probe.execute("PRAGMA writable_schema=ON")
+            before = probe.execute("PRAGMA schema_version").fetchone()[0]
+        finally:
+            probe.close()
+    
+        report = repair_state_db_schema(db_path)
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:590: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+__________________ test_backup_refusal_hard_stops_the_repair ___________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_backup_refusal_hard_stops0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11411d6a0>
+
+    def test_backup_refusal_hard_stops_the_repair(tmp_path, monkeypatch):
+        """A refused pre-repair backup must abort the repair, not fail open."""
+        db_path = tmp_path / "state.db"
+        _build_healthy_db(db_path)
+        _corrupt_duplicate_fts(db_path)
+        original_bytes = db_path.read_bytes()
+    
+        monkeypatch.setattr(
+            repair_module, "_backup_db_file",
+            lambda p: (None, "a connection to it is still open in this process"),
+        )
+    
+        report = repair_state_db_schema(db_path)
+    
+        assert report["repaired"] is False
+        assert report["backup_path"] is None
+>       assert "backup refused" in (report["error"] or "")
+E       AssertionError: assert 'backup refused' in (('a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.'))
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:625: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+________________ test_backup_copy_failure_hard_stops_the_repair ________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_backup_copy_failure_hard_0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110c6ba10>
+
+    def test_backup_copy_failure_hard_stops_the_repair(tmp_path, monkeypatch):
+        """An OS-level backup copy failure aborts the repair with the reason."""
+        db_path = tmp_path / "state.db"
+        _build_healthy_db(db_path)
+        _corrupt_duplicate_fts(db_path)
+    
+        monkeypatch.setattr(
+            repair_module, "_backup_db_file",
+            lambda p: (None, "backup copy failed: [Errno 28] No space left on device"),
+        )
+    
+        report = repair_state_db_schema(db_path)
+    
+        assert report["repaired"] is False
+>       assert "No space left on device" in (report["error"] or "")
+E       AssertionError: assert 'No space left on device' in (('a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.'))
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:646: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_______________ test_backup_false_still_skips_backup_and_repairs _______________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_backup_false_still_skips_0')
+
+    def test_backup_false_still_skips_backup_and_repairs(tmp_path):
+        """Explicit backup=False (CLI --no-backup) keeps working."""
+        db_path = tmp_path / "state.db"
+        _build_healthy_db(db_path)
+        _corrupt_duplicate_fts(db_path)
+    
+        report = repair_state_db_schema(db_path, backup=False)
+    
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:658: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+______________ test_repair_restores_configured_wal_after_surgery _______________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_restores_configure0')
+caplog = <_pytest.logging.LogCaptureFixture object at 0x11349e890>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110f351d0>
+
+    def test_repair_restores_configured_wal_after_surgery(
+        tmp_path, caplog, monkeypatch
+    ):
+        """A repaired file left in delete mode must return to the configured WAL.
+    
+        Simulates the reported sequence: corruption drops the WAL bit (the file
+        reads back as delete), surgery heals the schema, and the restore: now
+        resolved through the canonical apply_wal_with_fallback: brings the
+        store back to database.journal_mode. The duplicate-FTS damage makes the
+        pre-surgery probe fail, so no before/after comparison WARNING fires;
+        the canonical path's own logging covers the restore."""
+        import logging
+    
+        db_path = tmp_path / "state.db"
+        _configure_journal_mode(monkeypatch, tmp_path, "wal")
+        _build_healthy_db(db_path)
+        assert _mode_of(db_path) == "wal"
+        # Downgrade while the file is still healthy (the damaged file rejects
+        # every statement: see test_duplicate_fts_makes_every_statement_fail),
+        # simulating the header state the reporter's corruption storm left: the
+        # WAL bit is gone and the file reads back as delete.
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.close()
+        assert _mode_of(db_path) == "delete"
+        _corrupt_duplicate_fts(db_path)
+    
+        with caplog.at_level(logging.WARNING, logger="hermes_state"):
+            report = repair_state_db_schema(db_path)
+    
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:723: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+__________ test_repair_restore_matches_canonical_on_vulnerable_sqlite __________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_restore_matches_ca0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x114713620>
+
+    def test_repair_restore_matches_canonical_on_vulnerable_sqlite(
+        tmp_path, monkeypatch
+    ):
+        """The restore must go through the WAL-reset gate, not around it.
+    
+        On a WAL-reset-vulnerable SQLite (the reporter ran 3.50.4), the
+        canonical open path keeps a rebuilt non-WAL file in DELETE: a freshly
+        repaired file IS a new database. The restore used to switch WAL
+        directly and diverged from the front door; going through
+        apply_wal_with_fallback must converge with the canonical behaviour."""
+        db_path = tmp_path / "state.db"
+        _configure_journal_mode(monkeypatch, tmp_path, "wal")
+        monkeypatch.setattr(
+            sqlite_support, "is_sqlite_wal_reset_vulnerable", lambda **kwargs: True
+        )
+        _build_healthy_db(db_path)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.close()
+        _corrupt_duplicate_fts(db_path)
+    
+        report = repair_state_db_schema(db_path)
+    
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:750: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state:sqlite_support.py:705 state.db: linked SQLite 3.53.1 (interpreter /Users/user/.hermes/hermes-agent/.venv/bin/python) is vulnerable to the WAL-reset corruption bug (https://sqlite.org/wal.html#walresetbug) — using journal_mode=DELETE instead of enabling WAL. Upgrade to SQLite 3.51.3+ (or backports 3.50.7 / 3.44.6); Hermes-managed installs can repair the embedded runtime with `hermes update`. See `hermes doctor`. This warning fires once per process per database.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_____________ test_repair_reports_mode_change_when_probe_succeeded _____________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_reports_mode_chang0')
+caplog = <_pytest.logging.LogCaptureFixture object at 0x1107e4ec0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11349f5b0>
+
+    def test_repair_reports_mode_change_when_probe_succeeded(
+        tmp_path, caplog, monkeypatch
+    ):
+        """When the pre-surgery probe read the file (header intact), the
+        post-restore WARNING names the before/after modes: the #89393 signal,
+        arriving through the repair door instead of the open door."""
+        import logging
+        from unittest.mock import patch
+    
+        db_path = tmp_path / "state.db"
+        _configure_journal_mode(monkeypatch, tmp_path, "wal")
+        _build_healthy_db(db_path)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.close()
+        _corrupt_duplicate_fts(db_path)
+    
+        with (
+            patch.object(
+                repair_module, "_probe_journal_mode_for_repair", return_value="delete"
+            ),
+            caplog.at_level(logging.WARNING, logger="hermes_state"),
+        ):
+            report = repair_state_db_schema(db_path)
+    
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:780: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+___________________ test_repair_restore_failure_is_nonfatal ____________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_restore_failure_is0')
+caplog = <_pytest.logging.LogCaptureFixture object at 0x11509ea50>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110d601a0>
+
+    def test_repair_restore_failure_is_nonfatal(
+        tmp_path, caplog, monkeypatch
+    ):
+        """When the canonical restore path raises (locked/unsupported fs), the
+        repair result stands and a WARNING is logged: never an exception out
+        of the repair path."""
+        import logging
+        from unittest.mock import patch
+    
+        db_path = tmp_path / "state.db"
+        _configure_journal_mode(monkeypatch, tmp_path, "wal")
+        _build_healthy_db(db_path)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.close()
+        _corrupt_duplicate_fts(db_path)
+    
+        def _refused(conn, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+    
+        with (
+            patch.object(sqlite_support, "apply_wal_with_fallback", _refused),
+            caplog.at_level(logging.WARNING, logger="hermes_state"),
+        ):
+            report = repair_state_db_schema(db_path)
+    
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:813: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+__________________ test_repair_honors_configured_delete_mode ___________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_honors_configured_0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10f208360>
+
+    def test_repair_honors_configured_delete_mode(tmp_path, monkeypatch):
+        """An explicit database.journal_mode=delete store stays delete after
+        repair: the restore applies the operator's setting, not a hard-coded
+        WAL."""
+        db_path = tmp_path / "state.db"
+        _configure_journal_mode(monkeypatch, tmp_path, "delete")
+        _build_healthy_db(db_path)
+        assert _mode_of(db_path) == "delete"
+        _corrupt_duplicate_fts(db_path)
+    
+        report = repair_state_db_schema(db_path)
+    
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:829: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_________ test_fts_recovery_includes_vtables_that_raise_decode_errors __________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_fts_recovery_includes_vta0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x110b3c4b0>
+
+    def test_fts_recovery_includes_vtables_that_raise_decode_errors(tmp_path, monkeypatch):
+        """Drop-and-recreate recovery must include corrupt vtables whose probe
+        raises UnicodeDecodeError, not only sqlite3.DatabaseError (#98924)."""
+        db_path = tmp_path / "state.db"
+        db = StoreHolder(db_path)
+        sid = create_session(db, str(uuid.uuid4()), "cli")
+        append_message(db, sid, role="user", content="searchable needle")
+        cursor = db._conn.cursor()
+    
+        original_probe = _schema._fts_table_probe
+    
+        def _decode_boom(holder, probe_cursor, table_name):
+            if table_name == "messages_fts_trigram":
+                raise UnicodeDecodeError("utf-8", b"\x81", 0, 1, "invalid start byte")
+            return original_probe(holder, probe_cursor, table_name)
+    
+        monkeypatch.setattr(_schema, "_fts_table_probe", _decode_boom)
+        try:
+>           assert _schema._recover_stale_fts(db, cursor, legacy=False) is True
+E           assert False is True
+E            +  where False = <function _recover_stale_fts at 0x10c035a60>(<persistence.sqlite._holder.StoreHolder object at 0x112e2fcb0>, <sqlite3.Cursor object at 0x1150fdbc0>, legacy=False)
+E            +    where <function _recover_stale_fts at 0x10c035a60> = _schema._recover_stale_fts
+
+tests/persistence_sqlite/core/test_state_db_malformed_repair.py:854: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state:_schema.py:643 Deferred stale state.db FTS rebuild while foreign processes hold the database or WAL sidecars ([(-1, 'open-file scan failed: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma\nUse the isolated HERMES_HOME or a temporary fixture instead.')]); canonical writes and LIKE search remain available (deferral 1).
+_____________ test_repair_proceeds_once_the_database_is_quiescent ______________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_proceeds_once_the_0')
+
+    def test_repair_proceeds_once_the_database_is_quiescent(tmp_path):
+        """The guard must not deadlock repair on an exclusively-held file."""
+        db = _make_wal_db(tmp_path)
+    
+        report = repair_state_db_schema(db, backup=False)
+    
+>       assert "live writer" not in (report["error"] or "").lower()
+E       AssertionError: assert 'live writer' not in 'a live writ...) and retry.'
+E         
+E         'live writer' is contained here:
+E           a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. stop the gateway (hermes gateway stop) and retry.
+E         ?   +++++++++++
+
+tests/persistence_sqlite/core/test_state_db_repair_live_writer_guard.py:407: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+______ TestPersistentAttemptCap.test_failed_repairs_accumulate_in_ledger _______
+
+self = <tests.persistence_sqlite.core.test_state_db_repair_loop_cap.TestPersistentAttemptCap object at 0x1101f20d0>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_failed_repairs_accumulate0')
+
+    def test_failed_repairs_accumulate_in_ledger(self, tmp_path):
+        db = _make_unrepairable_db(tmp_path)
+        report = repair_state_db_schema(db)
+        assert report["repaired"] is False
+>       ledger = json.loads(_repair_ledger_path(db).read_text())
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py:58: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+../../.local/share/uv/python/cpython-3.14.7-macos-aarch64-none/lib/python3.14/pathlib/__init__.py:787: in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors, newline=newline) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../.local/share/uv/python/cpython-3.14.7-macos-aarch64-none/lib/python3.14/pathlib/__init__.py:771: in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+args = (PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_failed_repairs_accumulate0/state.db.repair-attempts.json'), 'r', -1, 'locale', None, None)
+kwargs = {}
+
+    @wraps(original)
+    def guarded(*args, **kwargs):
+        for index, (parameter, descriptor) in enumerate(parameters):
+            value = args[index] if index < len(args) else kwargs.get(parameter)
+            self.check(value, dir_fd=kwargs.get(descriptor) if descriptor else None, metadata=metadata,
+                       destructive=destructive(args, kwargs) if callable(destructive) else destructive)
+>       return original(*args, **kwargs)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       FileNotFoundError: [Errno 2] No such file or directory: '/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_failed_repairs_accumulate0/state.db.repair-attempts.json'
+
+tests/home_io_guard.py:189: FileNotFoundError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+__ TestPersistentAttemptCap.test_repair_refuses_after_cap_with_terminal_error __
+
+self = <tests.persistence_sqlite.core.test_state_db_repair_loop_cap.TestPersistentAttemptCap object at 0x1101f1bd0>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_refuses_after_cap_0')
+
+    def test_repair_refuses_after_cap_with_terminal_error(self, tmp_path):
+        db = _make_unrepairable_db(tmp_path)
+        for _ in range(_MAX_PERSISTENT_REPAIR_ATTEMPTS):
+            report = repair_state_db_schema(db)
+            assert report["repaired"] is False
+        # Budget burned: the next call must refuse WITHOUT running surgery
+        # (and without taking another backup).
+        backups_before = len(_existing_malformed_backups(db))
+        with patch.object(repair_module, "_repair_state_db_schema_locked") as surgery:
+            report = repair_state_db_schema(db)
+        surgery.assert_not_called()
+        assert report["repaired"] is False
+>       assert "Manual recovery required" in report["error"]
+E       AssertionError: assert 'Manual recovery required' in 'a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.'
+
+tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py:73: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_________ TestPersistentAttemptCap.test_changed_file_resets_the_budget _________
+
+self = <tests.persistence_sqlite.core.test_state_db_repair_loop_cap.TestPersistentAttemptCap object at 0x1101e1e00>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_changed_file_resets_the_b0')
+
+    def test_changed_file_resets_the_budget(self, tmp_path):
+        db = _make_unrepairable_db(tmp_path)
+        for _ in range(_MAX_PERSISTENT_REPAIR_ATTEMPTS):
+            repair_state_db_schema(db)
+>       assert _persistent_repair_attempts_exhausted(db)
+E       AssertionError: assert False
+E        +  where False = _persistent_repair_attempts_exhausted(PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_changed_file_resets_the_b0/state.db'))
+
+tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py:88: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+______ TestPersistentAttemptCap.test_corrupt_ledger_is_ignored_not_fatal _______
+
+self = <tests.persistence_sqlite.core.test_state_db_repair_loop_cap.TestPersistentAttemptCap object at 0x1101f96d0>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_corrupt_ledger_is_ignored0')
+
+    def test_corrupt_ledger_is_ignored_not_fatal(self, tmp_path):
+        db = _make_unrepairable_db(tmp_path)
+        _repair_ledger_path(db).write_text("{not json")
+        assert not _persistent_repair_attempts_exhausted(db)
+        # And a repair pass overwrites it cleanly.
+        repair_state_db_schema(db)
+>       assert json.loads(_repair_ledger_path(db).read_text())["failed_attempts"] == 1
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py:106: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+../../.local/share/uv/python/cpython-3.14.7-macos-aarch64-none/lib/python3.14/json/__init__.py:352: in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../.local/share/uv/python/cpython-3.14.7-macos-aarch64-none/lib/python3.14/json/decoder.py:345: in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <json.decoder.JSONDecoder object at 0x10aed4590>, s = '{not json'
+idx = 0
+
+    def raw_decode(self, s, idx=0):
+        """Decode a JSON document from ``s`` (a ``str`` beginning with
+        a JSON document) and return a 2-tuple of the Python
+        representation and the index in ``s`` where the document ended.
+    
+        This can be used to decode a JSON document from a string that may
+        have extraneous data at the end.
+    
+        """
+        try:
+>           obj, end = self.scan_once(s, idx)
+                       ^^^^^^^^^^^^^^^^^^^^^^
+E           json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+
+../../.local/share/uv/python/cpython-3.14.7-macos-aarch64-none/lib/python3.14/json/decoder.py:361: JSONDecodeError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+____ TestBackupDedupeAndCap.test_backup_via_repair_path_does_not_accumulate ____
+
+self = <tests.persistence_sqlite.core.test_state_db_repair_loop_cap.TestBackupDedupeAndCap object at 0x1101e2190>
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_backup_via_repair_path_do0')
+
+    def test_backup_via_repair_path_does_not_accumulate(self, tmp_path):
+        """End-to-end: repeated failed repairs on the same file keep ONE backup."""
+        db = _make_unrepairable_db(tmp_path)
+        for _ in range(_MAX_PERSISTENT_REPAIR_ATTEMPTS):
+            repair_state_db_schema(db)
+>       assert len(_existing_malformed_backups(db)) == 1
+E       AssertionError: assert 0 == 1
+E        +  where 0 = len([])
+E        +    where [] = _existing_malformed_backups(PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_backup_via_repair_path_do0/state.db'))
+
+tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py:160: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_______________ test_repair_aborts_when_backup_refused_for_disk ________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_aborts_when_backup0')
+
+    def test_repair_aborts_when_backup_refused_for_disk(tmp_path):
+        """Refused backup is a HARD STOP: never mutate the only damaged copy."""
+        db = _damaged_db(tmp_path)
+        tight = type(
+            "Usage", (), {"total": 0, "used": 0, "free": _REPAIR_BACKUP_MIN_FREE_BYTES // 2}
+        )()
+        with patch("shutil.disk_usage", return_value=tight):
+            report = repair_module.repair_state_db_schema(db)
+        assert not report.get("repaired")
+>       assert "free" in (report.get("error") or "").lower()
+E       AssertionError: assert 'free' in 'a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. stop the gateway (hermes gateway stop) and retry.'
+E        +  where 'a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. stop the gateway (hermes gateway stop) and retry.' = <built-in method lower of str object at 0x10bbbfd20>()
+E        +    where <built-in method lower of str object at 0x10bbbfd20> = ('a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.').lower
+E        +      where 'a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.' = <built-in method get of dict object at 0x114e7eb80>('error')
+E        +        where <built-in method get of dict object at 0x114e7eb80> = {'repaired': False, 'strategy': None, 'backup_path': None, 'error': 'a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.'}.get
+
+tests/persistence_sqlite/core/test_state_db_repair_loop_mtime.py:249: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_______________ test_strategies_never_receive_the_live_database ________________
+
+corrupt_db = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_strategies_never_receive_0/state.db')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11557bf50>
+
+    def test_strategies_never_receive_the_live_database(corrupt_db, monkeypatch):
+        """Every strategy mutates its argument in place, so the property that
+        makes them safe is simply that the argument is never the real file."""
+        seen: list[Path] = []
+        real = repair_module._run_repair_strategies
+    
+        def spy(path, report):
+            seen.append(path)
+            return real(path, report)
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", spy)
+        repair_state_db_schema(corrupt_db)
+    
+>       assert seen, "the repair path did not run at all"
+E       AssertionError: the repair path did not run at all
+E       assert []
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:209: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+______________ test_failed_repair_still_takes_the_forensic_backup ______________
+
+corrupt_db = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_failed_repair_still_takes0/state.db')
+
+    def test_failed_repair_still_takes_the_forensic_backup(corrupt_db):
+        """Non-destructive repair does not make the #69603 backup redundant."""
+        report = repair_state_db_schema(corrupt_db)
+>       assert report["backup_path"], "the pre-repair forensic copy is still required"
+E       AssertionError: the pre-repair forensic copy is still required
+E       assert None
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:246: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_____________ test_successful_repair_is_promoted_over_the_original _____________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_successful_repair_is_prom0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11557f700>
+
+    def test_successful_repair_is_promoted_over_the_original(tmp_path, monkeypatch):
+        """The scratch copy is a staging area, not a detour: a strategy that
+        heals the copy must leave the healed bytes at ``db_path``."""
+        db = tmp_path / "state.db"
+        _write_populated_db(db)
+        # Force the "already healthy" short-circuit off so the staging path runs,
+        # and have the strategy pass mark a repair after writing a marker row.
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda path: "forced-unhealthy"
+        )
+    
+        def fake_strategies(scratch_path, report):
+            conn = sqlite3.connect(str(scratch_path))
+            conn.execute("INSERT INTO sessions (name) VALUES ('healed-on-scratch')")
+            conn.commit()
+            conn.close()
+            report["repaired"] = True
+            report["strategy"] = "test_strategy"
+            return report
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", fake_strategies)
+    
+        report = repair_state_db_schema(db)
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:278: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+__________ test_committed_writer_after_staging_is_never_lost[delete] ___________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_committed_writer_after_st0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11557f9a0>
+journal_mode = 'delete'
+
+    @pytest.mark.parametrize("journal_mode", ("delete", "wal"))
+    def test_committed_writer_after_staging_is_never_lost(
+        tmp_path, monkeypatch, journal_mode
+    ):
+        """A writer racing the repair lifecycle cannot be overwritten.
+    
+        This uses the real orchestration and both SQLite online-backup calls.  The
+        strategy hook is only a deterministic latch: it writes the repaired
+        marker to the real scratch database, then gives a separate process a
+        chance to attempt its commit before promotion.  A successful writer must
+        still be present after repair; a locked/timeout writer is also valid.
+        """
+        db = tmp_path / "state.db"
+        _make_repair_test_db(db, journal_mode=journal_mode)
+    
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+        ready = multiprocessing.get_context("spawn").Event()
+        start = multiprocessing.get_context("spawn").Event()
+        result = multiprocessing.get_context("spawn").Queue()
+        writer = multiprocessing.get_context("spawn").Process(
+            target=_writer_after_stage,
+            args=(str(db), ready, start, result),
+        )
+        writer.start()
+        assert ready.wait(20), "writer process did not initialize"
+    
+        def staged_strategy(scratch_path, report):
+            with sqlite3.connect(str(scratch_path)) as conn:
+                conn.execute(
+                    "INSERT INTO sessions (name) VALUES ('repaired-before-race')"
+                )
+                conn.commit()
+            start.set()
+            # Make the race deterministic: an unguarded implementation lets the
+            # child commit here, after which promotion silently erases its row.
+            time.sleep(1.0)  # health: allow HX013 -- the window the racing child commits in; an unguarded promotion would erase its row
+            report["repaired"] = True
+            report["strategy"] = "race_test"
+            return report
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", staged_strategy)
+        report = repair_state_db_schema(db, backup=False)
+        writer.join(20)
+        if writer.is_alive():
+            writer.terminate()
+            writer.join(5)
+            pytest.fail("writer process did not finish")
+    
+        outcome, detail = result.get(timeout=5)
+>       assert outcome in {"failed", "committed"}, (outcome, detail)
+E       AssertionError: ('not-started', 'repair did not reach staging')
+E       assert 'not-started' in {'committed', 'failed'}
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:342: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+____________ test_committed_writer_after_staging_is_never_lost[wal] ____________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_committed_writer_after_st1')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1145a1010>
+journal_mode = 'wal'
+
+    @pytest.mark.parametrize("journal_mode", ("delete", "wal"))
+    def test_committed_writer_after_staging_is_never_lost(
+        tmp_path, monkeypatch, journal_mode
+    ):
+        """A writer racing the repair lifecycle cannot be overwritten.
+    
+        This uses the real orchestration and both SQLite online-backup calls.  The
+        strategy hook is only a deterministic latch: it writes the repaired
+        marker to the real scratch database, then gives a separate process a
+        chance to attempt its commit before promotion.  A successful writer must
+        still be present after repair; a locked/timeout writer is also valid.
+        """
+        db = tmp_path / "state.db"
+        _make_repair_test_db(db, journal_mode=journal_mode)
+    
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+        ready = multiprocessing.get_context("spawn").Event()
+        start = multiprocessing.get_context("spawn").Event()
+        result = multiprocessing.get_context("spawn").Queue()
+        writer = multiprocessing.get_context("spawn").Process(
+            target=_writer_after_stage,
+            args=(str(db), ready, start, result),
+        )
+        writer.start()
+        assert ready.wait(20), "writer process did not initialize"
+    
+        def staged_strategy(scratch_path, report):
+            with sqlite3.connect(str(scratch_path)) as conn:
+                conn.execute(
+                    "INSERT INTO sessions (name) VALUES ('repaired-before-race')"
+                )
+                conn.commit()
+            start.set()
+            # Make the race deterministic: an unguarded implementation lets the
+            # child commit here, after which promotion silently erases its row.
+            time.sleep(1.0)  # health: allow HX013 -- the window the racing child commits in; an unguarded promotion would erase its row
+            report["repaired"] = True
+            report["strategy"] = "race_test"
+            return report
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", staged_strategy)
+        report = repair_state_db_schema(db, backup=False)
+        writer.join(20)
+        if writer.is_alive():
+            writer.terminate()
+            writer.join(5)
+            pytest.fail("writer process did not finish")
+    
+        outcome, detail = result.get(timeout=5)
+>       assert outcome in {"failed", "committed"}, (outcome, detail)
+E       AssertionError: ('not-started', 'repair did not reach staging')
+E       assert 'not-started' in {'committed', 'failed'}
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:342: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_____________ test_environmental_aborts_do_not_burn_repair_ledger ______________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_environmental_aborts_do_n0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11557fa80>
+
+    def test_environmental_aborts_do_not_burn_repair_ledger(tmp_path, monkeypatch):
+        """Three disk/staging aborts leave the actual strategy budget untouched."""
+        db = tmp_path / "state.db"
+        _make_repair_test_db(db)
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+        monkeypatch.setattr(
+            repair_module, "_repair_scratch_space_error",
+            lambda _path: "temporary disk pressure",
+        )
+    
+        for _ in range(3):
+            report = repair_state_db_schema(db, backup=False)
+            assert report["repaired"] is False
+>           assert report["error"] == "temporary disk pressure"
+E           AssertionError: assert 'a live write...p) and retry.' == 'temporary disk pressure'
+E             
+E             - temporary disk pressure
+E             + a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:375: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+___________ test_actual_strategy_failure_still_consumes_one_attempt ____________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_actual_strategy_failure_s0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11509fe00>
+
+    def test_actual_strategy_failure_still_consumes_one_attempt(tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        _make_repair_test_db(db)
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+    
+        def failed_strategy(_scratch_path, report):
+            report["repaired"] = False
+            report["strategy"] = None
+            return report
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", failed_strategy)
+        report = repair_state_db_schema(db, backup=False)
+        assert report["repaired"] is False
+        ledger = repair_module._read_repair_ledger(db)
+>       assert ledger["failed_attempts"] == 1
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'failed_attempts'
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:412: KeyError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_______ test_repair_outcome_is_recorded_while_cross_process_lock_is_held _______
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_outcome_is_recorde0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11509eeb0>
+
+    def test_repair_outcome_is_recorded_while_cross_process_lock_is_held(
+        tmp_path, monkeypatch
+    ):
+        """Ledger publication must remain inside the repairer's critical section."""
+        db = tmp_path / "state.db"
+        _make_repair_test_db(db)
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+    
+        def failed_strategy(_scratch_path, report):
+            report["repaired"] = False
+            report["strategy"] = None
+            return report
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", failed_strategy)
+        observed = []
+        lock_released = threading.Event()
+        real_repair_lock = repair_module._cross_process_repair_lock
+    
+        @contextlib.contextmanager
+        def tracking_repair_lock(path):
+            with real_repair_lock(path) as holding:
+                yield holding
+            lock_released.set()
+    
+        monkeypatch.setattr(
+            repair_module, "_cross_process_repair_lock", tracking_repair_lock
+        )
+    
+        def record_outcome(_db_path, *, repaired, fingerprint=None):
+            assert not lock_released.is_set(), (
+                "repair outcome was recorded after the cross-process lock released"
+            )
+            context = multiprocessing.get_context("spawn")
+            result = context.Queue()
+            probe = context.Process(
+                target=_probe_repair_lock_from_child,
+                args=(str(db), result),
+            )
+            probe.start()
+            try:
+                observed.append(result.get(timeout=5))
+            finally:
+                probe.join(5)
+                if probe.is_alive():
+                    probe.terminate()
+                    probe.join(5)
+            assert repaired is False
+    
+        monkeypatch.setattr(repair_module, "_record_repair_outcome", record_outcome)
+        report = repair_state_db_schema(db, backup=False)
+    
+        assert report["repaired"] is False
+>       assert observed == [False], (
+            "repair outcome was recorded after releasing the cross-process lock"
+        )
+E       AssertionError: repair outcome was recorded after releasing the cross-process lock
+E       assert [] == [False]
+E         
+E         Right contains one more item: False
+E         Use -v to get more diff
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:469: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+___________ test_environmental_promotion_failures_do_not_burn_ledger ___________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_environmental_promotion_f0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11557fe00>
+
+    def test_environmental_promotion_failures_do_not_burn_ledger(
+        tmp_path, monkeypatch
+    ):
+        """Transient promotion disk errors remain retriable across three passes."""
+        db = tmp_path / "state.db"
+        _make_repair_test_db(db)
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+    
+        def successful_strategy(_scratch_path, report):
+            report["repaired"] = True
+            report["strategy"] = "promotion_environment_test"
+            return report
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", successful_strategy)
+        real_copy = repair_module._copy_database_snapshot
+        copy_calls = 0
+    
+        def fail_promotion_three_times(source, destination, **kwargs):
+            nonlocal copy_calls
+            copy_calls += 1
+            if copy_calls in (2, 4, 6):
+                raise sqlite3.OperationalError("database or disk is full")
+            return real_copy(source, destination, **kwargs)
+    
+        monkeypatch.setattr(
+            repair_module, "_copy_database_snapshot", fail_promotion_three_times
+        )
+        for _ in range(3):
+            report = repair_state_db_schema(db, backup=False)
+            assert report["repaired"] is False
+>           assert "could not be promoted" in report["error"]
+E           AssertionError: assert 'could not be promoted' in 'a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.'
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:564: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_____________ test_corrupt_promotion_failure_consumes_one_attempt ______________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_corrupt_promotion_failure0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11025c0c0>
+
+    def test_corrupt_promotion_failure_consumes_one_attempt(tmp_path, monkeypatch):
+        """A deterministic malformed-image promotion failure is budgeted."""
+        db = tmp_path / "state.db"
+        _make_repair_test_db(db)
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+    
+        def successful_strategy(_scratch_path, report):
+            report["repaired"] = True
+            report["strategy"] = "corrupt-promotion-test"
+            return report
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", successful_strategy)
+        real_copy = repair_module._copy_database_snapshot
+        calls = 0
+    
+        def fail_promotion_with_corruption(source, destination, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            return real_copy(source, destination, **kwargs)
+    
+        monkeypatch.setattr(
+            repair_module, "_copy_database_snapshot", fail_promotion_with_corruption
+        )
+        report = repair_state_db_schema(db, backup=False)
+    
+        assert report["repaired"] is False
+>       assert repair_module._read_repair_ledger(db)["failed_attempts"] == 1
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'failed_attempts'
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:605: KeyError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_________ test_failed_wal_repair_preserves_committed_rows_semantically _________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_failed_wal_repair_preserv0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11557c2f0>
+
+    @pytest.mark.requires_wal
+    def test_failed_wal_repair_preserves_committed_rows_semantically(
+        tmp_path, monkeypatch
+    ):
+        """WAL correctness is about committed recovery state, not main-file bytes."""
+        db = tmp_path / "state.db"
+        _make_repair_test_db(db)
+        context = multiprocessing.get_context("spawn")
+        writer = context.Process(target=_leave_hot_wal_row, args=(str(db),))
+        writer.start()
+        writer.join(20)
+        if writer.is_alive():
+            writer.terminate()
+            writer.join(5)
+            pytest.fail("hot-WAL fixture process did not finish")
+        assert writer.exitcode == 0, "hot-WAL fixture process failed"
+        if not db.with_name(db.name + "-wal").exists():
+            pytest.skip("SQLite/filesystem did not retain a hot WAL sidecar")
+    
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+    
+        strategy_calls = []
+    
+        def failed_strategy(_scratch_path, report):
+            strategy_calls.append(True)
+            report["repaired"] = False
+            report["strategy"] = None
+            return report
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", failed_strategy)
+        report = repair_state_db_schema(db, backup=False)
+        assert report["repaired"] is False
+>       assert strategy_calls == [True], "the test must exercise strategy failure"
+E       AssertionError: the test must exercise strategy failure
+E       assert [] == [True]
+E         
+E         Right contains one more item: True
+E         Use -v to get more diff
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:663: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_______________ test_interrupted_snapshot_rolls_back_destination _______________
+
+>   monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+                                                   ^^^^^^^^^^^
+E   StopIteration
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:742: StopIteration
+
+The above exception was the direct cause of the following exception:
+
+cls = <class '_pytest.runner.CallInfo'>
+func = <function call_and_report.<locals>.<lambda> at 0x1154a4460>
+when = 'call'
+reraise = (<class '_pytest.outcomes.Exit'>, <class 'KeyboardInterrupt'>)
+
+    @classmethod
+    def from_call(
+        cls,
+        func: Callable[[], TResult],
+        when: Literal["collect", "setup", "call", "teardown"],
+        reraise: type[BaseException] | tuple[type[BaseException], ...] | None = None,
+    ) -> CallInfo[TResult]:
+        """Call func, wrapping the result in a CallInfo.
+    
+        :param func:
+            The function to call. Called without arguments.
+        :type func: Callable[[], _pytest.runner.TResult]
+        :param when:
+            The phase in which the function is called.
+        :param reraise:
+            Exception or exceptions that shall propagate if raised by the
+            function, instead of being wrapped in the CallInfo.
+        """
+        excinfo = None
+        instant = timing.Instant()
+        try:
+>           result: TResult | None = func()
+                                     ^^^^^^
+
+.venv/lib/python3.14/site-packages/_pytest/runner.py:361: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+.venv/lib/python3.14/site-packages/_pytest/runner.py:250: in <lambda>
+    lambda: runtest_hook(item=item, **kwds),
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.venv/lib/python3.14/site-packages/pluggy/_caller.py:197: in __call__
+    return self._hookexec(
+.venv/lib/python3.14/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.venv/lib/python3.14/site-packages/_pytest/logging.py:865: in pytest_runtest_call
+    yield
+.venv/lib/python3.14/site-packages/_pytest/capture.py:900: in pytest_runtest_call
+    return (yield)
+            ^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+item = <Function test_interrupted_snapshot_rolls_back_destination>
+
+    @hookimpl(wrapper=True)
+    def pytest_runtest_call(item: Item) -> Generator[None]:
+        xfailed = item.stash.get(xfailed_key, None)
+        if xfailed is None:
+            item.stash[xfailed_key] = xfailed = evaluate_xfail_marks(item)
+    
+        if xfailed and not item.config.option.runxfail and not xfailed.run:
+            xfail("[NOTRUN] " + xfailed.reason)
+    
+        try:
+>           return (yield)
+                    ^^^^^
+E           RuntimeError: generator raised StopIteration
+
+.venv/lib/python3.14/site-packages/_pytest/skipping.py:268: RuntimeError
+_________ test_failed_promotion_returns_failure_and_preserves_original _________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_failed_promotion_returns_0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x1152c04b0>
+
+    def test_failed_promotion_returns_failure_and_preserves_original(tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        _write_populated_db(db)
+        before = hashlib.sha256(db.read_bytes()).hexdigest()
+        real_copy = repair_module._copy_database_snapshot
+        calls = 0
+    
+        def fail_second_copy(source, destination, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return real_copy(source, destination, **kwargs)
+            raise sqlite3.OperationalError("destination is busy")
+    
+        def fake_strategies(_scratch, report):
+            report["repaired"] = True
+            report["strategy"] = "test_strategy"
+            return report
+    
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+        monkeypatch.setattr(repair_module, "_copy_database_snapshot", fail_second_copy)
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", fake_strategies)
+    
+        report = repair_state_db_schema(db, backup=False)
+    
+        assert report["repaired"] is False
+        assert report["strategy"] is None
+>       assert "could not be promoted" in report["error"]
+E       AssertionError: assert 'could not be promoted' in 'a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.'
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:780: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+______________ test_stale_scratch_is_removed_before_health_check _______________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_stale_scratch_is_removed_0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11557b2a0>
+
+    def test_stale_scratch_is_removed_before_health_check(tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        _write_populated_db(db)
+        scratch = tmp_path / "state.db.repair-scratch"
+        scratch.write_bytes(b"crash debris" * 1000)
+        checks: list[str] = []
+    
+        def fake_health(_path):
+            checks.append("health")
+            assert not scratch.exists()
+    
+        monkeypatch.setattr(repair_module, "_db_opens_cleanly", fake_health)
+    
+        report = repair_state_db_schema(db, backup=False)
+    
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:814: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+_______________ test_stale_scratch_is_removed_before_space_check _______________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_stale_scratch_is_removed_1')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x115578750>
+
+    def test_stale_scratch_is_removed_before_space_check(tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        _write_populated_db(db)
+        scratch = tmp_path / "state.db.repair-scratch"
+        scratch.write_bytes(b"crash debris" * 1000)
+        checked_space = False
+    
+        monkeypatch.setattr(
+            repair_module, "_db_opens_cleanly", lambda _path: "forced-unhealthy"
+        )
+    
+        def fake_space_check(_path):
+            nonlocal checked_space
+            checked_space = True
+            assert not scratch.exists()
+            return "forced low space"
+    
+        monkeypatch.setattr(
+            repair_module, "_repair_scratch_space_error", fake_space_check
+        )
+    
+        report = repair_state_db_schema(db, backup=False)
+    
+        assert report["repaired"] is False
+>       assert report["error"] == "forced low space"
+E       AssertionError: assert 'a live write...p) and retry.' == 'forced low space'
+E         
+E         - forced low space
+E         + a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+
+tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py:844: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+________________ test_holder_scan_sees_through_a_symlinked_home ________________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_holder_scan_sees_through_0')
+
+    def test_holder_scan_sees_through_a_symlinked_home(tmp_path):
+        """psutil/libproc report the resolved pathname; a holder opened via the real path must be found
+        when the scan is asked about the alias, or maintenance proceeds under a live writer. The Linux
+        /proc leg already compares inodes; the textual psutil leg (macOS) is the one this pins."""
+        import sqlite3
+    
+        from persistence.sqlite._state.holders import foreign_state_db_holders
+    
+        real = tmp_path / "real-home"
+        real.mkdir()
+        alias = tmp_path / "alias-home"
+        alias.symlink_to(real, target_is_directory=True)
+        db = real / "state.db"
+        sqlite3.connect(db).execute("CREATE TABLE t(x)").connection.close()
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             f"import sqlite3, sys, time; c = sqlite3.connect({str(db)!r}); c.execute('BEGIN IMMEDIATE'); "
+             "print('held', flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            assert holder.stdout.readline().strip() == "held"
+>           assert any(pid == holder.pid for pid, _ in foreign_state_db_holders(alias / "state.db"))
+E           assert False
+E            +  where False = any(<generator object test_holder_scan_sees_through_a_symlinked_home.<locals>.<genexpr> at 0x11513ba00>)
+
+tests/persistence_sqlite/core/test_state_db_second_process_maintenance.py:84: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+______________ test_repair_never_reopens_after_the_guard_releases ______________
+
+tmp_path = PosixPath('/private/var/folders/mn/jyt1v3hd277gws14yf8_8syh0000gn/T/pytest-of-user/pytest-124/test_repair_never_reopens_afte0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x11556f230>
+
+    def test_repair_never_reopens_after_the_guard_releases(tmp_path, monkeypatch):
+        """End to end through repair_state_db_schema: every connection the repair
+        opens is opened while the exclusive guard is still held, and none after."""
+        db = tmp_path / "state.db"
+        _make_db(db)
+        monkeypatch.setattr(repair_module, "_db_opens_cleanly", lambda path: "forced-unhealthy")
+        # The scratch-space pre-flight wants ~10GB headroom; irrelevant here.
+        monkeypatch.setattr(repair_module, "_repair_scratch_space_error", lambda path: None)
+    
+        def fake_strategies(scratch_path, report):
+            report["repaired"] = True
+            report["strategy"] = "test_strategy"
+            return report
+    
+        monkeypatch.setattr(repair_module, "_run_repair_strategies", fake_strategies)
+    
+        events: list[str] = []
+        real_guard = repair_module._exclusive_repair_db_guard
+        real_connect = repair_module._connect_repair_durable
+    
+        from contextlib import contextmanager
+    
+        @contextmanager
+        def tracing_guard(path):
+            events.append("guard-enter")
+            with real_guard(path) as pair:
+                yield pair
+            events.append("guard-exit")
+    
+        def tracing_connect(path, *a, **kw):
+            events.append("connect")
+            return real_connect(path, *a, **kw)
+    
+        monkeypatch.setattr(repair_module, "_exclusive_repair_db_guard", tracing_guard)
+        monkeypatch.setattr(repair_module, "_connect_repair_durable", tracing_connect)
+    
+        report = repair_state_db_schema(db, backup=False)
+>       assert report["repaired"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_state_db_wal_unlink_race.py:81: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+ERROR    hermes_state:repair.py:920 state.db repair skipped: a live writer still holds state.db; skipped schema surgery to avoid tearing b-tree pages under a concurrent writer. Stop the gateway (hermes gateway stop) and retry.
+____ TestVacuumUsesPassive.test_optimize_storage_uses_passive_after_vacuum _____
+
+self = <tests.persistence_sqlite.core.test_wal_checkpoint_strategy.TestVacuumUsesPassive object at 0x110349950>
+db = <persistence.sqlite._holder.StoreHolder object at 0x116ec7620>
+
+    def test_optimize_storage_uses_passive_after_vacuum(self, db):
+        """optimize_fts_storage() checkpoints PASSIVE after its VACUUM."""
+        real_conn = db._conn
+        tracking_conn = TrackingConnection(real_conn)
+        db._conn = tracking_conn
+    
+        result = _FtsStorageOptimizer(db).optimize_fts_storage(vacuum=True)
+    
+        checkpoint_calls = [
+            c for c in tracking_conn.execute_calls if "wal_checkpoint" in c.lower()
+        ]
+        truncate_calls = [c for c in checkpoint_calls if "TRUNCATE" in c]
+        passive_calls = [c for c in checkpoint_calls if "PASSIVE" in c]
+        vacuum_calls = [
+            c for c in tracking_conn.execute_calls if c.strip().upper() == "VACUUM"
+        ]
+        assert result["ok"] is True
+>       assert result["vacuumed"] is True
+E       assert False is True
+
+tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py:195: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+WARNING  hermes_state_holders:holders.py:558 Could not prove state.db has no foreign holders; deferring structural maintenance: TEST BUG: file I/O against the REAL hermes home: /Users/user/.hermes/chrome-bridge-profile/BrowserMetrics/BrowserMetrics-6B166B5B-3DF.pma
+Use the isolated HERMES_HOME or a temporary fixture instead.
+=============================== warnings summary ===============================
+tests/persistence_sqlite/core/test_storage_health_latch.py::test_corrupt_state_db_is_published_to_every_desktop_surface
+  /Users/user/.hermes/hermes-agent/tests/persistence_sqlite/core/test_storage_health_latch.py:176: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py::TestVacuum::test_auto_maintenance_records_successful_vacuum
+FAILED tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py::TestVacuum::test_auto_maintenance_retries_after_vacuum_interval
+FAILED tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py::TestVacuum::test_auto_maintenance_retries_after_failed_vacuum
+FAILED tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py::TestVacuum::test_auto_maintenance_vacuums_above_freelist_ratio
+FAILED tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py::TestVacuum::test_auto_maintenance_unknown_freelist_ratio_falls_back_to_time_throttle
+FAILED tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py::TestVacuum::test_auto_maintenance_ratio_gate_threshold_is_overridable
+FAILED tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py::TestAutoMaintenance::test_first_run_prunes_and_vacuums_when_mostly_reclaimable
+FAILED tests/persistence_sqlite/housekeeping/test_auto_vacuum_holder_gate.py::test_auto_vacuum_skips_while_a_foreign_process_holds_the_store
+FAILED tests/persistence_sqlite/housekeeping/test_auto_vacuum_in_process_holder_gate.py::test_auto_vacuum_is_not_starved_by_a_retired_write_fenced_generation
+FAILED tests/persistence_sqlite/core/test_backend.py::test_list_prefix_answers_the_store_like_rows_in_table_order
+FAILED tests/persistence_sqlite/core/test_cross_vm_fs_wal_refusal.py::TestDetectCrossVmFs::test_only_virtiofs_and_9p_mounts_are_flagged[/data/agent-True]
+FAILED tests/persistence_sqlite/core/test_cross_vm_fs_wal_refusal.py::TestDetectCrossVmFs::test_only_virtiofs_and_9p_mounts_are_flagged[/mnt/host/db-True]
+FAILED tests/persistence_sqlite/core/test_cross_vm_fs_wal_refusal.py::TestDetectCrossVmFs::test_only_virtiofs_and_9p_mounts_are_flagged[/mnt/my share/db-True]
+FAILED tests/persistence_sqlite/core/test_fts_fresh_bootstrap_admission.py::test_fresh_fts_bootstrap_does_not_publish_schema_without_admission
+FAILED tests/persistence_sqlite/core/test_fts_optimize_progress.py::test_progress_reports_teardown_rows_and_vacuum_liveness[vacuum-ok]
+FAILED tests/persistence_sqlite/core/test_fts_optimize_progress.py::test_progress_reports_teardown_rows_and_vacuum_liveness[vacuum-fails]
+FAILED tests/persistence_sqlite/core/test_fts_optimize_progress.py::test_foreground_optimize_never_sleeps_and_chunks_by_rows_across_id_gaps
+FAILED tests/persistence_sqlite/core/test_fts_rebuild_admission.py::TestSchemaPathAdmission::test_stale_recovery_defers_then_succeeds_after_release
+FAILED tests/persistence_sqlite/core/test_fts_rebuild_admission.py::TestDeferredFtsRetryInProcess::test_retry_is_non_blocking_while_live_holder_and_backs_off
+FAILED tests/persistence_sqlite/core/test_fts_rebuild_admission.py::TestDeferredFtsRetryInProcess::test_gateway_housekeeping_tick_drives_the_retry
+FAILED tests/persistence_sqlite/core/test_fts_runtime_rebuild.py::TestRuntimeFtsRebuild::test_corruption_fails_open_and_rebuilds_on_reopen
+FAILED tests/persistence_sqlite/core/test_fts_runtime_rebuild.py::TestRuntimeFtsRebuild::test_legacy_inline_fts_fails_open_and_recovers
+FAILED tests/persistence_sqlite/core/test_guest_durability_barriers.py::test_guest_barriers_leave_synchronous_alone_when_unset
+FAILED tests/persistence_sqlite/core/test_holder_lifecycle.py::TestWriteLockReplay::test_write_replays_until_a_sibling_releases_the_lock
+FAILED tests/persistence_sqlite/core/test_holder_lifecycle.py::TestWriteLockReplay::test_exhausted_patience_raises_the_locked_error
+FAILED tests/persistence_sqlite/core/test_holder_open_close.py::TestConnectionLifecycle::test_failed_read_only_open_does_not_leak_tracked_connection
+FAILED tests/persistence_sqlite/core/test_repair_unavailable_health.py::test_unavailable_post_strategy_probe_preserves_source_and_retry_budget
+FAILED tests/persistence_sqlite/core/test_startup_maintenance_lease.py::test_maintenance_steps_renew_the_armed_watchdog_lease
+FAILED tests/persistence_sqlite/core/test_state_db_fts_segment_collision_probe.py::test_repair_heals_segment_collision_and_restores_appends
+FAILED tests/persistence_sqlite/core/test_state_db_maintenance_conformance.py::test_live_writer_probe_detects_real_holder
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_repaired_db_search_works
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_unrepairable_file_fails_safely
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_fts_read_corruption_repaired_in_place
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_fts_write_corruption_repaired_in_place
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_repair_rebuilds_stale_btree_indexes
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_repair_stale_btree_index_preserves_rows
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_schema_surgery_bumps_the_schema_cookie
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_backup_refusal_hard_stops_the_repair
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_backup_copy_failure_hard_stops_the_repair
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_backup_false_still_skips_backup_and_repairs
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_repair_restores_configured_wal_after_surgery
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_repair_restore_matches_canonical_on_vulnerable_sqlite
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_repair_reports_mode_change_when_probe_succeeded
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_repair_restore_failure_is_nonfatal
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_repair_honors_configured_delete_mode
+FAILED tests/persistence_sqlite/core/test_state_db_malformed_repair.py::test_fts_recovery_includes_vtables_that_raise_decode_errors
+FAILED tests/persistence_sqlite/core/test_state_db_repair_live_writer_guard.py::test_repair_proceeds_once_the_database_is_quiescent
+FAILED tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py::TestPersistentAttemptCap::test_failed_repairs_accumulate_in_ledger
+FAILED tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py::TestPersistentAttemptCap::test_repair_refuses_after_cap_with_terminal_error
+FAILED tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py::TestPersistentAttemptCap::test_changed_file_resets_the_budget
+FAILED tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py::TestPersistentAttemptCap::test_corrupt_ledger_is_ignored_not_fatal
+FAILED tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py::TestBackupDedupeAndCap::test_backup_via_repair_path_does_not_accumulate
+FAILED tests/persistence_sqlite/core/test_state_db_repair_loop_mtime.py::test_repair_aborts_when_backup_refused_for_disk
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_strategies_never_receive_the_live_database
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_failed_repair_still_takes_the_forensic_backup
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_successful_repair_is_promoted_over_the_original
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_committed_writer_after_staging_is_never_lost[delete]
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_committed_writer_after_staging_is_never_lost[wal]
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_environmental_aborts_do_not_burn_repair_ledger
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_actual_strategy_failure_still_consumes_one_attempt
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_repair_outcome_is_recorded_while_cross_process_lock_is_held
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_environmental_promotion_failures_do_not_burn_ledger
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_corrupt_promotion_failure_consumes_one_attempt
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_failed_wal_repair_preserves_committed_rows_semantically
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_interrupted_snapshot_rolls_back_destination
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_failed_promotion_returns_failure_and_preserves_original
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_stale_scratch_is_removed_before_health_check
+FAILED tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_stale_scratch_is_removed_before_space_check
+FAILED tests/persistence_sqlite/core/test_state_db_second_process_maintenance.py::test_holder_scan_sees_through_a_symlinked_home
+FAILED tests/persistence_sqlite/core/test_state_db_wal_unlink_race.py::test_repair_never_reopens_after_the_guard_releases
+FAILED tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py::TestVacuumUsesPassive::test_optimize_storage_uses_passive_after_vacuum
+ERROR tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py::test_interrupted_snapshot_rolls_back_destination
+71 failed, 1128 passed, 66 skipped, 1 warning, 1 error in 1187.23s (0:19:47)
+RC=1

@@ -1,0 +1,7 @@
+# DDL three-way equality — LANDED live tree (card t_82f0d456, 2026-12-10)
+# engine: /Users/user/.hermes/hermes-agent/gateway/shutdown_watchdog.py (landed, sha c2c26922…)
+# spec: adp repo e2-specification/spec-committed-bytes.json module_ddl.lag_dump_records
+# evidence DB: gw-api-stall e2 lane evidence.sqlite (M4-proven, re-exercised 2026-12-10)
+# checker: this card landing variant of ddl_three_way_check.py (sha 00e1d4ba…), terminator-normalized
+DDL three-way (landed engine / committed spec / M4 evidence DB): True
+RC=0

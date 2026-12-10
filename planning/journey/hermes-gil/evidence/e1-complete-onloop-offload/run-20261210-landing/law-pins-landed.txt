@@ -1,0 +1,28 @@
+# E2 law pins on the LANDED live tree (card t_82f0d456, 2026-12-10)
+# cwd: /Users/user/.hermes/hermes-agent — tree = M2 lane commit 80b3e0e619 + the E2 four-path port (sha-pinned)
+
+## 1. Law defaults (non-runtime-tunable) — gateway/shutdown_watchdog.py
+59:DEFAULT_LOOP_LAG_HEARTBEAT_PERIOD_MS = 250.0
+60:DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS = 1000.0
+61:_LOOP_LAG_DUMP_RELATIVE = ("logs", "loop-lag")
+
+## 2. Dump sink — get_loop_lag_dump_dir
+494:def get_loop_lag_dump_dir(home: Optional[Path] = None) -> Path:
+495-    """``<HERMES_HOME>/logs/loop-lag/`` — the law's named-thread dump sink for the lag diagnostic."""
+496-    return _home(home).joinpath(*_LOOP_LAG_DUMP_RELATIVE)
+
+## 3. Wiring — gateway/run_startup.py
+34:    start_loop_lag_watchdog,
+714:        self._start_loop_lag_watchdog(loop, config)
+718:    def _start_loop_lag_watchdog(self, loop: asyncio.AbstractEventLoop, config: Any) -> None:
+730:        existing = getattr(self, "_loop_lag_watchdog", None)
+734:            self._loop_lag_watchdog = start_loop_lag_watchdog(
+749:            ("_loop_lag_watchdog", "stop", "stop gateway loop lag watchdog"),
+
+## 4. Config toggle — hermes_cli/config_defaults.py
+2087:        "loop_lag_watchdog": True,
+
+## 5. Never-exit semantics (the dump fires, the process continues)
+557:        raise ValueError(f"process_exited must be 0 (got {process_exited!r}): the lag watcher never exits")
+657:        with contextlib.suppress(Exception):  # the law's "log + dump, no process exit"
+659:                           "all-thread stacks under %s; continuing (no process exit).",
