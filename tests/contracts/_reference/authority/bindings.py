@@ -322,6 +322,11 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
     def receipt(self, session_id: SessionId) -> SessionBinding:
         stored = self._committed()[0].get(RECEIPT_PREFIX + str(session_id))
         if stored is None:
+            # Two-state contract: no receipt AND no session row is a fully absent
+            # session (stable, written in one transaction) -> not_found; a row
+            # without its receipt is torn (repairable) -> storage_unavailable.
+            if str(session_id) not in self._committed()[1]:
+                raise AuthorityRefusal("not_found")
             raise AuthorityRefusal("storage_unavailable")
         return _to_binding(stored)
 

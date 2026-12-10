@@ -209,7 +209,7 @@ def test_route_collision_is_admission_conflict(backend, scope_a):
     epoch = begin(store_a)
     store_a.bindings.reserve(epoch=epoch, binding=make_binding("s-bind-r1", route="route-shared"), owner=None)
     assert_refusal(lambda: store_a.bindings.reserve(epoch=epoch, binding=make_binding("s-bind-r2", route="route-shared"), owner=None), "admission_conflict")
-    assert_refusal(lambda: store_a.bindings.receipt(SessionId("s-bind-r2")), "storage_unavailable")
+    assert_refusal(lambda: store_a.bindings.receipt(SessionId("s-bind-r2")), "not_found")
     assert store_a.sessions.get(SessionId("s-bind-r2")) is None
 
 
@@ -240,7 +240,7 @@ def test_reserve_is_fenced_fail_closed_on_epoch(backend, scope_a):
     for stale in (first, second + 1, True, float(second)):
         with pytest.raises(FenceStale):
             store_a.bindings.reserve(epoch=stale, binding=make_binding("s-bind-e1"), owner=None)
-    assert_refusal(lambda: store_a.bindings.receipt(SessionId("s-bind-e1")), "storage_unavailable")
+    assert_refusal(lambda: store_a.bindings.receipt(SessionId("s-bind-e1")), "not_found")
 
 
 def test_epoch_precedes_replay(backend, scope_a):
@@ -265,10 +265,13 @@ def test_unencodable_payload_is_invalid_params_even_with_a_stale_epoch(backend, 
 # ── receipt lookup ────────────────────────────────────────────────────────────
 
 
-def test_receipt_is_storage_unavailable_without_a_receipt(backend, scope_a):
-    # CONTRACT: ``receipt`` refuses a missing receipt, including a row that exists without one.
+def test_receipt_two_state_absent_vs_torn(backend, scope_a):
+    # CONTRACT: ``receipt`` answers a fully absent session (no receipt AND no
+    # row - stable, both written in one transaction) with ``not_found``; a row
+    # that exists without its receipt is torn (repairable) and stays
+    # ``storage_unavailable``.
     store_a = backend.open(scope_a)
-    assert_refusal(lambda: store_a.bindings.receipt(SessionId("s-bind-absent")), "storage_unavailable")
+    assert_refusal(lambda: store_a.bindings.receipt(SessionId("s-bind-absent")), "not_found")
     store_a.sessions.create(NewSession(session_id=SessionId("s-bind-plain"), source="cli"))
     assert_refusal(lambda: store_a.bindings.receipt(SessionId("s-bind-plain")), "storage_unavailable")
 
