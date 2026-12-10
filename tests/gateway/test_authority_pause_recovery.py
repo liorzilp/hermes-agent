@@ -35,7 +35,9 @@ async def test_busy_head_keeps_api_waiter_until_the_worker_finish_answers_it(own
     async def execute(authority, ref, row):
         return 'done'
     monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
-    monkeypatch.setattr('gateway.session_api_turn.check_api_turn', lambda *a, **k: None)
+    # The pump drives the check as steps (its reads run off the owner loop, #145999), so the
+    # stub is a no-op generator: nothing to check, nothing to read.
+    monkeypatch.setattr('gateway.session_api_turn.check_api_turn_steps', lambda *a, **k: (None for _ in ()))
     await owner._drain(ref)
     assert owner.persistence.admissions.get(admission_id=row.admission_id).status == 'queued'
     # Process identity is independent of this test's real receipt and scheduler path.

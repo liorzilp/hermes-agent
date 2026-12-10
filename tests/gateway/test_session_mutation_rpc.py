@@ -63,7 +63,7 @@ async def test_pending_fanout_carries_the_revision_a_later_mutation_must_present
         published = []
         live.event_stream.publish = lambda sid, payload, *, event_type='message.complete': published.append((event_type, payload))
         raw_holder(db)._execute_write(lambda conn: conn.execute("UPDATE sessions SET runtime_revision=runtime_revision+3 WHERE id='s'"))
-        authority._publish_pending(SessionRef('owned', 's'))
+        await authority._publish_pending(SessionRef('owned', 's'))
         assert published and published[-1][0] == 'session.info'
         assert published[-1][1]['revision'] == session_row(db, 's')['runtime_revision']
 

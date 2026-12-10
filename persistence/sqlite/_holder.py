@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
 from hermes_constants import mkdir_under_hermes_home
-from persistence.sqlite._state.common import escape_like as _escape_like, stat_db_file_identity as _stat_db_file_identity
+from persistence.sqlite._state.common import prefix_upper_bound, stat_db_file_identity as _stat_db_file_identity
 from persistence.sqlite._state.holders import read_only_db_uri
 from persistence.sqlite._state.health import (
     STORAGE_CORRUPT, mark_storage_corrupt, note_storage_error, storage_corrupt_reason, storage_state,
@@ -1443,12 +1443,26 @@ class StoreHolder:
 
     def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
         """``[(key, value), ...]`` for state_meta keys starting with the literal
-        ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
+        ``prefix`` — e.g. ``loop:<session_id>`` rows.
+
+        A half-open key range (``key >= prefix AND key < upper``), not a LIKE scan:
+        ``state_meta.key`` is a TEXT PRIMARY KEY under BINARY collation, so a LIKE
+        ``prefix%`` can never index-seek it — it plans as a full COVERING-INDEX SCAN
+        (~22 ms per pass on the 90k-row store; the idle gates, heartbeat watch and
+        loop watchers all probe on this cadence). The range plans as SEARCH
+        ``key>? AND key<?`` (~0.03 ms indexed; the same fix as upstream #156962's
+        ``key_prefix_range``). Same result set: both match exactly the keys whose
+        first ``len(prefix)`` bytes equal ``prefix`` under BINARY order.
+        """
         if not prefix:
             return []
-        rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
-        )
+        upper = prefix_upper_bound(prefix)
+        if upper is None:
+            rows = self._read_all(
+                "SELECT key, value FROM state_meta WHERE key >= ?", (prefix,))
+        else:
+            rows = self._read_all(
+                "SELECT key, value FROM state_meta WHERE key >= ? AND key < ?", (prefix, upper))
         return [(row[0], row[1]) for row in rows]
 
     def queue_token_counts(self, session_id: str, **kwargs) -> None:

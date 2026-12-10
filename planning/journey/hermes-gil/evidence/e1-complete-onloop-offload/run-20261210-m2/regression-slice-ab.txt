@@ -1,0 +1,17 @@
+# The a->buzz slice A/B (2026-12-10): M2 vs the stashed baseline, identical argv
+
+M2 (r3, after the two test-coupling fixes):  29 failed, 1982 passed, 5 skipped, 2 errors
+BASELINE (M2 stashed):                       33 failed, 1978 passed, 5 skipped, 2 errors
+
+## M2-only failures (tests the conversion breaks): NONE — the set difference is empty.
+(end of M2-only list)
+
+## Baseline-only failures (M2 passes these — the flaky daemon family):
+FAILED tests/gateway/test_api_hosted_daemon.py::test_hosted_grant_inference_survives_owner_restart
+FAILED tests/gateway/test_api_pending_daemon.py::test_api_and_ws_pending_controls_share_identity
+FAILED tests/gateway/test_authority_automation.py::test_heartbeat_timer_commits_while_ordinary_daemon_model_is_held
+FAILED tests/gateway/test_authority_automation.py::test_terminal_completion_commits_while_ordinary_daemon_model_is_held
+
+## Shared failures (pre-existing on both sides — machine/tree artifacts, disclosed):
+      31
+shared failure lines (see both .output files for the names)

@@ -1,0 +1,10 @@
+# machine state at the 2026-12-10 E1-M2 run
+date: 2026-12-10T19:04:00Z (final, at the proof/commit gate; the build began ~14:00Z)
+hermes-agent HEAD at build start: eba8ea2bf1 (the M1 lane commit). Three r2-replacement commits (the persistence/contracts fixes + the epic-gates skill card t_c3ce0fe3) landed on the branch DURING the run; the M2 conversion commits on top of b65f8bf97e — both A/B slice sides and every proof run below sat on that same post-landing tree.
+hermes-agent branch: gateway-mcp-session-context-var-fallback
+adp HEAD: e35698f0c311d98ef256d43e303b5da7640dbb1f (both E5 eras re-read live from /Users/user/projects/zbubu/adp — T5 receipts below)
+python: Python 3.14.7
+pytest: pytest 9.1.1
+guard module hermes_state_loop_guard.py last touched by: 46d290382c fix(state): wrap the store loop guard around StoreHolder's choke points (unchanged by M2 — the oracle itself is not modified by the engine card)
+M1-pinned bytes: tests/gateway/test_no_onloop_sqlite.py and tests/hermes_state/test_list_meta_prefix_range_scan.py UNTOUCHED by M2 (the suite is shape-tolerant by M1 design; M2's bound-arithmetic proof lands as the separate tests/hermes_state/test_prefix_upper_bound.py)
+final gate: proof-M2.py exits 0 at this exact tree (T1 '4 passed'; probe+bound '6 passed'; raise-path both halves; T5 both eras live-green; 16 pinned bytes matching)

@@ -476,19 +476,47 @@ class SessionAuthority:
         return PendingAdmission(**vars(self._receipt(row)), input_id=row['request_id'], text=text,
                                 controls=queued_controls(self, row), steering=row['outcome'] == STEERING)
 
-    def _publish_pending(self, ref):
-        from gateway.session_retirement import restore_retired
-        restore_retired(self, ref.session_id)  # input committed after its conversation retired
+    def _pending_publication(self, ref, transfers=()):
+        """The pending publication's IO half (worker-safe, #145999): every state.db read the
+        ``session.info`` frame needs — the session row's handle facts, the raw pending
+        admissions and the steer transfers' terminal rows. No live state is touched: the loop
+        half masks the snapshot under the stream lock, where ``settling`` changes."""
+        store = authority_persistence(self)
+        row = store.sessions.get(ref.session_id)
+        if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
+            raise AuthorityRefusal('not_found')
+        rows = [admission_row(r) for r in store.admissions.list(session_id=ref.session_id)]
+        moved = []
+        for admission_id in transfers:
+            transferred = store.admissions.get(admission_id=admission_id)
+            if transferred is not None and transferred.status == 'terminal' and transferred.outcome == STEERING:
+                moved.append(admission_row(transferred))
+        return row, rows, moved
+
+    def _publish_pending_publication(self, ref, row, rows, moved):
+        """The loop half of the pending publication: only the live masking and the publish,
+        under the stream lock — the same cut ``_pending_rows``/``pending_rows`` make there.
+        ``row``/``rows``/``moved`` is ``_pending_publication``'s snapshot."""
         live = self.sessions[ref.session_id]
-        from gateway.session_queued_controls import pending_rows
         with live.event_stream.lock:
-            handle = self._handle(ref)
-            pending = [asdict(self._pending_receipt(row)) for row in pending_rows(self, ref)]
+            view = {r['admission_id']: r for r in rows}
+            masked = dict(live.settling)
+            if masked:
+                view.update(masked)
+            for r in moved:
+                view[r['admission_id']] = r
+            pending = sorted(view.values(), key=lambda r: r['seq'])
+            state = 'unknown' if any(r['status'] == 'unknown' for r in pending) else (
+                'running' if any(r['status'] == 'started' for r in pending) else 'idle')
+            handle = SessionHandle(ref, self.instance_id, self.epoch, row.runtime_revision,
+                                   row.runtime_generation, state)
             # Turns bump runtime_revision without any session.updated event, so
             # this is the only place a viewer learns the CAS revision a later
             # prepared mutation must present.
             live.event_stream.publish(ref.session_id, {
-                'stored_session_id': ref.session_id, 'pending': pending, 'authority_epoch': self.epoch,
+                'stored_session_id': ref.session_id,
+                'pending': [asdict(self._pending_receipt(r)) for r in pending],
+                'authority_epoch': self.epoch,
                 'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
                 'running': handle.execution_state == 'running',
                 'execution_generation': handle.execution_generation,
@@ -496,6 +524,23 @@ class SessionAuthority:
             }, event_type='session.info')
         from gateway.session_bot_mailbox import wake_bot_receipts
         wake_bot_receipts(self, ref.session_id)
+
+    def _transfer_ids(self, session_id):
+        """The steer-transfer admission ids a pending publication must show: loop state read
+        before the gather (a registration racing the gather is closed by the registrar's own
+        publication, which follows under the same stream lock)."""
+        entry = self.steer_transfers.get(session_id)
+        return tuple(entry[1]) if entry is not None else ()
+
+    async def _publish_pending(self, ref):
+        """The pending publication, its storage reads off the owner loop (#145999): the
+        continuation gathers in a worker (``asyncio.to_thread``) and only masks the snapshot
+        under the stream lock — same order, same lock semantics as the sync continuation it
+        replaces, whose inline gather was the 2026-11-19 stall class."""
+        from gateway.session_retirement import restore_retired
+        restore_retired(self, ref.session_id)  # input committed after its conversation retired
+        snapshot = await asyncio.to_thread(self._pending_publication, ref, self._transfer_ids(ref.session_id))
+        self._publish_pending_publication(ref, *snapshot)
 
     def _schedule(self, ref):
         from gateway.session_retirement import restore_retired
@@ -665,13 +710,15 @@ class SessionAuthority:
         current = self.logical_owner(entry.session_id) if entry is not None else session_id
         return current if current in self.sessions else session_id
 
-    def _admitted(self, ref, event, row):
+    async def _admitted(self, ref, event, row):
+        """The admission's publication, in the commit's own tracked task (``tracked_write``
+        awaits this coroutine as the write's ``then``)."""
         if event is not None:
             event._gateway_accepted = True
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
                 committed()  # a queued slash command's ack follows its commit (``_queue_command_turn``)
             mark_producer_admission(self, event, row)
-        self._publish_pending(ref)
+        await self._publish_pending(ref)
         return self._receipt(row)
 
     def _schedule_admitted(self, ref, _receipt=None):
@@ -868,20 +915,24 @@ class SessionAuthority:
             self.cancel_obligations.discard(admission_id)  # a definite refusal: nothing committed
             raise
         if (row['status'], row['outcome']) == ('terminal', 'cancelled') and admission_id in self.cancel_obligations:
-            self._settle_cancelled(ref, admission_id)
+            await self._settle_cancelled(ref, admission_id)
         else:
             if row['status'] != 'queued':
                 self.cancel_obligations.discard(admission_id)
-            self._publish_pending(ref)
+            await self._publish_pending(ref)
         return row
 
-    def _settle_cancelled(self, ref, admission_id, outcome='cancelled'):
+    async def _settle_cancelled(self, ref, admission_id, outcome='cancelled'):
         # The only place a queued row becomes terminal: every observer kind that waits on
         # the admission (native delivery, API/webhook/hosted waiters, ACP and viewer streams)
         # settles here, or a cancelled row that never reaches _drain blocks them forever.
         live = self.sessions[ref.session_id]
+        # The gather runs before this lock hold (#145999): the stream lock serializes the
+        # worker-side publishers, so holding it across the gather would stall them; the
+        # publication itself stays one lock hold with the completion frame below.
+        snapshot = await asyncio.to_thread(self._pending_publication, ref, self._transfer_ids(ref.session_id))
         with live.event_stream.lock:
-            self._publish_pending(ref)
+            self._publish_pending_publication(ref, *snapshot)
             running = live.event_stream.execution
             # A queued row owns no execution generation; stamp its own identity so the
             # completion is not attributed to the turn currently running ahead of it.
@@ -965,7 +1016,7 @@ class SessionAuthority:
         else:
             from gateway.session_settlement_recovery import hand_collection_to_drain
             hand_collection_to_drain(self, admission_id)
-        self._publish_pending(ref)
+        await self._publish_pending(ref)
         self._schedule(ref)
         return self._receipt(row)
 
@@ -1180,10 +1231,12 @@ class SessionAuthority:
                 if current is None or current.status != 'queued':
                     return False, first
             if first is not None and live.source.platform == Platform.API_SERVER:
-                from gateway.session_api import reopen_api_session
-                from gateway.session_api_turn import check_api_turn
+                from gateway.session_api import reopen_api_session, run_steps_in_workers
+                from gateway.session_api_turn import check_api_turn_steps
                 from gateway.session_runtime_workers import tracked_write
-                check_api_turn(self, ref, first['payload'])
+                # The check's restore/settings reads run as steps off the owner loop
+                # (this pump runs on it — #145999); publication resumes here.
+                await run_steps_in_workers(check_api_turn_steps(self, ref, first['payload']))
                 await tracked_write(self, partial(reopen_api_session, self, ref))
             elif first is not None and live.detached:
                 # The chat's /new ended its row; the app's turn makes it live again, as an API row's
@@ -1219,17 +1272,20 @@ class SessionAuthority:
                             except STORE_FAILURES:
                                 await asyncio.sleep(1.0)
                         raise
-                return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
+                return await self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
             row = await tracked_write(self, lambda: store.admissions.claim(
                 epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(), head=head), then=stamp)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.
             return (False if row is None and live.rescan else row), first
 
-    def _stamp_claim(self, ref, live, row):
+    async def _stamp_claim(self, ref, live, row):
         """The claim's execution stamp, in the same tracked task as its commit: no observer (or
         retirement's join) ever sees a committed claim that no execution stamp names."""
         if row:  # None or False (the head changed under the write) claimed nothing
+            # The gather runs before the lock hold below (the stream lock serializes the
+            # worker-side publishers; holding it across the gather would stall them).
+            snapshot = await asyncio.to_thread(self._pending_publication, ref, self._transfer_ids(ref.session_id))
             with live.event_stream.lock:
                 live.event_stream.execution = {
                     'authority_epoch': self.epoch, 'execution_generation': row['generation'],
@@ -1238,7 +1294,7 @@ class SessionAuthority:
                 from gateway.session_automation import admission_display
                 live.event_stream.publish(ref.session_id, admission_display(row.get('payload') or {}),
                                           event_type='message.start')
-                self._publish_pending(ref)
+                self._publish_pending_publication(ref, *snapshot)
         return row
 
     def _drain_stopping(self, ref, live):
@@ -1271,7 +1327,7 @@ class SessionAuthority:
             waiter = self.waiters.pop(admission_id, None)
             if waiter is not None and not waiter.done():
                 waiter.set_exception(AuthorityRefusal(reason))
-            self._settle_cancelled(ref, admission_id)
+            await self._settle_cancelled(ref, admission_id)
         from gateway.session_ingress_media import release_admission_media
         await asyncio.to_thread(release_admission_media, store, admission_id)
         return True
@@ -1408,7 +1464,7 @@ class SessionAuthority:
                 if live.rescan:
                     continue
                 from gateway.session_retirement import retire_at_idle
-                retire_at_idle(self, ref, live)
+                await retire_at_idle(self, ref, live)
                 return
             admission_id = row['admission_id']
             from gateway.run_plugin_injection import admission_turn_scope

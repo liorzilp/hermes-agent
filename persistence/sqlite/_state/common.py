@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from process_identity import persistent_record_pidns_checkable, pid_namespace_id
 from session_rules.turns import SKILL_EXCERPT_JOINT, describe_skill_invocation
@@ -28,6 +28,28 @@ def escape_like(text: str) -> str:
     """Escape LIKE wildcards (``%``, ``_``) so derived text matches literally; pair with ``ESCAPE '\\'``.
     ``_`` is common in branch names/titles/paths and a substring match must not silently widen."""
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def prefix_upper_bound(prefix: str) -> Optional[str]:
+    """Exclusive upper bound of the BINARY-collated key range covering every key that starts with
+    the literal ``prefix``: increment the last codepoint, stripping exhausted ``\\\\uffff`` tails.
+    None when the prefix is all ``\\\\uffff`` — no string orders above it, so the range is open-ended
+    (``key >= prefix``).
+
+    ``state_meta`` keys are ASCII namespace prefixes (``heartbeat:``, ``loop:``); the surrogate gap
+    never arises for them, and BINARY (UTF-8 byte) order equals codepoint order for everything below
+    it, so the computed bound is exact.
+    """
+    for i in range(len(prefix) - 1, -1, -1):
+        codepoint = ord(prefix[i])
+        if codepoint < 0xD7FF:            # +1 is a storable character
+            return prefix[:i] + chr(codepoint + 1)
+        if codepoint < 0xE000:           # the surrogate gap: next storable codepoint is 0xE000
+            return prefix[:i] + chr(0xE000)
+        if codepoint < 0x10FFFF:         # 0xE000..0x10FFFE: +1 is storable
+            return prefix[:i] + chr(codepoint + 1)
+        # 0x10FFFF: this tail is exhausted; strip it and increment the previous character
+    return None
 
 
 def _shape_preview(raw: Any) -> str:

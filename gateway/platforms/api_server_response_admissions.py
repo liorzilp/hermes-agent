@@ -52,15 +52,23 @@ def _lookup_admission(authority, store, durable_key, request_id):
     return authority, SessionRef(authority.profile_id, row['target_session_id']), row
 
 
-def _restore_admitted(found):
-    """The owner-loop half of a found admission: a live one's session is restored and checked."""
+def _restore_admitted_steps(found):
+    """``_restore_admitted`` as write steps: the restore/check reads run in workers (the
+    admission drives resume their generators on the owner loop — #145999), the publication
+    resumes on it."""
     if found is not None and found[2]['status'] in {'queued', 'started'}:
-        from gateway.session_api import restore_api_session
-        from gateway.session_api_turn import check_api_turn
+        from gateway.session_api import restore_api_session_steps
+        from gateway.session_api_turn import check_api_turn_steps
         authority, ref, row = found
-        restore_api_session(authority, ref.session_id)
-        check_api_turn(authority, ref, row['payload'])
+        yield from restore_api_session_steps(authority, ref.session_id)
+        yield from check_api_turn_steps(authority, ref, row['payload'])
     return found
+
+
+def _restore_admitted(found):
+    """Sync door: drives ``_restore_admitted_steps`` inline (tests, off-loop callers)."""
+    from gateway.session_api import run_steps
+    return run_steps(_restore_admitted_steps(found))
 
 
 def _lookup_call(adapter, durable_key, request_id):
@@ -72,9 +80,14 @@ def _lookup_call(adapter, durable_key, request_id):
 
 
 async def find_admission(adapter, durable_key, request_id):
-    """``_lookup_admission`` off the loop, then the session restore on it."""
+    """``_lookup_admission`` off the loop, then the session restore's READS off the loop and
+    its publication on it (the loop owns the live maps — #145999)."""
     store, call = _lookup_call(adapter, durable_key, request_id)
-    return _restore_admitted(await store.off_loop(*call))
+    found = await store.off_loop(*call)
+    if found is not None and found[2]['status'] in {'queued', 'started'}:
+        from gateway.session_api import run_steps_in_workers
+        await run_steps_in_workers(_restore_admitted_steps(found))
+    return found
 
 
 def admitted_context(admitted, *, replay=False):
@@ -98,7 +111,7 @@ def _admit_steps(adapter, durable_key, request_id, binding, run_kwargs, model):
     store, lookup = _lookup_call(adapter, durable_key, request_id)
     if not (yield partial(store.bind_request_key, durable_key[0], binding, model=model)):
         raise AuthorityRefusal('admission_conflict')
-    admitted = _restore_admitted((yield partial(store.atomically, *lookup)))
+    admitted = yield from _restore_admitted_steps((yield partial(store.atomically, *lookup)))
     if admitted is not None:
         return (*admitted, True)
     try:
@@ -108,7 +121,7 @@ def _admit_steps(adapter, durable_key, request_id, binding, run_kwargs, model):
     except Exception:
         # A definite pre-admission refusal does not reserve a poisoned identity. If storage
         # cannot prove absence, leave the binding intact for later recovery.
-        if _restore_admitted((yield partial(store.atomically, *lookup))) is None:
+        if (yield from _restore_admitted_steps((yield partial(store.atomically, *lookup)))) is None:
             yield partial(store.forget_unadmitted_request, durable_key[0])
         raise
     yield partial(store.bind_request_admission, durable_key[0], admitted[2]['admission_id'])
