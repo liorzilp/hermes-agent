@@ -293,7 +293,7 @@ def test_bindings_and_epochs_are_scope_isolated(backend, scope_a, scope_b):
     epoch_a = begin(store_a)
     binding = make_binding("s-bind-iso", route="route-iso")
     store_a.bindings.reserve(epoch=epoch_a, binding=binding, owner=None)
-    assert_refusal(lambda: store_b.bindings.receipt(SessionId("s-bind-iso")), "storage_unavailable")
+    assert_refusal(lambda: store_b.bindings.receipt(SessionId("s-bind-iso")), "not_found")
     assert store_b.bindings.reserve(epoch=begin(store_b, "instance-b"), binding=binding, owner=None).created is True
     assert store_a.bindings.receipt(binding.session_id).route == "route-iso"
 
@@ -310,7 +310,7 @@ def test_reserve_crash_windows_publish_nothing_then_retry_exactly_once(backend, 
         store_a.bindings.reserve(epoch=epoch, binding=binding, owner=None)
     assert store_a.sessions.get(binding.session_id) is None
     assert "route-crash" not in store_a.routing.load_routing_entries()
-    assert_refusal(lambda: store_a.bindings.receipt(binding.session_id), "storage_unavailable")
+    assert_refusal(lambda: store_a.bindings.receipt(binding.session_id), "not_found")
     retried = store_a.bindings.reserve(epoch=epoch, binding=binding, owner=None)
     assert retried.created is True
     assert store_a.sessions.get(binding.session_id) is not None
