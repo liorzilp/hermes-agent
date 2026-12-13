@@ -207,9 +207,13 @@ _RAW_CONFIG_CACHE_LOCK = threading.Lock()
 
 
 def _raw_config_cache_clear() -> None:
-    """Test hook — drop the shared raw config cache."""
+    """Test hook — drop the shared raw config cache AND the derived caches fed
+    by it (external dirs is version-keyed on the same file; clearing only one
+    side lets a test rewrite flip overlay roots while external roots stall)."""
     with _RAW_CONFIG_CACHE_LOCK:
         _RAW_CONFIG_CACHE.clear()
+    with _EXTERNAL_DIRS_CACHE_LOCK:
+        _EXTERNAL_DIRS_CACHE.clear()
 
 
 def _config_cache_key(config_path: Path) -> Optional[tuple[Any, ...]]:
@@ -319,6 +323,8 @@ def _normalize_string_set(values) -> set[str]:
 
 # config identity -> resolved external dirs. Called once per skill during
 # banner / tool-registry scans; re-resolving each time dominated cold-start.
+# Lock guards reads/writes from concurrent tool threads (mirror of _RAW_CONFIG_CACHE_LOCK).
+_EXTERNAL_DIRS_CACHE_LOCK = threading.Lock()
 _EXTERNAL_DIRS_CACHE: dict[tuple[str, int, int, int, int], list[Path]] = {}
 
 
@@ -346,7 +352,8 @@ def get_external_skills_dirs() -> list[Path]:
         return []
     full_key = _config_cache_key(config_path)
     cache_key = full_key
-    cached = _EXTERNAL_DIRS_CACHE.get(cache_key) if cache_key is not None else None
+    with _EXTERNAL_DIRS_CACHE_LOCK:
+        cached = _EXTERNAL_DIRS_CACHE.get(cache_key) if cache_key is not None else None
     if cached is not None:
         return list(cached)  # copy so callers can't mutate the cache
     skills_cfg = _skills_cfg()
@@ -355,7 +362,14 @@ def get_external_skills_dirs() -> list[Path]:
     local_skills = get_skills_dir().resolve()
     result: list[Path] = []
     for entry in _config_str_list(skills_cfg.get("external_dirs")):
-        p = _home_relative(_expand_path(entry)).resolve()
+        # A symlink-loop entry raises RuntimeError from resolve() — skip the
+        # entry (a loop resolves to nothing usable) rather than leaking into
+        # every get_skill_search_roots caller; same guard class as the dedup.
+        try:
+            p = _home_relative(_expand_path(entry)).resolve()
+        except (OSError, RuntimeError):
+            logger.debug("External skills dir entry is not resolvable, skipping: %s", entry)
+            continue
         if p == local_skills or p in result:
             continue
         if p.is_dir():
@@ -363,7 +377,8 @@ def get_external_skills_dirs() -> list[Path]:
         else:
             logger.debug("External skills dir does not exist, skipping: %s", p)
     if cache_key is not None:
-        _EXTERNAL_DIRS_CACHE[cache_key] = list(result)
+        with _EXTERNAL_DIRS_CACHE_LOCK:
+            _EXTERNAL_DIRS_CACHE[cache_key] = list(result)
     return result
 
 
@@ -399,15 +414,81 @@ def display_skill_create_dir() -> str:
     return create_dir.as_posix() + "/"
 
 
-# Cross-directory precedence, lowest tier wins: trusted project > local profile > skills.create_dir >
-# skills.external_dirs. Inside ONE tier two different skills sharing a name stay ambiguous — refused,
-# never guessed (59da8ec4e) — while identical copies under one root resolve to the shallowest.
-TIER_PROJECT, TIER_LOCAL, TIER_CREATE_DIR, TIER_EXTERNAL = range(4)
+# Cross-directory precedence, lowest tier wins: trusted project > local profile > skills.overlay
+# (main tree, opt-in per profile) > skills.create_dir > skills.external_dirs. Inside ONE tier two
+# different skills sharing a name stay ambiguous — refused, never guessed (59da8ec4e) — while
+# identical copies under one root resolve to the shallowest.
+TIER_PROJECT, TIER_LOCAL, TIER_OVERLAY, TIER_CREATE_DIR, TIER_EXTERNAL = range(5)
 # Leading words of every same-tier refusal (skill_view error, preload/cron label) — one spelling.
 AMBIGUOUS_SKILL_PREFIX = "Ambiguous skill name "
 # (shadowed path, *sorted higher-tier paths) already judged: the identity check (it hashes both
 # SKILL.md files) and its one-time warning run once per pairing, not on every catalog resolve.
 _SHADOW_CHECKED: set[tuple[str, ...]] = set()
+
+
+def get_overlay_skills_dir(local: Optional[Path] = None) -> Optional[Path]:
+    """Main-tree skills dir for the item-8 profile overlay, or None when inactive.
+
+    *local* (optional) is the caller's live local skills root — when given, the
+    "main is the local tree" identity check resolves against it too, so a
+    symlinked live root still disables the overlay (no double-tier).
+
+    Joins the installation root's ``skills/`` tree (the DEFAULT profile's tree) as a
+    lower-precedence skill root only when ALL of these hold:
+
+    - this process runs under a NAMED profile home (``profiles/<name>``),
+    - the name is not ``default`` (the default home's tree IS the main tree),
+    - the active profile's ``config.yaml`` opts in via ``skills.overlay: true``
+      (truthy-coerced, so a config-write that lands a string "true" still enables),
+    - the main tree exists and is not the active skills dir itself.
+
+    Opt-in per profile (§1.4 of the item-8 design): with the flag off, search
+    roots resolve exactly like the pre-overlay behavior EXCEPT for one
+    flag-independent improvement — roots resolving to the same physical
+    directory are now deduplicated, so a config that named the same tree twice
+    yields one entry (and no phantom same-name collision) where the old code
+    yielded two. ``.archive`` subtrees are excluded by the scanner
+    (``EXCLUDED_SKILL_DIRS``), matching the census's active-skills rule —
+    archived main skills are NOT exposed to profiles.
+    """
+    from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
+    name = profile_name_for_home(get_hermes_home())
+    if not name or name == "default":
+        return None
+    skills_cfg = _skills_cfg()
+    # Truthy-coerced on purpose (unlike the strict `is True` a string "true" from
+    # a YAML-less write would otherwise silently no-op); absent/false stay off.
+    from utils.env import is_truthy_value
+    if skills_cfg is None or not is_truthy_value(skills_cfg.get("overlay")):
+        return None
+    try:
+        main = get_default_hermes_root() / "skills"
+    except Exception:  # a misresolved root disables the overlay, never breaks discovery
+        return None
+    try:
+        # Identity: main vs the ACTIVE profile dir AND the caller's live root
+        # (a symlinked root spells the same tree differently — one physical
+        # tree must not appear at two tiers; the resolved dedup in
+        # get_skill_search_roots is the second net for exotic spellings).
+        # RuntimeError (symlink loop) is caught too: a looped dir resolves to
+        # nothing canonical, so the overlay just stays disabled.
+        identities = set()
+        for cand in (get_skills_dir(), local):
+            if cand is None:
+                continue
+            try:
+                identities.add(cand.resolve())
+            except (OSError, RuntimeError):
+                identities.add(cand)
+        if not main.is_dir():
+            logger.warning("Profile opts into skills.overlay but the main skills tree "
+                           "is missing (%s); overlay disabled for this profile.", main)
+            return None
+        if main.resolve() in identities:
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return main
 
 
 def get_skill_search_roots(local: Optional[Path] = None, *, include_project: bool = True) -> list[tuple[int, Path]]:
@@ -416,16 +497,36 @@ def get_skill_search_roots(local: Optional[Path] = None, *, include_project: boo
     skills dir (skills_tool passes its live root); that entry is kept even when missing."""
     roots = [(TIER_PROJECT, d) for d in get_project_skills_dirs()] if include_project else []
     roots.append((TIER_LOCAL, Path(local) if local is not None else get_skills_dir()))
+    overlay_dir = get_overlay_skills_dir(local=local)
+    if overlay_dir is not None:
+        roots.append((TIER_OVERLAY, overlay_dir))
     create_dir = get_skill_create_dir()
     if create_dir is not None and create_dir.is_dir():
         roots.append((TIER_CREATE_DIR, create_dir))
     roots += [(TIER_EXTERNAL, d) for d in get_external_skills_dirs()]
     seen: set[Path] = set()
-    return [(t, d) for t, d in roots if not (d in seen or seen.add(d))]
+    out = []
+    for t, d in roots:
+        # Dedup on the RESOLVED path: a lexically different spelling of a dir
+        # already seen (e.g. a symlinked live root equal to the overlay main
+        # tree) must not survive as a second tier and manufacture a same-name
+        # "collision" out of one physical tree. A symlink LOOP raises
+        # RuntimeError on resolve — fall back to the unresolved spelling
+        # (a looped dir is not resolvable to a canonical identity anyway).
+        try:
+            key = d.resolve() if d.exists() else d
+        except (OSError, RuntimeError):
+            key = d
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((t, d))
+    return out
 
 
 def get_all_skills_dirs() -> list[Path]:
-    """Skill dirs: local ``~/.hermes/skills/`` first, then create_dir, then external.
+    """Skill dirs: local ``~/.hermes/skills/`` first, then the opt-in skills.overlay
+    main tree, then create_dir, then external.
     Trusted project dirs are NOT included (higher precedence; see get_project_skills_dirs)."""
     return [d for _tier, d in get_skill_search_roots(include_project=False)]
 
@@ -500,7 +601,7 @@ def resolve_skill_catalog(entries: list[dict[str, Any]]) -> list[dict[str, Any]]
                 _SHADOW_CHECKED.add(key)
                 if not any(provably_same_skill([e["path"], out[j]["path"]]) for j in higher):
                     logger.warning("Skill '%s' at %s is shadowed by a higher-precedence copy "
-                                   "(project > local > create_dir > external_dirs)", name, e["path"])
+                                   "(project > local > overlay > create_dir > external_dirs)", name, e["path"])
         elif winner[name] == i:
             e.update(status="unique", load_name=name)
         else:
@@ -685,7 +786,11 @@ def normalize_skill_lookup_name(identifier: str) -> str:
     except Exception:
         primary_root = get_skills_dir()
     trusted_roots = [primary_root]
-    for getter in (get_project_skills_dirs, get_external_skills_dirs):
+    extra_getters = (get_project_skills_dirs, get_external_skills_dirs)
+    overlay_dir = get_overlay_skills_dir()
+    if overlay_dir is not None:
+        trusted_roots.append(overlay_dir)
+    for getter in extra_getters:
         try:
             trusted_roots.extend(getter())
         except Exception:
@@ -713,15 +818,21 @@ def _resolve_for_skill_ownership(path) -> Path:
 
 
 def is_external_skill_path(path) -> bool:
-    """True when ``path`` lives under an external or trusted project skills dir.
-    Those are externally owned: autonomous lifecycle maintenance treats them as
-    read-only (user-directed tool calls may still edit them)."""
+    """True when ``path`` lives under an external, trusted-project, or active-overlay
+    skills dir. Those are externally owned: autonomous lifecycle maintenance treats
+    them as read-only (user-directed tool calls may still edit them). The item-8
+    overlay root (the main install tree, opt-in per profile) is externally owned
+    from a subscribing profile's perspective — exactly like an external dir — so
+    autonomous curation in an overlay profile never mutates the main tree."""
     candidate = _resolve_for_skill_ownership(path)
     roots: list[Path] = list(get_external_skills_dirs())
     try:
         roots.extend(get_project_skills_dirs())
     except Exception:
         pass
+    overlay = get_overlay_skills_dir()
+    if overlay is not None:
+        roots.append(overlay)
     return any(candidate.is_relative_to(_resolve_for_skill_ownership(root)) for root in roots)
 
 

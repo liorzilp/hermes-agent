@@ -171,10 +171,18 @@ def check_skills_requirements() -> bool:
 
 def _get_category_from_path(skill_path: Path) -> Optional[str]:
     """``~/.hermes/skills/mlops/axolotl/SKILL.md`` -> ``"mlops"``; active profile dir first
-    (respects test monkeypatching), then skills.external_dirs."""
+    (respects test monkeypatching), then the overlay main tree, create_dir, then
+    skills.external_dirs."""
     dirs_to_check = [_skills_dir()]
     with suppress(Exception):
-        from agent.skill_utils import get_external_skills_dirs
+        from agent.skill_utils import (get_external_skills_dirs, get_overlay_skills_dir,
+                                       get_skill_create_dir)
+        overlay = get_overlay_skills_dir()
+        if overlay is not None:
+            dirs_to_check.append(overlay)
+        create_dir = get_skill_create_dir()
+        if create_dir is not None:
+            dirs_to_check.append(create_dir)
         dirs_to_check.extend(get_external_skills_dirs())
     for skills_dir in dirs_to_check:
         with suppress(ValueError):
@@ -553,7 +561,7 @@ def _owning_search_dir(skill_md: Path, all_dirs) -> Optional[Path]:
 
 def locate_skill(name: str, local_category_name: Optional[str], roots):
     """Unique on-disk skill for *name* over ``(tier, dir)`` *roots*: cross-tier precedence
-    (project > local > create_dir > external, shadowed copies logged), same-tier collision refusal,
+    (project > local > overlay > create_dir > external, shadowed copies logged), same-tier collision refusal,
     same-root identical-copy ranking, quarantine gate, not-found listing. ``(error_json, skill_dir,
     skill_md)``; skill_md set iff no error."""
     from agent.skill_utils import AMBIGUOUS_SKILL_PREFIX, TIER_PROJECT, pick_skill_candidate, skill_candidate_rank
@@ -569,7 +577,7 @@ def locate_skill(name: str, local_category_name: Optional[str], roots):
             (tier_of[root], str(root), skill_candidate_rank(c[1], root), c[1]) for c, root in owned])
         if won is not None:
             if dropped := [str(smd) for i, (_sd, smd) in enumerate(candidates) if i != won]:
-                logger.info("Skill '%s' resolved to %s by precedence (project > local > create_dir > "
+                logger.info("Skill '%s' resolved to %s by precedence (project > local > overlay > create_dir > "
                             "external_dirs, then identical same-root copies); not loaded: %s",
                             name, candidates[won][1], "; ".join(dropped))
             candidates = [candidates[won]]

@@ -134,16 +134,29 @@ def _validate_batch_ops(operations, default_name, tool_error):
     return names, None
 
 
-def _snapshot_skills(names, snap_root, find_skill, create_targets):
+OVERLAY_SHADOWED = "__overlay_shadowed_no_local_copy__"
+
+
+def _snapshot_skills(names, snap_root, find_skill, create_targets, overlay_shadowed=None):
     """Copy every touched skill aside. Returns (snapshots, None) or (None, error_text).
 
     ``create_targets`` maps a name with no skill yet to the dir its ``create`` op will use.
     An EMPTY pre-existing dir there has no SKILL.md to snapshot, yet create adopts it (see
-    ``_create_skill``): record that it pre-dated the batch so rollback never rmtree()s it."""
+    ``_create_skill``): record that it pre-dated the batch so rollback never rmtree()s it.
+
+    OVERLAY RULE (explicit-delta law): a skill whose RESOLVED path lies under the active
+    overlay main tree is NEVER snapshotted or restored — the shared tree is not the batch's
+    to mutate. Such a name gets a ``None``-snap, shadow-marker pre_dir tuple meaning "there
+    was no local copy before the batch"; rollback then removes only the local delta the
+    batch created and touches nothing under the overlay. Real crashes inside ``copytree``
+    still fail the batch normally."""
     snapshots = {}  # skill name -> (pre_dir or None, snapshot_dir or None, dir_pre_existed)
     for nm in dict.fromkeys(names):  # ordered unique
         pre = find_skill(nm)
         pre_dir = Path(pre["path"]) if pre else None
+        if overlay_shadowed is not None and pre_dir is not None and overlay_shadowed(pre_dir):
+            snapshots[nm] = (OVERLAY_SHADOWED, None, False)
+            continue
         snap = snap_root / nm if pre_dir is not None and pre_dir.is_dir() else None
         if snap is not None:
             try:
@@ -156,6 +169,28 @@ def _snapshot_skills(names, snap_root, find_skill, create_targets):
 
 
 def _restore_snapshot(pre_dir, snap, post_dir, dir_pre_existed=False, written=()) -> None:
+    if pre_dir == OVERLAY_SHADOWED:
+        # Overlay-shadowed name: there was NO local copy before the batch. Remove
+        # only the local delta the batch created — gated POSITIVELY (fails
+        # closed): rmtree requires the target to resolve strictly inside the
+        # profile's local skills dir and not be a symlink. Anything else — an
+        # OSError, an overlay flipped on mid-batch, a re-pointed symlink —
+        # keeps the dir and is reported, never deleted.
+        if post_dir is None or not post_dir.is_dir():
+            return
+        try:
+            from tools.skill_manager_tool import _skills_dir
+            under_local = (not post_dir.is_symlink()
+                           and post_dir.resolve().is_relative_to(_skills_dir().resolve()))
+        except OSError:
+            logger.warning("Overlay-delta rollback skipped '%s': stat failed (kept, reported).", post_dir)
+            return
+        if not under_local:
+            logger.warning("Overlay-delta rollback kept '%s': it does not resolve inside the "
+                           "profile skills dir (mid-batch overlay flip?) — reported, not deleted.", post_dir)
+            return
+        shutil.rmtree(post_dir)
+        return
     post_exists = post_dir is not None and post_dir.is_dir()
     if snap is None:
         if not post_exists:
@@ -199,7 +234,9 @@ def _restore_snapshot(pre_dir, snap, post_dir, dir_pre_existed=False, written=()
 def _rollback(snapshots, find_skill, results):
     """Restore every snapshot. ``results`` are the ops applied so far (their name/file_path
     tell an adopted dir's rollback which files were the batch's). Returns (note, failed)."""
-    notes = []
+    notes = []       # informational AND failure notes, shown to the caller
+    failed = False   # TRUE only for real ROLLBACK FAILED entries — an
+                     # informational kept-delta NOTE must not read as failure
     for nm, (pre_dir, snap, dir_pre_existed) in snapshots.items():
         written = [posixpath.normpath(r["file_path"].lstrip("/")) for r in results
                    if r["name"] == nm and r["action"] == "write_file" and r["file_path"]]
@@ -207,10 +244,28 @@ def _rollback(snapshots, find_skill, results):
             post = find_skill(nm)
             _restore_snapshot(pre_dir, snap, Path(post["path"]) if post else None,
                               dir_pre_existed, written)
+            if pre_dir == OVERLAY_SHADOWED:
+                # "Kept" means a SURVIVING LOCAL delta after restore: still
+                # present, still not a symlink, still positively inside the
+                # profile skills dir. The overlay MAIN copy that find_skill
+                # now resolves is the normal fallback, NOT a kept delta.
+                post = find_skill(nm)
+                if post is not None:
+                    pd = Path(post["path"])
+                    from tools.skill_manager_tool import _skills_dir
+                    try:
+                        surviving_local = (pd.is_dir() and not pd.is_symlink()
+                                           and pd.resolve().is_relative_to(_skills_dir().resolve()))
+                    except OSError:
+                        surviving_local = False
+                    if surviving_local:
+                        notes.append(f"NOTE overlay delta '{nm}' kept at '{pd}' "
+                                     f"(rollback gated: not removable as a local delta)")
         except Exception as exc:
             notes.append(f"ROLLBACK FAILED for '{nm}' ({exc})"
                          + (f"; snapshot preserved at '{snap}'" if snap is not None else ""))
-    return ("; ".join(notes) if notes else "all touched skills rolled back"), bool(notes)
+            failed = True
+    return ("; ".join(notes) if notes else "all touched skills rolled back"), failed
 
 
 _ADVISORY_KEYS = ("lint_warnings", "lint_hint")
@@ -255,9 +310,10 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
     # between the snapshot and a rollback would be silently reverted.
     with _smt._skill_mutation_locks(names):
         snap_root = Path(tempfile.mkdtemp(prefix="skill_batch_"))
-        create_targets = {names[i]: _smt._resolve_skill_dir(names[i], op.get("category"))
+        create_targets = {names[i]: _smt._resolve_skill_dir_for_op(names[i], op.get("category"))
                           for i, op in enumerate(operations) if op.get("action") == "create"}
-        snapshots, snap_err = _snapshot_skills(names, snap_root, _smt._find_skill, create_targets)
+        snapshots, snap_err = _snapshot_skills(names, snap_root, _smt._find_skill, create_targets,
+                                                overlay_shadowed=_smt._overlay_shadowed)
         if snap_err is not None:
             shutil.rmtree(snap_root, ignore_errors=True)
             return tool_error(snap_err, success=False)

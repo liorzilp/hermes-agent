@@ -1243,7 +1243,7 @@ def build_skills_system_prompt(
 ) -> str:
     """Compact skill index for the system prompt.
 
-    Same-named skills resolve like skill_view: project > local > create_dir > external_dirs, and a
+    Same-named skills resolve like skill_view: project > local > overlay > create_dir > external_dirs, and a
     same-tier duplicate is listed under its exact relative path (``agent.skill_utils.resolve_skill_catalog``).
     ``compact_categories`` (coding posture) demotes categories to a names-only line — nothing is ever hidden.
     ``skills_dir_override`` makes home resolution EXPLICIT: a build thread that never bound the HERMES_HOME
@@ -1262,7 +1262,8 @@ def build_skills_system_prompt(
         skills_dir = get_skills_dir()
     try:
         # Every non-local root as (tier, dir) in the shared precedence order: trusted project dirs (cwd/trust
-        # are session-stable, so byte-stable), skills.create_dir, skills.external_dirs.
+        # are session-stable, so byte-stable), the opt-in skills.overlay main tree, skills.create_dir,
+        # skills.external_dirs.
         extra_roots = [(t, d) for t, d in get_skill_search_roots(skills_dir) if t != TIER_LOCAL]
         if not skills_dir.exists() and not extra_roots:
             return ""
@@ -1278,7 +1279,7 @@ def _entry_name(entry: dict) -> str:
 
 
 def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str) -> list[tuple[dict, bool]]:
-    """``(entry tagged with tier/root, is_compatible)`` for every skill under a project/create_dir/external root."""
+    """``(entry tagged with tier/root, is_compatible)`` for every skill under a project/overlay/create_dir/external root."""
     rows = []
     for skill_file in skill_files:
         try:
@@ -1423,7 +1424,7 @@ def _build_skills_system_prompt_inner(
             is_compatible, frontmatter, desc = _parse_skill_file(skill_file)
             candidates.append((_build_snapshot_entry(skill_file, skills_dir, frontmatter, desc), is_compatible))
     # Every tier is resolved together, exactly as skill_view resolves names (agent.skill_utils precedence:
-    # project > local > create_dir > external_dirs; same-tier duplicates listed by exact path). Hidden and
+    # project > local > overlay > create_dir > external_dirs; same-tier duplicates listed by exact path). Hidden and
     # incompatible copies still take part — skill_view sees them too.
     from agent.skill_utils import TIER_PROJECT, is_disabled_entry, iter_project_skill_files, resolve_skill_catalog
     project_roots = [d for t, d in extra_roots if t == TIER_PROJECT and d.exists()]

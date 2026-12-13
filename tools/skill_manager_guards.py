@@ -90,7 +90,8 @@ def _resolved_roots(skill_path: Path):
 
 
 def _containing_skills_root(skill_path: Path) -> Path:
-    """Skills root (local or external_dirs) containing ``skill_path``; local dir if none match."""
+    """Skills root (any skill search root: local, overlay, create_dir, external_dirs)
+    containing ``skill_path``; local dir if none match."""
     from tools import skill_manager_tool as _smt
     resolved, roots = _resolved_roots(skill_path)
     return next((root for root, r in roots if resolved.is_relative_to(r)), _smt._skills_dir())
@@ -179,8 +180,9 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict
         from agent.skill_utils import is_external_skill_path
         if is_external_skill_path(skill_dir):
             return _refusal(
-                f"{refuse} skill '{name}': the skill lives in skills.external_dirs, which are "
-                f"externally owned and read-only to autonomous curation.")
+                f"{refuse} skill '{name}': the skill is externally owned "
+                f"(external_dirs / trusted project / profile overlay) and read-only "
+                f"to autonomous curation.")
     except Exception:
         logger.debug("external skill guard lookup failed for %s", name, exc_info=True)
     try:

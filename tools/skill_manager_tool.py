@@ -247,7 +247,8 @@ def _read_frontmatter_name(skill_md: Path) -> Optional[str]:
 
 
 def _find_skill(name: str) -> Optional[dict[str, Any]]:
-    """Find a skill (local skills dir, then skills.external_dirs) -> ``{"path": Path}`` | None.
+    """Find a skill across every skill search root (local, then the overlay main
+    tree, create_dir, external_dirs) -> ``{"path": Path}`` | None.
 
     Accepts the bare dir name (``axolotl``; matches category-nested skills too) and the
     categorized relative path (``mlops/axolotl``) — the two forms skill_view resolves. The
@@ -390,13 +391,56 @@ def _resolve_supporting_file(skill_dir: Path, file_path: str):
     return (None, _err(err)) if err else (target, None)
 
 
+def _overlay_shadowed(p: Path) -> bool:
+    """True when the RESOLVED path lies under the active overlay main tree and
+    NOT under this profile's local skills dir — the explicit-delta situation.
+    Resolution-based on purpose: a profile dir symlinked into the main tree
+    (the pre-overlay sharing workaround) resolves under the overlay, so writes
+    through it are caught exactly like direct main-tree writes."""
+    try:
+        from agent.skill_utils import get_overlay_skills_dir
+        overlay = get_overlay_skills_dir()
+    except Exception:
+        logger.debug("overlay lookup failed in shadow check", exc_info=True)
+        return False
+    if overlay is None:
+        return False
+    try:
+        rp = p.resolve()
+        under_overlay = rp.is_relative_to(overlay.resolve())
+        under_local = rp.is_relative_to(_skills_dir().resolve())
+    except OSError:
+        return False
+    return under_overlay and not under_local
+
+
 def _locate_for_write(name: str, action: str, not_found_suffix: str = ""):
     """Find the skill; a delete also runs the background-review delete guard -> ``(skill_dir, None)``
-    | ``(None, error_dict)``."""
+    | ``(None, error_dict)``. With the item-8 overlay active, a skill that resolves to the MAIN tree
+    (not the profile's own skills dir) REFUSES mutation: the design's explicit-delta law (§1.2/§4) —
+    a profile change to a main skill must start as an explicit, attributable profile copy, never a
+    silent cross-profile edit of the shared tree. Copy the skill into the profile first (skill_manage
+    create with the main content), then patch the copy."""
     existing = _find_skill(name)
     if not existing:
         return None, _err(_skill_not_found_error(name, not_found_suffix))
     skill_dir = existing["path"]
+    try:
+        from agent.skill_utils import get_overlay_skills_dir
+        overlay = get_overlay_skills_dir()
+    except Exception:
+        logger.debug("overlay lookup failed in write locator", exc_info=True)
+        overlay = None
+    if overlay is not None:
+        if _overlay_shadowed(skill_dir):
+            return None, _err(
+                f"Refusing to {action} '{name}': it resolves to the MAIN skills tree via the "
+                f"profile overlay ({skill_dir}); editing it there would change EVERY profile. "
+                f"Copy it into this profile first (re-create it with the same content via "
+                f"skill_manage action='create'), then patch the profile copy — that copy is "
+                f"this profile's explicit delta. (If a symlink occupies this profile's "
+                f"skills/{name}, remove it first — a symlink into the main tree resolves "
+                f"under the overlay and hits this same refusal.)")
     guard = _background_review_delete_guard(name, skill_dir) if action == "delete" else None
     return (None, guard) if guard else (skill_dir, None)
 
@@ -465,13 +509,77 @@ def _clip(text: str, n: int, ellipsis: str) -> str:
 
 # --- Core actions -------------------------------------------------------------
 
+def _resolve_skill_dir_for_op(name: str, category: str | None = None) -> Path:
+    """Creation-target resolver shared by ``_create_skill`` and the batch
+    snapshot pass: ``skills.create_dir`` is honored for plain creates, but an
+    overlay-delta create ALWAYS lands in the profile's local skills dir
+    (TIER_CREATE_DIR > TIER_OVERLAY would shadow a create_dir placement)."""
+    if existing := _find_skill(name):
+        if _overlay_shadowed(existing["path"]):
+            return _skills_dir() / (category or "") / name
+    return _resolve_skill_dir(name, category)
+
+
 def _create_skill(name: str, content: str, category: str | None = None) -> dict[str, Any]:
     if err := (_validate_name(name) or _validate_category(category)
                or _validate_frontmatter(content) or _validate_content_size(content)):
         return _err(err)
+    delta_of_overlay = False
     if existing := _find_skill(name):
-        return _err(f"A skill named '{name}' already exists at {existing['path']}.")
-    skill_dir = _resolve_skill_dir(name, category)
+        # An overlay-tier hit is NOT a name collision: it is the main copy this
+        # profile is allowed to delta explicitly (DESIGN.md §1.2/§4). The delta
+        # is written into THIS profile's local skills dir — never create_dir,
+        # whose tier ranks BELOW the overlay (TIER_CREATE_DIR > TIER_OVERLAY),
+        # so a create_dir placement would be shadowed by the copy it overrides.
+        if _overlay_shadowed(existing["path"]):
+            delta_of_overlay = True
+        else:
+            return _err(f"A skill named '{name}' already exists at {existing['path']}.")
+    if delta_of_overlay:
+        # Explicit-delta create resolved to the profile. Inside the autonomous
+        # review fork this is REFUSED (fork origin law): the fork has no
+        # read-before-write duty satisfied for the main copy, so a delta built
+        # from transcript inference would silently shadow the shared skill and
+        # freeze this profile off future main updates. The user creates the
+        # delta deliberately (foreground) after viewing the main skill.
+        if _is_background_review():
+            return _err(
+                f"Refusing to create '{name}' in the autonomous review fork: it already "
+                f"exists in the MAIN skills tree, and a fork-inferred copy would shadow "
+                f"it for this profile (no future main updates would arrive). View the "
+                f"main skill first; if a profile delta is really wanted, create it in a "
+                f"user-directed call so the delta is an explicit decision.")
+        skill_dir = _skills_dir() / (category or "") / name
+    else:
+        # Fork-shield for the ALIAS path: the delta create may dodge the
+        # collision check above by using a different DIRECTORY name whose
+        # frontmatter ``name:`` still resolves onto an overlay main skill
+        # (display names resolve, lowest tier wins). Refuse that in the fork
+        # for the same reason — an inferred copy must not shadow a main skill.
+        # The name is derived through the SAME YAML parser the validator uses
+        # (not string splitting): quoted names, spacing before the colon and
+        # other YAML spellings all parse to the real declared name.
+        if _is_background_review():
+            # Derive the declared name via the project's frontmatter parser —
+            # the same one the validator and the catalog use. No ad-hoc
+            # splitting: a description containing '---' cannot truncate the
+            # parsed block, and quoted/oddly-spelled names parse to their real
+            # values.
+            with suppress(Exception):
+                fm_name = ""
+                parsed_fm, _rest = _parse_frontmatter(content)
+                if isinstance(parsed_fm, dict):
+                    fm_name = str(parsed_fm.get("name") or "").strip()
+                if fm_name and fm_name != name:
+                    if hit := _find_skill(fm_name):
+                        if _overlay_shadowed(hit["path"]):
+                            return _err(
+                                f"Refusing to create '{name}' in the autonomous review fork: its "
+                                f"frontmatter name '{fm_name}' resolves to the MAIN skills tree "
+                                f"({hit['path']}), so this copy would shadow it for this profile "
+                                f"(no future main updates would arrive). Create it in a "
+                                f"user-directed call so the delta is an explicit decision.")
+        skill_dir = _resolve_skill_dir_for_op(name, category)
     from hermes_constants import mkdir_under_hermes_home
     mkdir_under_hermes_home(skill_dir.parent)
     try:
