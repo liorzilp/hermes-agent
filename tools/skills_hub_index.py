@@ -50,11 +50,12 @@ import re
 import tempfile
 import threading
 import time
+import contextvars
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import NamedTuple, Any, Dict, Optional
 
 import httpx
 
@@ -67,6 +68,7 @@ HERMES_INDEX_URL = "https://hermes-agent.nousresearch.com/docs/api/skills-index.
 # hit the fetch timeout — the honest outcome is stale-served-with-a-stamp, never a hang.
 HERMES_INDEX_FETCH_TIMEOUT = 10.0
 HERMES_INDEX_LOCK_TIMEOUT = 30.0
+HERMES_INDEX_FETCH_TOTAL = 30.0  # GPT-r5-F2: total wall-clock budget for one fetch (holds the lock)
 HERMES_INDEX_MAX_AGE = timedelta(days=14)
 GENERATION_FUTURE_TOLERANCE = timedelta(minutes=5)
 
@@ -94,25 +96,69 @@ class RefreshFailure(Exception):
 # RFC 8785 (JCS) subset + catalog digest
 # ---------------------------------------------------------------------------
 
+def _jcs_number(value: float) -> str:
+    """RFC 8785 §3.2.2.3 number serialization: ECMAScript Number::toString.
+    ES6 spells the number in plain decimal unless the exponent falls outside
+    [-6, 21) (spec: scientific form iff k <= n and n <= -6, or n > 21, where n
+    is the decimal exponent and k the digit count). Within the plain window the
+    shortest round-trip digits (Python repr supplies them) are printed with the
+    decimal point positioned absolutely."""
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ValueError("RFC 8785 serializes no NaN/Infinity")
+    if value == 0:
+        return "0"
+    sign = "-" if value < 0 else ""
+    mant, _, exp = repr(abs(value)).partition("e")
+    if not exp:
+        mant, ei = mant.rstrip("0").rstrip(".") or "0", 0
+    else:
+        ei = int(exp)
+        mant = mant.replace(".", "").rstrip("0") or "0"
+    k = len(mant)
+    n = k + ei  # value = 0.mant * 10^n (ES6 notation)
+    if -6 < n <= 21:
+        # plain decimal
+        if n <= 0:
+            return f"{sign}0.{('0' * (-n))}{mant}"
+        if n >= k:
+            return f"{sign}{mant}{('0' * (n - k))}"
+        return f"{sign}{mant[:n]}.{mant[n:]}"
+    # scientific form: single leading digit
+    lead = mant[0]
+    frac = mant[1:].rstrip("0")
+    return f"{sign}{lead}{'.' + frac if frac else ''}e{'+' if n - 1 >= 0 else '-'}{abs(n - 1)}"
+
+
+
+def _jcs_key_sort(item):
+    """RFC 8785 §3.2.3 sorts object keys by their UTF-16 code units — encoding
+    to utf-16-be gives exactly that ordering."""
+    return item[0].encode("utf-16-be")
+
+
+def _jcs_float(value: float) -> str:
+    return _jcs_number(float(value))
+
+
 def canonical_json(value: Any) -> str:
     """Canonical serialization of the RFC 8785 (JCS) subset this repo relies on.
 
-    Implemented subset: objects with keys recursively sorted by Unicode code
-    point (Python string comparison orders str by code point), minimal string
+    Implemented subset: objects with keys recursively sorted by UTF-16 code
+    units (RFC 8785 §3.2.3), minimal string
     escaping (``"`` ``\\`` and the C0 control characters only, short forms for
     ``\\b \\t \\n \\f \\r``), integers verbatim, booleans/None as ``true`` /
     ``false`` / ``null``, arrays element-wise, and floats via Python's shortest
     round-trip ``repr`` (payloads realistically carry no floats; NaN/Infinity
     raise). Supported scalar types are int/bool/None/str plus list/dict.
 
-    Known deviations from strict JCS (documented, by agreement — writer and
-    readers share this one function so digests are consistent by construction):
-
-    * non-ASCII characters are emitted unescaped (ECMAScript's own serialization);
-    * key sorting compares code points, not UTF-16 code units — strings
-      containing characters ABOVE U+FFFF against U+E000..U+FFFF PUA characters
-      can order differently from a strict JCS implementation;
-    * floats use ``repr`` rather than the JCS number recipe.
+    JCS conformance: key sorting by UTF-16 code units (§3.2.3), number
+    serialization per §3.2.2.3 (shortest ES6 round-trip, exponent normalized),
+    minimal string escaping with two-char short forms, literals true/false/null.
+    Carve-out (explicit, shared by writer and readers so digests are consistent
+    by construction): non-ASCII characters are emitted unescaped, exactly as
+    ECMAScript's JSON.stringify does — RFC 8785 §3.2.2.2 requires escaping of
+    control characters only and does NOT mandate unicode-escape sequences for non-ASCII, so
+    this matches JCS implementations that serialize UTF-8 unescaped.
     """
     return _canonical(value)
 
@@ -129,14 +175,15 @@ def _canonical(value: Any) -> str:
     if isinstance(value, float):
         if value != value or value in (float("inf"), float("-inf")):
             raise TypeError(f"cannot canonicalize non-finite float: {value!r}")
-        return repr(value)
+        return _jcs_float(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_canonical(item) for item in value) + "]"
     if isinstance(value, dict):
         return "{" + ",".join(
-            f"{_canonical(str(key))}:{_canonical(val)}" for key, val in sorted(value.items())
+            f"{_canonical(key)}:{_canonical(val)}"
+            for key, val in sorted(value.items(), key=_jcs_key_sort)
         ) + "}"
     raise TypeError(f"unsupported type in catalog projection: {type(value).__name__}")
 
@@ -175,7 +222,7 @@ def is_usable_catalog_payload(obj: Any) -> bool:
         if not isinstance(record, dict):
             return False
         name, description = record.get("name"), record.get("description")
-        if not isinstance(name, str) or name in names:
+        if not isinstance(name, str) or not name or name in names:
             return False
         if not isinstance(description, str) or not description:
             return False
@@ -215,6 +262,16 @@ def classify_envelope(obj: Any) -> str:
         return ENVELOPE_MISSING
     has_digest = "catalog_digest" in obj
     has_refresh = "local_refresh_time" in obj
+    # GPT-r4-F1: canonicalization poison (NaN/Infinity/lone surrogates) makes an
+    # envelope CORRUPT regardless of whether it bears metadata — a schema-valid
+    # legacy body carrying such values must not dodge the digest contract by
+    # returning early as LEGACY. Probe the digest first; a TypeError from the
+    # probe with a non-poisoned body (non-string digest etc.) is not poison.
+    try:
+        catalog_digest({k: v for k, v in obj.items()
+                        if k not in ("catalog_digest", "local_refresh_time")})
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return ENVELOPE_CORRUPT
     if not has_digest and not has_refresh:
         return ENVELOPE_LEGACY
     if has_digest and has_refresh:
@@ -413,22 +470,131 @@ def refresh_index(cache_file: Optional[Path] = None, *, force: bool = False) -> 
                 # Freshness re-check under the lock: someone else refreshed while we waited.
                 return RefreshOutcome(ok=True, published=False)
             try:
-                return _fetch_and_publish(cache_file)
+                return _fetch_and_publish_bounded(cache_file)
             except RefreshFailure as exc:
                 logger.debug("Hub index refresh failed (previous cache preserved): %s", exc)
                 return RefreshOutcome(ok=False, reason=str(exc))
+            except (OSError, TimeoutError) as exc:
+                # run51 fold: a worker BaseException that is not RefreshFailure
+                # (e.g. an OSError re-raised from the worker's err_box) must
+                # honor the failure contract too — direct refresh_index callers
+                # get a failed outcome, never a raise.
+                logger.debug("Hub index refresh raised (previous cache preserved): %s", exc)
+                return RefreshOutcome(ok=False, reason=f"refresh worker raised {type(exc).__name__}: {exc}")
     except (OSError, TimeoutError) as exc:
-        # A filesystem without flock degrades to an unlocked refresh (os.replace is still
-        # atomic, worst case two processes fetch redundantly); a timed-out lock is a failure
-        # like any other: the old cache stands.
-        if isinstance(exc, TimeoutError):
-            return RefreshOutcome(ok=False, reason=f"refresh lock not acquired: {exc}")
-        logger.warning("Refreshing the hub index without its lock: %s", exc, exc_info=True)
+        # §2.4: the exclusive flock spans the WHOLE fetch->validate->replace
+        # interval — a lock that cannot be acquired (timeout OR filesystem
+        # error) means NO publication happens: the old cache stands, the
+        # reason is surfaced. An unlocked fetch+publish would violate the
+        # exclusivity clause; os.replace's atomicity does not substitute for it.
+        return RefreshOutcome(ok=False, reason=f"refresh lock not acquired: {exc}")
+
+
+def _fetch_and_prepare(cache_file: Path,
+                       cancelled: Optional[threading.Event] = None) -> Path:
+    """Worker half of the bounded refresh (GPT-r7): fetch, validate, and STAGE
+    the candidate to a validated same-filesystem temp — everything except the
+    replace. Publication (``os.replace``) is performed ONLY by the lock-owning
+    caller in ``_fetch_and_publish_bounded``, so a timed-out or wedged worker
+    is PHYSICALLY INCAPABLE of publishing. Cancellation is checked before
+    staging AND re-checked after (discarding the staged temp); a cancellation
+    landing in the final handoff window leaves an inert temp that the next
+    successful publication sweeps — never a publication."""
+    data = _fetch_index_payload()
+    if not is_usable_catalog_payload(data):
+        raise RefreshFailure("refresh response was not a usable catalog payload")
+    if generation_time(data.get("generated_at")) is None:
+        raise RefreshFailure("refresh response carried a missing or invalid generation time")
+    envelope = dict(data)
+    # Projection excludes the writer's own metadata, so the digest may be stamped first.
+    try:
+        envelope["catalog_digest"] = catalog_digest(envelope)
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+        # NaN/Infinity or lone surrogates in the response: NOT a publication
+        raise RefreshFailure(f"refresh response could not be canonicalized: {exc}") from exc
+    envelope["local_refresh_time"] = format_utc_timestamp(datetime.now(UTC))
+    if cancelled is not None and cancelled.is_set():
+        # A superseded worker (overran the total fetch budget): stage nothing.
+        raise RefreshFailure("fetch overran its total budget; publication cancelled")
+    tmp = _stage_validated_temp(cache_file, envelope)
+    if cancelled is not None and cancelled.is_set():
+        # Best-effort hygiene: a cancellation that landed mid-staging still
+        # leaves no staged candidate behind. (The temp is inert either way —
+        # only the lock-owning caller can ever rename it — so a cancellation
+        # landing in the final handoff window merely leaves an inert temp that
+        # the next successful publication sweeps.)
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise RefreshFailure("fetch overran its total budget; publication cancelled")
+    return tmp
+
+
+def _fetch_and_publish_bounded(cache_file: Path) -> RefreshOutcome:
+    """GPT-r5-F2 + GPT-r7: run the fetch->validate->stage pipeline in a worker
+    under a TOTAL wall-clock budget (HERMES_INDEX_FETCH_TOTAL); the CALLER —
+    which owns the refresh flock — performs the os.replace. A worker that
+    overruns the budget is cancelled and can NEVER publish afterwards (it has
+    no replace step), so releasing the flock at the timeout is fail-closed:
+    no lockless publication, no post-cancel replacement of a newer generation,
+    no false "old cache preserved". A candidate staged by a timed-out worker is
+    inert garbage; stale temps are swept best-effort on the next successful
+    publication. The worker rides the caller's context so the fetch reuses the
+    caller's resolution-pool SSRF client."""
+    cancelled = threading.Event()
+    # GPT-r5-F2 + pool sharing: a bare Thread starts with an EMPTY context, so
+    # the worker could not see the caller's resolution-pool ContextVar and
+    # would build a second SSRF-safe client. Propagate the caller's context
+    # (pool, profile overrides) so the bounded fetch rides the SAME pool the
+    # inspect/install opened.
+    caller_context = contextvars.copy_context()
+
+    def _worker(candidate_box: list, err_box: list) -> None:
         try:
-            return _fetch_and_publish(cache_file)
-        except RefreshFailure as inner:
-            logger.debug("Hub index refresh failed (previous cache preserved): %s", inner)
-            return RefreshOutcome(ok=False, reason=str(inner))
+            candidate_box.append(_fetch_and_prepare(cache_file, cancelled=cancelled))
+        except BaseException as exc:
+            err_box.append(exc)
+
+    candidate_box: list = []
+    err_box: list = []
+    worker = threading.Thread(
+        target=lambda: caller_context.run(_worker, candidate_box, err_box), daemon=True)
+    worker.start()
+    worker.join(HERMES_INDEX_FETCH_TOTAL)
+    if worker.is_alive() or not candidate_box:
+        # Hard budget: cancel the worker and fail. Whether it is mid-fetch,
+        # mid-validation, or staging its temp, it CANNOT publish afterwards.
+        cancelled.set()
+        if err_box:
+            raise err_box[0]
+        raise RefreshFailure(
+            f"index fetch exceeded its total wall-clock budget "
+            f"({HERMES_INDEX_FETCH_TOTAL:.0f}s); publication cancelled, old cache preserved")
+    tmp = candidate_box[0]
+    try:
+        os.replace(tmp, cache_file)
+        # F10: durability — fsync the directory so the rename survives a crash
+        with suppress(OSError):
+            dfd = os.open(cache_file.parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+    except OSError as exc:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise RefreshFailure(f"index cache publication failed: {exc}") from exc
+    finally:
+        # Best-effort sweep of inert temps abandoned by timed-out workers
+        # (they can never publish; this is garbage collection, not safety).
+        with suppress(OSError):
+            now = time.time()
+            for stale in cache_file.parent.glob(f".{cache_file.stem}.*.tmp"):
+                try:
+                    if now - stale.stat().st_mtime > 600:
+                        stale.unlink()
+                except OSError:
+                    pass
+    return RefreshOutcome(ok=True, published=True)
 
 
 def _fetch_index_payload() -> dict:
@@ -437,7 +603,19 @@ def _fetch_index_payload() -> dict:
     Brotli decoder (brotlicffi, pinned for Discord attachments) raises
     DecodingError on payloads this size — which surfaced as a silently empty
     Skills Hub. The identity retry covers proxies that ignore the header and
-    return Brotli anyway. Raises RefreshFailure on any failure."""
+    return Brotli anyway. Raises RefreshFailure on any failure.
+
+    TIMEOUT SEMANTICS (DECLARED DEVIATION, GPT-r4-F2): the scalar timeout is
+    httpx per-phase (connect/read/write inactivity), NOT a total wall-clock
+    deadline — a peer trickling bytes before every read timeout could in
+    principle hold the refresh lock longer. A post-hoc wall-clock deadline was
+    evaluated and REJECTED (Claude-v2 F2: it bounds nothing while the lock is
+    held, wastes completed downloads, and permanently starves first-run /
+    slow-link users). The accepted bounds are: 10s per phase, the 30s lock-
+    acquisition bound, the 30s total wall-clock budget (caller-only replace:
+    a timed-out worker is physically incapable of publishing), and one
+    refresh attempt per content generation (the strict memo; failed
+    generations are never retried while the bytes are unchanged)."""
     last_decode_error: Optional[Exception] = None
     for accept_encoding in ("gzip, deflate", "identity"):
         try:
@@ -464,9 +642,11 @@ def _fetch_index_payload() -> dict:
     raise RefreshFailure(f"index decode failed on every encoding attempt: {last_decode_error}")
 
 
-def _atomic_publish(cache_file: Path, envelope: dict) -> None:
-    """Schema+JSON-validate the candidate to a same-filesystem temp, then
-    ``os.replace`` it in. The previous generation survives any intermediate failure."""
+def _stage_validated_temp(cache_file: Path, envelope: dict) -> Path:
+    """Schema+JSON-validate the candidate to a same-filesystem temp file and
+    return its path. OWNERSHIP TRANSFERS to the caller: only the caller may
+    ``os.replace`` (or unlink) it. The previous generation survives any
+    intermediate failure — nothing here touches the cache file itself."""
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     # Cache files hold unvetted community text (possible prompt injection); a .ignore
     # keeps ripgrep and .ignore-aware tools out of the hub dir.
@@ -485,46 +665,11 @@ def _atomic_publish(cache_file: Path, envelope: dict) -> None:
         if written != envelope or not is_usable_catalog_payload(written) \
                 or not generation_time(written.get("generated_at")):
             raise RefreshFailure("publication candidate failed re-validation")
-        os.replace(tmp, cache_file)
-        # F10: durability — fsync the directory so the rename survives a crash
-        with suppress(OSError):
-            dfd = os.open(cache_file.parent, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
+        return tmp
     except BaseException:
         with suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
-
-
-def _fetch_and_publish(cache_file: Path) -> RefreshOutcome:
-    """Publication predicate: a refresh response may replace the cache ONLY IF it
-    has BOTH a usable catalog payload AND a valid generation time. Everything
-    else (including a schema-valid payload with a missing, non-UTC or unparsable
-    generated_at) is a FAILED refresh — nothing is written and the old usable
-    cache is preserved."""
-    data = _fetch_index_payload()
-    if not is_usable_catalog_payload(data):
-        raise RefreshFailure("refresh response was not a usable catalog payload")
-    if generation_time(data.get("generated_at")) is None:
-        raise RefreshFailure("refresh response carried a missing or invalid generation time")
-    envelope = dict(data)
-    # Projection excludes the writer's own metadata, so the digest may be stamped first.
-    try:
-        envelope["catalog_digest"] = catalog_digest(envelope)
-    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
-        # NaN/Infinity or lone surrogates in the response: NOT a publication
-        raise RefreshFailure(f"refresh response could not be canonicalized: {exc}") from exc
-    envelope["local_refresh_time"] = format_utc_timestamp(datetime.now(UTC))
-    try:
-        _atomic_publish(cache_file, envelope)
-    except RefreshFailure:
-        raise
-    except (OSError, json.JSONDecodeError, TypeError, ValueError, UnicodeError) as exc:
-        raise RefreshFailure(f"index cache publication failed: {exc}") from exc
-    return RefreshOutcome(ok=True, published=True)
 
 
 # ---------------------------------------------------------------------------
@@ -533,6 +678,10 @@ def _fetch_and_publish(cache_file: Path) -> RefreshOutcome:
 
 _MEMO_LOCK = threading.RLock()  # reentrant: _memo_hit may evict under a held lock
 _LOAD_MEMO: dict[str, tuple[str, Optional[float], IndexLoad]] = {}
+# GPT-r5-F1: in-flight leader registry. Followers with the SAME (path, digest)
+# share the leader's outcome instead of re-fetching (N callers -> exactly ONE
+# upstream attempt per content generation, even under concurrency).
+_INFLIGHT: dict[tuple[str, str], dict] = {}  # value: {"event": Event, "result": IndexLoad}
 
 
 def clear_load_memo() -> None:
@@ -549,42 +698,9 @@ def _read_bytes(cache_file: Path) -> Optional[bytes]:
         return None
 
 
-_STAT_TO_DIGEST: dict[tuple, Optional[str]] = {}
-
-
-def _file_stat_digest(cache_file: Path) -> Optional[tuple]:
-    """(st_ino, st_size, st_mtime_ns) — the cheap pre-key (F9)."""
-    try:
-        st = Path(cache_file).stat()
-        return (st.st_ino, st.st_size, st.st_mtime_ns)
-    except OSError:
-        return None
-
-
-def _digest_for_stat(cache_file: Path, stat_key: Optional[tuple]) -> Optional[str]:
-    """Cached content digest for an unchanged stat key, else None (re-hash)."""
-    if stat_key is None:
-        return None
-    with _MEMO_LOCK:
-        return _STAT_TO_DIGEST.get(stat_key)
-
-
-def _remember_stat_digest(cache_file: Path, stat_key: Optional[tuple],
-                          digest: Optional[str]) -> None:
-    if stat_key is None:
-        return
-    with _MEMO_LOCK:
-        # bound the cache: it is tiny (one entry per distinct stat), but stay tidy
-        if len(_STAT_TO_DIGEST) > 64:
-            _STAT_TO_DIGEST.clear()
-        _STAT_TO_DIGEST[stat_key] = digest
-
-
-def _file_bytes_digest(cache_file: Path) -> Optional[str]:
-    try:
-        return hashlib.sha256(Path(cache_file).read_bytes()).hexdigest()
-    except OSError:
-        return None
+class _LeaderOutcome(NamedTuple):
+    token: str
+    result: IndexLoad
 
 
 def load_index(cache_file: Optional[Path] = None) -> IndexLoad:
@@ -620,78 +736,126 @@ def load_index(cache_file: Optional[Path] = None) -> IndexLoad:
             return None  # expired: caller re-evaluates and overwrites the entry
         return result
 
-    # F9: stat pre-key — hash only when the file (ino/size/mtime_ns) changed.
-    pre_key = _file_stat_digest(cache_file)
-    pre_digest = _digest_for_stat(cache_file, pre_key)
-    # v3-F1: pre_digest is None BOTH for "never hashed" AND "file missing" —
-    # an ambiguous None must NEVER satisfy a memo entry (a missing-file memo
-    # would otherwise hide a catalog another process published). Only a KNOWN
-    # digest may short-circuit; otherwise the single read below decides.
-    if pre_digest is not None:
-        with _MEMO_LOCK:
-            hit = _memo_hit(_LOAD_MEMO.get(key), pre_digest)
-        if hit is not None:
-            return hit
-
-    # F3: ONE read builds the view AND its digest — never a second read
+    # GPT-r4-F3 fold: the memo keys STRICTLY by the content digest of the bytes —
+    # no stat pre-key (a same-inode/size/rewound-mtime rewrite must not serve a
+    # stale memo result). F3's single-read rule still holds: this read builds
+    # both the view and the digest.
     raw = _read_bytes(cache_file)
     file_digest = hashlib.sha256(raw).hexdigest() if raw is not None else None
     with _MEMO_LOCK:
         hit = _memo_hit(_LOAD_MEMO.get(key), file_digest)
     if hit is not None:
         return hit
-    _remember_stat_digest(cache_file, pre_key, file_digest)
 
     view = _view_from_bytes(raw)
-    served = None
-    served_digest = None
-    if not refresh_needed(view):
-        result: IndexLoad = _served_view_result(view, status=STATUS_FRESH)
-        result_digest = file_digest
+    inflight_key = (key, file_digest if file_digest is not None else "missing")
+    leader_slot = None
+    follower_slot = None
+    if refresh_needed(view):
+        # GPT-r5-F1: get-or-create under ONE lock acquisition. The thread that
+        # CREATES the slot leads the single upstream attempt for this (path,
+        # generation); every concurrent first load of the same bytes becomes a
+        # follower that waits on the leader's event and consumes its outcome —
+        # N simultaneous callers, ONE upstream request. A COMPLETED slot (event
+        # set) is replaced by a fresh one: its outcome already lives in the
+        # per-generation memo, and a re-lead re-checks freshness under the lock
+        # before any fetch (a late arrival after publication costs nothing).
+        with _MEMO_LOCK:
+            slot = _INFLIGHT.get(inflight_key)
+            if slot is not None and not slot["event"].is_set():
+                follower_slot = slot  # a leader is running RIGHT NOW: wait
+            else:
+                leader_slot = {"event": threading.Event(), "result": None}
+                _INFLIGHT[inflight_key] = leader_slot
+        if follower_slot is not None:
+            follower_slot["event"].wait(
+                HERMES_INDEX_FETCH_TOTAL + HERMES_INDEX_LOCK_TIMEOUT)
+            outcome = follower_slot["result"]
+            if isinstance(outcome, _LeaderOutcome) and outcome.result is not None:
+                return outcome.result  # the leader's served view IS ours
+            # Leader unresponsive past every bound (its fetch budget and lock
+            # wait are both smaller than this wait): serve what we already
+            # hold rather than amplify upstream attempts — one attempt per
+            # generation is the guarantee this fold exists to keep.
+            with _MEMO_LOCK:
+                hit = _memo_hit(_LOAD_MEMO.get(key), file_digest)
+            if hit is not None:
+                return hit
+            if view.payload is not None:
+                return _served_view_result(
+                    view, status=STATUS_STALE, stamp=_stale_cause(view),
+                    reason="refresh leader unresponsive")
+            return _served_view_result(
+                view, status=STATUS_UNAVAILABLE, stamp="",
+                reason="refresh leader unresponsive")
     else:
-        try:
-            outcome = refresh_index(cache_file)
-        except Exception as exc:  # F5: the reader NEVER raises to consumers
-            outcome = RefreshOutcome(ok=False, published=False,
-                                      reason=f"refresh raised {type(exc).__name__}: {exc}")
-        served_raw = _read_bytes(cache_file)  # ONE read for the served view
-        served_digest = hashlib.sha256(served_raw).hexdigest() if served_raw is not None else None
-        served = _view_from_bytes(served_raw)
-        if served.payload is not None and not refresh_needed(served):
-            result = _served_view_result(served, status=STATUS_FRESH)
-            result_digest = served_digest
-        elif served.payload is not None:
-            # B2: the published/served payload IS usable — serve IT stale
-            # (e.g. upstream older than 14 days), never report unavailable
-            # and never fall back past a fresh publication (§2.1)
-            result = _served_view_result(served, status=STATUS_STALE,
-                                         stamp=_stale_cause(served), reason=outcome.reason)
-            result_digest = served_digest
-        elif view.payload is not None:
-            # Stale-serve path: the payload is usable; only the generation/
-            # envelope bookkeeping is imperfect. NEVER a failure while a
-            # payload exists.
-            result = _served_view_result(view, status=STATUS_STALE,
-                                         stamp=_stale_cause(view), reason=outcome.reason)
+        leader_slot = None
+    try:
+        served = None
+        served_digest = None
+        if not refresh_needed(view):
+            result: IndexLoad = _served_view_result(view, status=STATUS_FRESH)
             result_digest = file_digest
         else:
-            result = _served_view_result(view, status=STATUS_UNAVAILABLE,
-                                         stamp="", reason=outcome.reason or
-                                         "no usable catalog payload")
-            result_digest = file_digest
+            try:
+                outcome = refresh_index(cache_file)
+            except Exception as exc:  # F5: the reader NEVER raises to consumers
+                outcome = RefreshOutcome(ok=False, published=False,
+                                          reason=f"refresh raised {type(exc).__name__}: {exc}")
+            served_raw = _read_bytes(cache_file)  # ONE read for the served view
+            served_digest = hashlib.sha256(served_raw).hexdigest() if served_raw is not None else None
+            served = _view_from_bytes(served_raw)
+            if served.payload is not None and not refresh_needed(served):
+                result = _served_view_result(served, status=STATUS_FRESH)
+                result_digest = served_digest
+            elif served.payload is not None:
+                # B2: the published/served payload IS usable — serve IT stale
+                # (e.g. upstream older than 14 days), never report unavailable
+                # and never fall back past a fresh publication (§2.1)
+                result = _served_view_result(served, status=STATUS_STALE,
+                                             stamp=_stale_cause(served), reason=outcome.reason)
+                result_digest = served_digest
+            elif view.payload is not None:
+                # Stale-serve path: the payload is usable; only the generation/
+                # envelope bookkeeping is imperfect. NEVER a failure while a
+                # payload exists.
+                result = _served_view_result(view, status=STATUS_STALE,
+                                             stamp=_stale_cause(view), reason=outcome.reason)
+                result_digest = file_digest
+            else:
+                result = _served_view_result(view, status=STATUS_UNAVAILABLE,
+                                             stamp="", reason=outcome.reason or
+                                             "no usable catalog payload")
+                result_digest = file_digest
 
-    # Strict per-generation memo (GPT FINAL fold): the failed/stale/unavailable
-    # outcome lives and dies with THESE bytes; a FRESH outcome additionally
-    # expires at its generation's refresh deadline (generated_moment + MAX_AGE).
-    expires_at = None
-    if result.status == STATUS_FRESH:
-        moment = served.generated_moment if served is not None else view.generated_moment
-        if moment is not None:
-            expires_at = (moment + HERMES_INDEX_MAX_AGE).timestamp()
-    token = result_digest if result_digest is not None else "missing"
-    with _MEMO_LOCK:
-        _LOAD_MEMO[key] = (token, expires_at, result)
-    return result
+        # Strict per-generation memo (GPT FINAL fold): the failed/stale/unavailable
+        # outcome lives and dies with THESE bytes; a FRESH outcome additionally
+        # expires at its generation's refresh deadline (generated_moment + MAX_AGE).
+        expires_at = None
+        if result.status == STATUS_FRESH:
+            moment = served.generated_moment if served is not None else view.generated_moment
+            if moment is not None:
+                expires_at = (moment + HERMES_INDEX_MAX_AGE).timestamp()
+        token = result_digest if result_digest is not None else "missing"
+        with _MEMO_LOCK:
+            _LOAD_MEMO[key] = (token, expires_at, result)
+            # GPT-r5-F1: release followers of OUR (path, generation) slot with the
+            # outcome (they serve the same result without a second fetch).
+            if leader_slot is not None and _INFLIGHT.get(inflight_key) is leader_slot:
+                leader_slot["result"] = _LeaderOutcome(token, result)
+                leader_slot["event"].set()
+                if len(_INFLIGHT) > 64:  # bound: drop only COMPLETED entries
+                    for k2, sl2 in list(_INFLIGHT.items()):
+                        if sl2["event"].is_set():
+                            _INFLIGHT.pop(k2, None)
+        return result
+    finally:
+        # run51 fold: a leader that dies before its memo-store tail must not
+        # strand followers for the full bounded wait — release them with the
+        # unresponsive marker; they re-check the memo and serve the held view.
+        if leader_slot is not None and not leader_slot["event"].is_set():
+            leader_slot["result"] = _LeaderOutcome(None, None)
+            leader_slot["event"].set()
 
 
 def _stale_cause(view: CacheView) -> str:

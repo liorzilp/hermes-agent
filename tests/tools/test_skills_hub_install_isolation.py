@@ -70,6 +70,95 @@ def test_install_from_quarantine_leaves_no_staging_dir(hub_dirs):
     assert list((hub_dir / "quarantine").iterdir()) == []
 
 
+def test_failed_replace_restores_the_prior_installation(hub_dirs, monkeypatch):
+    """run51 fold: the .install-bak two-step — a failed final move restores the
+    OLD installation byte-identically instead of leaving it destroyed (the
+    pre-move rmtree used to lose it)."""
+    import tools.skills_hub_install as hub_install
+
+    _skills_dir, _hub_dir = hub_dirs
+    result = type("Scan", (), {"verdict": "safe", "scan_provenance": None})()
+    first = install_from_quarantine(quarantine_bundle(_bundle()), "demo", "", _bundle(), result)
+    (first / "SKILL.md").write_text("---\nname: demo\n---\nPRIOR EDITION\n", encoding="utf-8")
+    prior_bytes = (first / "SKILL.md").read_bytes()
+
+    q2 = quarantine_bundle(_bundle("---\nname: demo\n---\nNEW\n"))
+    real_move = hub_install.shutil.move
+    failed = {"n": 0}
+
+    def _move_that_fails_the_replace(src, dst, *a, **k):
+        if (str(dst).endswith("demo") and "install-bak" not in str(src)
+                and failed["n"] == 0):
+            # the final replace (quarantine -> install_dir): fail it ONCE; the
+            # restore move below must run through the same wrapper
+            failed["n"] += 1
+            raise OSError("disk went away mid-move")
+        return real_move(src, dst, *a, **k)
+
+    monkeypatch.setattr(hub_install.shutil, "move", _move_that_fails_the_replace)
+    with pytest.raises(OSError):
+        install_from_quarantine(q2, "demo", "", _bundle(), result)
+
+    # the prior edition is restored in place, byte-identical
+    assert (first / "SKILL.md").read_bytes() == prior_bytes
+    # and no staging residue is left behind
+    assert not (first.parent / "demo.install-bak").exists()
+
+
+def test_failed_replace_clears_a_partial_destination_before_restoring(hub_dirs, monkeypatch):
+    """run59 c4 fold: a failed final move can leave a PARTIAL install_dir (the
+    cross-device copytree fallback). shutil.move of a dir onto an existing dir
+    would NEST the backup inside the partial tree — the restore must clear the
+    partial destination first (mirroring skills_sync._replace_skill_dir), so
+    the prior installation lands flat and byte-identical."""
+    import tools.skills_hub_install as hub_install
+
+    _skills_dir, _hub_dir = hub_dirs
+    result = type("Scan", (), {"verdict": "safe", "scan_provenance": None})()
+    first = install_from_quarantine(quarantine_bundle(_bundle()), "demo", "", _bundle(), result)
+    (first / "SKILL.md").write_text("---\nname: demo\n---\nPRIOR EDITION\n", encoding="utf-8")
+    prior_bytes = (first / "SKILL.md").read_bytes()
+
+    q2 = quarantine_bundle(_bundle("---\nname: demo\n---\nNEW\n"))
+    real_move = hub_install.shutil.move
+    failed = {"n": 0}
+
+    def _move_that_fails_leaving_partial(src, dst, *a, **k):
+        if str(dst).endswith("demo") and "install-bak" not in str(src) and failed["n"] == 0:
+            # the final replace: leave a PARTIAL destination behind, then fail
+            failed["n"] += 1
+            dst = first.parent / "demo"
+            dst.mkdir(parents=True, exist_ok=True)
+            (dst / "partial.txt").write_text("half-copied", encoding="utf-8")
+            raise OSError("cross-device move died mid-copy")
+        return real_move(src, dst, *a, **k)
+
+    monkeypatch.setattr(hub_install.shutil, "move", _move_that_fails_leaving_partial)
+    with pytest.raises(OSError):
+        install_from_quarantine(q2, "demo", "", _bundle(), result)
+
+    # the partial tree is cleared and the prior edition is restored FLAT —
+    # not nested inside the partial destination
+    assert (first / "SKILL.md").read_bytes() == prior_bytes
+    assert not (first / "demo" / "SKILL.md").exists(), "no nested restore"
+    assert not (first / "partial.txt").exists(), "the partial tree must be cleared"
+    assert not (first.parent / "demo.install-bak").exists()
+
+
+def test_successful_replace_drops_the_backup(hub_dirs):
+    """run51 fold: on success the staged .install-bak is removed — the new
+    edition stands and nothing lingers."""
+    _skills_dir, _hub_dir = hub_dirs
+    result = type("Scan", (), {"verdict": "safe", "scan_provenance": None})()
+    first = install_from_quarantine(quarantine_bundle(_bundle()), "demo", "", _bundle(), result)
+
+    q2 = quarantine_bundle(_bundle("---\nname: demo\n---\nSECOND\n"))
+    second = install_from_quarantine(q2, "demo", "", _bundle(), result)
+
+    assert (second / "SKILL.md").read_text(encoding="utf-8").endswith("SECOND\n")
+    assert not (first.parent / "demo.install-bak").exists()
+
+
 def test_same_profile_install_queues_behind_the_running_one(hub_dirs, monkeypatch):
     """Profile create spawns one install per hub skill at once: each must wait its turn, not fail."""
     import tools.skills_hub_install as hub_install

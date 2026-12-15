@@ -195,8 +195,6 @@ def install_from_quarantine(
     # symlink-redirected target.
     install_dir = _resolve_lock_install_path(install_rel_path, safe_skill_name)
     _check_install_target(install_dir)
-    if install_dir.exists():
-        shutil.rmtree(install_dir)
 
     try:
         skill_size = (quarantine_path / "SKILL.md").stat().st_size
@@ -221,7 +219,35 @@ def install_from_quarantine(
             raise ValueError(f"Installed skill contains symlinks, which is not allowed: {rel}")
 
     install_dir.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(quarantine_path), str(install_dir))
+    # run51 fold: never destroy the prior copy before the replace succeeds.
+    # A bare rmtree-then-move lost the old installation whenever the move failed
+    # (the quarantine keeps the NEW bytes, not the old ones). Stage the prior
+    # copy aside (.install-bak) only AFTER every validation passed, move the
+    # new one in, restore the old copy on failure, and drop the backup only on
+    # success — the same two-step law skills_sync._replace_skill_dir uses.
+    backup_dir = install_dir.with_name(install_dir.name + ".install-bak")
+    if install_dir.exists():
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        shutil.move(str(install_dir), str(backup_dir))
+        try:
+            shutil.move(str(quarantine_path), str(install_dir))
+        except BaseException:
+            # Mirror skills_sync._replace_skill_dir: a failed move (notably the
+            # cross-device copytree fallback) can leave a PARTIAL install_dir.
+            # shutil.move of a dir onto an existing dir would NEST the backup
+            # inside it — so clear the partial destination (best-effort) before
+            # restoring the prior installation.
+            if install_dir.exists():
+                try:
+                    shutil.rmtree(install_dir)
+                except OSError:
+                    pass
+            shutil.move(str(backup_dir), str(install_dir))
+            raise
+        shutil.rmtree(backup_dir)
+    else:
+        shutil.move(str(quarantine_path), str(install_dir))
     if quarantine_path.parent.resolve() != _quarantine_dir().resolve():
         with suppress(OSError):
             quarantine_path.parent.rmdir()

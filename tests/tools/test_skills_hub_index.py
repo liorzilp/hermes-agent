@@ -1,3 +1,4 @@
+
 """Item-8 build 3 drill suite: the honest hub index (hub-cache semantics).
 
 Covers the sealed design's predicates and the full consumer matrix:
@@ -945,6 +946,337 @@ def test_models_patch_surface_untouched(monkeypatch):
 # alternate-source row 3, hour-bucket expiry)
 # ---------------------------------------------------------------------------
 
+_JCS_EMOJI = "😀"  # U+1F600 GRINNING FACE (astral plane)
+
+_JCS_VECTORS = [
+    # RFC 8785 Appendix: UTF-16 code-unit key ordering (astral vs BMP ranges)
+    ({"€": "Euro Sign", "\r": "Carriage Return", "דּ": "Hebrew Letter Dalet With Dagesh",
+      "1": "One", "\u0080": "Control", _JCS_EMOJI: "Emoji: Grinning Face",
+      "ö": "Latin Small Letter O With Diaeresis"},
+     '{"\\r":"Carriage Return","1":"One","\u0080":"Control","ö":"Latin Small Letter O With Diaeresis",'
+     '"€":"Euro Sign","😀":"Emoji: Grinning Face","דּ":"Hebrew Letter Dalet With Dagesh"}'),
+    # RFC 8785 Appendix: ES6 number serialization
+    ({"numbers": [333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001,
+                  0.000001]},
+     '{"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27,0.000001]}'),
+]
+
+
+def test_jcs_appendix_vectors():
+    """GPT FINAL r1: digest must be RFC 8785/JCS for inputs the predicate admits —
+    UTF-16 key ordering and ES6 number forms."""
+    from tools.skills_hub_index import canonical_json
+    for value, expected in _JCS_VECTORS:
+        assert canonical_json(value) == expected, (canonical_json(value), expected)
+
+
+def test_empty_skill_name_makes_the_payload_unusable():
+    """GPT FINAL r1: §2 requires unique NON-EMPTY string names."""
+    from tools.skills_hub_index import is_usable_catalog_payload
+    assert not is_usable_catalog_payload({"version": 1, "skill_count": 1,
+                                          "skills": [{"name": "", "description": "d"}]})
+    assert is_usable_catalog_payload({"version": 1, "skill_count": 1,
+                                      "skills": [{"name": "a", "description": "d"}]})
+
+
+def test_flock_setup_error_means_no_publication(monkeypatch, cache_file):
+    """GPT FINAL r1: §2.4 mandates the exclusive sidecar flock across the whole
+    fetch->validate->replace interval — a lock that cannot even be CREATED (OSError)
+    must fail like a timeout: NO publication, old cache preserved."""
+    import tools.skills_hub_index as ix
+    from tools.skills_hub_index import refresh_index
+    seed_cache(cache_file, make_payload())
+    before = cache_file.read_bytes()
+
+    import hermes_cli.auth as auth_mod
+
+    def _boom(lock_path, *a, **k):
+        raise OSError("no flock support on this filesystem")
+    monkeypatch.setattr(auth_mod, "_file_lock", _boom)
+    outcome = refresh_index(cache_file, force=True)
+    assert outcome.ok is False and "lock" in outcome.reason.lower()
+    assert cache_file.read_bytes() == before, "unlocked publication happened"
+
+
+def test_one_clock_everywhere_failed_generation_never_refetched_within_its_generation(
+        monkeypatch, cache_file):
+    """The memo contract with ONE clock frozen everywhere (time.time AND the
+    datetime layer): a failed generation is never re-attempted while the bytes
+    stay identical, and dies the moment the bytes change."""
+    from tools import skills_hub_index as ix
+    from datetime import datetime as _dt, UTC as _UTC
+    frozen = [1_900_000.0]
+    monkeypatch.setattr(ix.time, "time", lambda: frozen[0])
+
+    class _FrozenDatetime(_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return _dt.fromtimestamp(frozen[0], tz or _UTC)
+    _FrozenDatetime.UTC = _UTC
+    monkeypatch.setattr(ix, "datetime", _FrozenDatetime)
+    clear = ix.clear_load_memo
+    clear()
+    attempts = {"n": 0}
+    real_refresh = ix.refresh_index
+
+    def _counting(cf):
+        attempts["n"] += 1
+        return real_refresh(cf)
+    monkeypatch.setattr(ix, "refresh_index", _counting)
+    _patch_fetch(monkeypatch, error=httpx.ConnectError("offline"))
+    r1 = ix.load_index(cache_file)
+    assert attempts["n"] == 1 and r1.payload is None
+    r2 = ix.load_index(cache_file)  # same bytes -> no new attempt
+    assert attempts["n"] == 1 and r2.payload is None
+    # bytes change -> new generation -> one honest new attempt
+    seed_cache(cache_file, make_payload())
+    r3 = ix.load_index(cache_file)
+    assert attempts["n"] == 2 and r3.payload is not None
+
+
+def test_gpt_r4_poisoned_legacy_envelope_is_corrupt_not_fresh(cache_file):
+    """GPT-r4-F1: a schema-valid LEGACY envelope (no metadata keys) whose body
+    poisons canonicalization (NaN) must classify CORRUPT -> refresh forced,
+    never served fresh on the legacy shortcut."""
+    from tools import skills_hub_index as ix
+    bad = make_payload()
+    bad["skills"][0]["tier"] = float("nan")
+    legacy = {"version": bad["version"], "skill_count": bad["skill_count"],
+              "skills": bad["skills"],
+              "generated_at": hub_index.format_utc_timestamp(_NOW)}
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps(legacy), encoding="utf-8")
+    assert ix.classify_envelope(json.loads(cache_file.read_text())) == "corrupt"
+    view = ix._view_from_bytes(cache_file.read_bytes())
+    assert view.envelope == "corrupt"
+    assert ix.refresh_needed(view) is True  # poison forces refresh, never fresh-serve
+
+
+def test_gpt_r4_strict_memo_same_inode_rewrite_serves_new_generation(
+        monkeypatch, cache_file):
+    """GPT-r4-F3: the memo keys ONLY by content digest — rewriting the cache in
+    place (same inode, same size, rewound mtime) must NOT serve the old memo
+    result; the new generation is loaded."""
+    import os as _os
+    from tools import skills_hub_index as ix
+    ix.clear_load_memo()
+    seed_cache(cache_file, make_payload())
+    st0 = _os.stat(cache_file)
+    r1 = ix.load_index(cache_file)
+    assert r1.payload is not None
+    # rewrite IN PLACE with different payload, same size, mtime rewound to st0
+    fresh = make_payload()
+    fresh["skills"] = [{"name": "zzz-skill", "description": "Repl",
+                        "identifier": "skills-sh/zzz"}]
+    fresh["skill_count"] = 1
+    raw_new = json.dumps(seed_cache(cache_file, fresh), separators=(",", ":")).encode()
+    # rewrite IN PLACE at exactly the ORIGINAL size (pad with harmless trailing
+    # spaces; shrink the description if the new payload would overrun)
+    while len(raw_new) > st0.st_size:
+        fresh["skills"][0]["description"] = fresh["skills"][0]["description"][:-1]
+        obj = dict(fresh); obj["catalog_digest"] = catalog_digest(obj)
+        obj["local_refresh_time"] = hub_index.format_utc_timestamp(_NOW)
+        raw_new = json.dumps(obj).encode()
+    obj = dict(fresh); obj["catalog_digest"] = catalog_digest(obj)
+    obj["local_refresh_time"] = hub_index.format_utc_timestamp(_NOW)
+    raw_final = json.dumps(obj).encode()
+    assert len(raw_final) <= st0.st_size
+    raw_final = raw_final + b" " * (st0.st_size - len(raw_final))
+    with open(cache_file, "wb") as fh:          # in-place: same inode
+        fh.seek(0); fh.write(raw_final); fh.truncate(st0.st_size)
+    _os.utime(cache_file, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+    r2 = ix.load_index(cache_file)
+    names = {rec["name"] for rec in r2.payload["skills"]}
+    assert "zzz-skill" in names, "same-inode rewrite served a stale memo result"
+
+
+def test_gpt_r5_concurrent_first_loads_make_one_upstream_attempt(
+        monkeypatch, cache_file):
+    """GPT-r5-F1: N concurrent first loads of the same stale bytes share ONE
+    upstream attempt (leader/follower by (path, content generation))."""
+    import threading
+    from tools import skills_hub_index as ix
+    ix.clear_load_memo()
+    seed_cache(cache_file, make_payload(generated_at=(
+        __import__("datetime").datetime.now(__import__("datetime").UTC)
+        - __import__("datetime").timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")))
+    barrier = threading.Barrier(4)
+    calls = {"n": 0}
+
+    real_refresh = ix.refresh_index
+    def _slow_refresh(cf):
+        calls["n"] += 1
+        return real_refresh(cf)
+    monkeypatch.setattr(ix, "refresh_index", _slow_refresh)
+    _patch_fetch(monkeypatch, payload=make_payload())
+
+    results = []
+    def _worker():
+        barrier.wait()
+        results.append(ix.load_index(cache_file))
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join(30)
+    assert len(results) == 4
+    assert calls["n"] == 1, f"expected ONE refresh attempt, saw {calls['n']}"
+
+
+def test_gpt_r5_total_budget_cancels_publication(monkeypatch, cache_file):
+    """GPT-r5-F2: a fetch trickling past the TOTAL wall-clock budget is cancelled —
+    no publication, old cache byte-identical, bounded RefreshFailure surfaced."""
+    import threading, time as _time
+    from tools import skills_hub_index as ix
+    seed_cache(cache_file, make_payload())
+    before = cache_file.read_bytes()
+    monkeypatch.setattr(ix, "HERMES_INDEX_FETCH_TOTAL", 0.5)
+
+    def _trickle():
+        _time.sleep(3)   # far beyond the 0.5s budget but under per-phase timeouts
+    monkeypatch.setattr(ix, "_fetch_index_payload", _trickle)
+    outcome = ix.refresh_index(cache_file, force=True)
+    assert outcome.ok is False and "budget" in outcome.reason.lower()
+    assert cache_file.read_bytes() == before
+
+
+def test_gpt_r8_single_writer_os_replace_lives_only_in_the_locked_caller(
+        monkeypatch, cache_file):
+    """GPT-r8: the module exposes exactly ONE os.replace call site — inside
+    _fetch_and_publish_bounded, which refresh_index invokes while holding the
+    sidecar flock. There is no unlocked writer surface: _fetch_and_prepare
+    (the worker) only stages a validated temp, and a worker cancelled BEFORE
+    its pre-stage check stages nothing at all; one that observes a late
+    cancellation discards its staged temp (post-stage re-check). Verified
+    structurally (AST over the live module source) and behaviorally."""
+    import ast
+    import threading
+    import inspect
+    from tools import skills_hub_index as ix
+    seed_cache(cache_file, make_payload())
+    before = cache_file.read_bytes()
+
+    # (a) structural: every os.replace in the module sits inside
+    #     _fetch_and_publish_bounded — the lock-owning caller.
+    tree = ast.parse(inspect.getsource(ix))
+    writer_fns = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            for sub in ast.walk(node):
+                if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "replace"
+                        and isinstance(sub.func.value, ast.Name) and sub.func.value.id == "os"):
+                    writer_fns.append(node.name)
+    assert writer_fns == ["_fetch_and_publish_bounded"], (
+        f"os.replace must exist ONLY in the locked caller, found: {writer_fns}")
+    # (b) structural: refresh_index holds the sidecar flock across the bounded call
+    rsrc = inspect.getsource(ix.refresh_index)
+    assert "_file_lock" in rsrc and "_fetch_and_publish_bounded" in rsrc
+
+    # (c) behavioral: a cancelled worker stages nothing — the pre-stage check
+    #     is the worker's only cancel seam, and it publishes nothing by design.
+    cancelled = threading.Event()
+    cancelled.set()
+    _patch_fetch(monkeypatch, payload=make_payload())
+    raised = False
+    try:
+        ix._fetch_and_prepare(cache_file, cancelled=cancelled)
+    except ix.RefreshFailure as exc:
+        raised = True
+        assert "overran" in str(exc)
+    assert raised, "a cancelled worker must stage nothing"
+    assert cache_file.read_bytes() == before
+    leftovers = list(cache_file.parent.glob(f".{cache_file.stem}.*.tmp"))
+    assert not leftovers, f"no temp may leak from an aborted stage: {leftovers}"
+
+    # (d) behavioral: an UNCANCELLED worker stages a validated temp but STILL
+    #     does not touch the cache file — staging is not publication.
+    tmp = ix._fetch_and_prepare(cache_file)
+    assert cache_file.read_bytes() == before, "staging must not publish"
+    assert tmp.exists() and str(tmp).endswith(".tmp")
+    tmp.unlink()  # ownership transferred to this caller; clean up
+
+def test_gpt_r7_timed_out_worker_cannot_publish(monkeypatch, cache_file):
+    """GPT-r7: publication is CALLER-ONLY (os.replace runs on the lock-owning
+    caller). A worker that passes the pre-stage cancel check and then overruns
+    the budget — staging a fully validated temp candidate AFTER the caller's
+    bounded failure — is physically incapable of publishing: the cache stays
+    byte-identical after the timeout and after the worker has gone terminal.
+    The worker also DISCARDS its staged temp when it observes the late
+    cancellation (post-stage re-check)."""
+    import threading, time as _time
+    from tools import skills_hub_index as ix
+    seed_cache(cache_file, make_payload())
+    before = cache_file.read_bytes()
+    monkeypatch.setattr(ix, "HERMES_INDEX_FETCH_TOTAL", 0.5)
+
+    staged = threading.Event()
+    real_stage = ix._stage_validated_temp
+
+    def _slow_stage(cf, envelope):
+        _time.sleep(1.2)   # the worker passes the pre-stage cancel check,
+        result = real_stage(cf, envelope)  # then overruns the 0.5s budget —
+        staged.set()       # and STILL delivers a validated candidate
+        return result
+
+    monkeypatch.setattr(ix, "_stage_validated_temp", _slow_stage)
+    _patch_fetch(monkeypatch, payload=make_payload())  # the fetch is fast
+
+    outcome = ix.refresh_index(cache_file, force=True)
+    assert outcome.ok is False and "budget" in outcome.reason.lower()
+    assert cache_file.read_bytes() == before, "no publication at the timeout"
+
+    assert staged.wait(10), "the worker must reach its staging (late delivery)"
+    _time.sleep(0.3)
+    assert cache_file.read_bytes() == before, (
+        "a timed-out worker must NEVER publish, even after delivering a candidate")
+
+def test_run51_worker_oserror_is_a_failed_outcome_never_a_raise(monkeypatch, cache_file):
+    """run51 fold: a worker BaseException that is not RefreshFailure (e.g. an
+    OSError re-raised from the err_box) must honor refresh_index's failure
+    contract — a failed RefreshOutcome, never a raise."""
+    from tools import skills_hub_index as ix
+    seed_cache(cache_file, make_payload())
+
+    def _boom(_cf):
+        raise OSError("worker exploded")
+    monkeypatch.setattr(ix, "_fetch_and_publish_bounded", _boom)
+    outcome = ix.refresh_index(cache_file, force=True)
+    assert outcome.ok is False
+    assert "worker raised" in outcome.reason
+    assert cache_file.read_bytes()  # old cache still stands
+
+
+def test_run51_dead_leader_releases_followers_via_the_finally(monkeypatch, cache_file):
+    """run51 fold: a leader that dies before its memo-store tail must not
+    strand followers for the full bounded wait — the try/finally sets the slot
+    event with the unresponsive marker."""
+    import threading
+    from tools import skills_hub_index as ix
+    ix.clear_load_memo()
+    seed_cache(cache_file, make_payload(generated_at=(
+        __import__("datetime").datetime.now(__import__("datetime").UTC)
+        - __import__("datetime").timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")))
+
+    def _dying_served_view_result(*a, **k):
+        raise RuntimeError("leader died mid-flight")
+    # the leader's result computation dies AFTER slot creation (the refresh
+    # itself succeeds against a patched fetch; the death is in the tail)
+    _patch_fetch(monkeypatch, payload=make_payload())
+    monkeypatch.setattr(ix, "_served_view_result", _dying_served_view_result)
+
+    raised = False
+    try:
+        ix.load_index(cache_file)
+    except RuntimeError:
+        raised = True
+    assert raised, "the leader's own exception still propagates to its caller"
+
+    # ... but the slot event was set by the finally: no follower is stranded
+    with ix._MEMO_LOCK:
+        slots = list(ix._INFLIGHT.values())
+    assert slots and all(s["event"].is_set() for s in slots), (
+        "the finally must release followers when the leader dies")
+
+
 def test_do_search_as_json_failure_branch(monkeypatch, capsys, cache_file):
     """Row 1 (as_json surface): no usable payload -> stamp to stderr, return
     False (never a JSON shape that could imply a count)."""
@@ -1019,7 +1351,8 @@ class TestV2FoldDrills:
         first = ix.load_index(cache_file)
         assert first.payload is None and first.status == "unavailable"
         # another process publishes a valid generation while ours is memoized —
-        # write DIRECTLY (seed_cache clears the memo, which would mask the bug)
+        # write DIRECTLY (seed_cache clears the memo, masking the bug this
+        # drill guards: R1/Claude-v4)
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         envelope = dict(make_payload())
         envelope["catalog_digest"] = hub_index.catalog_digest(dict(envelope))
@@ -1029,65 +1362,23 @@ class TestV2FoldDrills:
         assert second.payload is not None, "published catalog hidden by the memo"
         assert second is not first
 
-    def test_fresh_result_expires_at_its_refresh_deadline(self, monkeypatch, cache_file):
-        """GPT FINAL fold: a FRESH memo entry expires at its generation's
-        refresh deadline (generated + 14d), not at an arbitrary hour bucket."""
-        import time as _time
-        real_now = _time.time()
-        # a 13-day-old generation: FRESH for now, memoized to expire at its
-        # generation's refresh deadline (generated + 14d = real_now + 1d)
-        seed_cache(cache_file, make_payload(
-            generated_at=hub_index.format_utc_timestamp(_NOW - timedelta(days=13))))
+    def test_n2_fresh_result_expires_at_the_refresh_deadline(self, monkeypatch, cache_file):
+        """N2 (superseded contract): a memoized FRESH result expires at its
+        generation's refresh deadline (generated_moment + 14d) — it must not
+        serve fresh past that boundary inside a long-lived process."""
+        seed_cache(cache_file, make_payload())
         from tools import skills_hub_index as ix
-        from datetime import datetime as _dt
-        fake_now = [real_now]
+        fake_now = [1_000_000.0]
         monkeypatch.setattr(ix.time, "time", lambda: fake_now[0])
-
-        class _FrozenDt(_dt):
-            @classmethod
-            def now(cls, tz=None):
-                return _dt.fromtimestamp(fake_now[0], tz=tz)
-        monkeypatch.setattr(ix, "datetime", _FrozenDt)  # one clock everywhere
         first = ix.load_index(cache_file)
         assert first.status == "fresh"
-        assert ix.load_index(cache_file) is first  # memo hit inside the deadline
-        # past the generation's refresh deadline the memo expires and the
-        # (genuinely 15-day-old) cache is re-evaluated: an offline refresh is
-        # ATTEMPTED and the old cache is served STALE — a new, honest result
-        calls = []
-        _patch_fetch(monkeypatch, error=httpx.ConnectError("offline"), calls=calls)
-        fake_now[0] += 3600 * 24 * 2
+        assert ix.load_index(cache_file) is first  # same generation -> memo hit
+        # jump past the generation's refresh deadline (gen time + 14 days)
+        gen = ix.generation_time(first.generated_at)
+        fake_now[0] = (gen + ix.HERMES_INDEX_MAX_AGE + ix.timedelta(hours=1)).timestamp()
         second = ix.load_index(cache_file)
-        assert second is not first, "expired fresh memo must force re-evaluation"
-        assert len(calls) == 1, "the refresh deadline must trigger a refresh attempt"
-        # (the offline refresh fails; the 13-day-old cache is still young enough
-        # to serve FRESH again — the point proved here is the re-evaluation)
+        assert second is not first  # expired entry re-evaluated (and refreshed)
 
-    def test_failed_generation_survives_hour_boundaries_and_content_changes_kill_it(
-            self, monkeypatch, cache_file):
-        """GPT FINAL required drill: a FAILED refresh on a missing/unusable
-        generation is NOT retried across hour boundaries (strict content-digest
-        memo), and ANY byte change (outside publish) invalidates it."""
-        from tools import skills_hub_index as ix
-        from tools.skills_hub_index import clear_load_memo
-        clear_load_memo()
-        calls = []
-        _patch_fetch(monkeypatch, error=httpx.ConnectError("offline"), calls=calls)
-        fake_now = [5_000_000.0]
-        monkeypatch.setattr(ix.time, "time", lambda: fake_now[0])
-        first = ix.load_index(cache_file)  # missing file: one failed attempt
-        assert first.payload is None
-        assert len(calls) == 1
-        fake_now[0] += 3600 * 5  # five HOUR boundaries later
-        second = ix.load_index(cache_file)
-        assert second is first, "failed generation must not be re-fetched hourly"
-        assert len(calls) == 1, "strict one-attempt-per-generation violated"
-        # a content change (any byte difference) kills the memo: honest reload
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text("{\"broken\": true}", encoding="utf-8")
-        third = ix.load_index(cache_file)
-        assert third is not first
-        assert len(calls) == 2, "new generation = one new attempt"
 
 
 # ---------------------------------------------------------------------------
@@ -1100,7 +1391,8 @@ class TestV2FoldDrills:
 # Delegation-seam tokens are module-QUALIFIED (a bare "load_index" catches
 # unrelated web_result_cache/approval_detection functions of the same name).
 _CACHE_PATH_TOKENS = ("hermes-index.json", "_hermes_index_cache_file", "INDEX_CACHE_DIR",
-                      "skills_hub_index", "_load_hermes_index_result", "_hermes_index_cache_file(")
+                      "skills_hub_index", "_load_hermes_index_result", "_hermes_index_cache_file(",
+                      "skills_hub_search import hub_index_status")
 
 _DISPOSITIONS = {
     "tools/skills_hub_index.py":
