@@ -14,10 +14,11 @@ Semantics (design item-8 build 3, "Honest hub index"):
   ``description`` that MAY be empty, and a unique non-empty string
   ``identifier`` — duplicate names across sources are legitimate).
   Independently of generation-time validity.
-* VALID GENERATION TIME: the upstream ``generated_at`` — ISO-8601 UTC with a
-  literal ``Z`` suffix, second precision, not more than five minutes in the
-  future. Any other shape (offsets, fractional seconds, naive datetimes) is
-  rejected.
+* VALID GENERATION TIME: the upstream ``generated_at`` — second-resolution
+  (optionally fractional) ISO-8601 UTC, either a literal ``Z`` suffix or an
+  explicit ``+00:00`` offset (the live upstream publishes fractional +
+  ``+00:00``), and not more than five minutes in the future. Any other shape
+  (naive datetimes, non-UTC offsets) is rejected.
 * PUBLICATION PREDICATE: a refresh response replaces the cache only if it has
   BOTH a usable payload AND a valid generation time. Everything else is a failed
   refresh; the previous usable cache is preserved untouched. The candidate is
@@ -85,8 +86,15 @@ STATUS_FRESH = "fresh"
 STATUS_STALE = "stale"
 STATUS_UNAVAILABLE = "unavailable"
 
-# mandated timestamp format (both metadata fields): second-precision ISO-8601 UTC
-_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+# mandated timestamp format (both metadata fields): second-resolution
+# (optionally fractional) ISO-8601 UTC
+# ISO-8601 UTC: literal "Z" or explicit "+00:00", with an
+# OPTIONAL fractional-seconds part. Upstream publishes fractional + "+00:00"
+# ("2026-12-15T06:41:06.650495+00:00" — live-observed 2026-12-15); the strict
+# Z-only rule rejected every real generation time, leaving the cache
+# permanently time-invalid. Naive datetimes and non-UTC offsets stay rejected.
+_TIMESTAMP_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -242,11 +250,12 @@ def is_usable_catalog_payload(obj: Any) -> bool:
 
 
 def _parse_timestamp(value: Any) -> Optional[datetime]:
-    """Second-precision ISO-8601 UTC ("...Z") only; None for every other form."""
+    """ISO-8601 UTC — "...Z" or "...+00:00", optional fractional seconds
+    (see _TIMESTAMP_RE); None for every other form."""
     if not isinstance(value, str) or not _TIMESTAMP_RE.fullmatch(value):
         return None
     try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        return datetime.fromisoformat(value).astimezone(UTC)
     except ValueError:  # structurally right, calendar-wrong ("2026-02-30T...")
         return None
 

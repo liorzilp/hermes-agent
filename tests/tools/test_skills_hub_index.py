@@ -214,12 +214,25 @@ class TestUsableCatalogPayload:
 
 
 class TestGenerationTime:
-    def test_second_precision_z_only(self):
+    def test_invalid_timestamp_forms_are_rejected(self):
         good = hub_index.format_utc_timestamp(_NOW)
         assert generation_time(good) is not None
         for bad in (None, 123, "2026-01-01 00:00:00", "2026-01-01T00:00:00",
-                    "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00.5Z",
                     "2026-13-40T00:00:00Z"):
+            assert generation_time(bad) is None, bad
+
+    def test_upstream_real_forms_are_valid(self):
+        """2026-12-15 fold: the live upstream publishes fractional seconds with
+        an explicit +00:00 offset ("2026-12-15T06:41:06.650495+00:00" — the
+        strict Z-only rule rejected every real generation, leaving the cache
+        permanently time-invalid). Both real forms now parse; naive datetimes
+        and non-UTC offsets stay rejected."""
+        assert generation_time("2026-12-15T06:41:06.650495+00:00") is not None
+        assert generation_time("2026-12-15T06:41:06Z") is not None
+        assert generation_time("2026-12-15T06:41:06.5Z") is not None
+        for bad in ("2026-12-15T06:41:06",                # naive
+                    "2026-12-15T08:41:06+02:00",          # non-UTC offset
+                    "2026-12-15 06:41:06.650495+00:00"):   # space separator
             assert generation_time(bad) is None, bad
 
     def test_near_future_within_tolerance_is_valid(self):
@@ -315,11 +328,19 @@ class TestPublisher:
         assert not cache_file.exists(), "a failed refresh publishes nothing"
 
     def test_non_utc_and_unparsable_generation_times_are_rejected(self, monkeypatch, cache_file):
-        for bad in ("2026-01-01T00:00:00+00:00", "Jan 1 2026", "2026-01-01T00:00:00.123Z"):
+        # 2026-12-15 fold: "+00:00" (with or without fractional seconds) is
+        # the live upstream form and is ACCEPTED; naive, non-UTC, and
+        # unparsable forms stay rejected.
+        for bad in ("2026-01-01T00:00:00", "2026-01-01T00:00:00+02:00", "Jan 1 2026"):
             _patch_fetch(monkeypatch, payload=make_payload(generated_at=bad))
             hub_index.clear_load_memo()
             result = load_index(cache_file.with_suffix(f".{abs(hash(bad))}.json"))
             assert result.payload is None and "generation time" in result.reason
+        for good in ("2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00.123Z"):
+            _patch_fetch(monkeypatch, payload=make_payload(generated_at=good))
+            hub_index.clear_load_memo()
+            result = load_index(cache_file.with_suffix(f".{abs(hash(good))}.json"))
+            assert result.payload is not None, good
 
     def test_far_future_generation_time_is_rejected(self, monkeypatch, cache_file):
         ahead = hub_index.format_utc_timestamp(_NOW + timedelta(days=2))
