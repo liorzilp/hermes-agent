@@ -11,6 +11,7 @@ from tools.skills_hub_github import GitHubAuth, GitHubSource, _tap_cache_key, gi
 from tools.skills_hub_models import SkillMeta, _cache_metas, _skill_meta_to_dict
 from tools.skills_hub_official import HermesIndexSource
 from tools.skills_hub_search import _hermes_index_cache_file, parallel_search_sources
+from datetime import UTC
 
 
 @pytest.fixture(params=["index", "github"])
@@ -28,9 +29,24 @@ def catalog(request, monkeypatch):
     wanted = [entry("NVIDIA/skills", "NVIDIA", f"gpu-target-{i}") for i in range(3)]
     auth = GitHubAuth()
     if request.param == "index":
-        path = _hermes_index_cache_file()
+        # Seed a VALID envelope (build-3 contract): a payload the reader judges
+        # usable without a refresh, so this test stays network-free.
+        import time as _time
+        from datetime import datetime, timezone
+
+        from tools.skills_hub_index import (
+            _hermes_index_cache_file as _cache_file, catalog_digest, clear_load_memo,
+            format_utc_timestamp,
+        )
+        skills = [_skill_meta_to_dict(m) for m in others + wanted]
+        envelope = {"version": 1, "skill_count": len(skills), "skills": skills,
+                         "generated_at": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())}
+        envelope["catalog_digest"] = catalog_digest(envelope)
+        envelope["local_refresh_time"] = format_utc_timestamp(datetime.now(UTC))
+        path = _cache_file()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"skills": [_skill_meta_to_dict(m) for m in others + wanted]}), encoding="utf-8")
+        path.write_text(json.dumps(envelope), encoding="utf-8")
+        clear_load_memo()
         source = HermesIndexSource(auth)
     else:
         source = GitHubSource(auth)

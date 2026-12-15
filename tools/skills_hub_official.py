@@ -296,14 +296,23 @@ class HermesIndexSource(SkillSource):
     def __init__(self, auth: GitHubAuth):
         self._index: Optional[dict] = None
         self._loaded = False
+        self._index_load = None  # IndexLoad from tools.skills_hub_index (stamps/failure reason)
         self.auth = auth
         self._github: Optional[GitHubSource] = None  # only needed for fetch
 
     def _ensure_loaded(self) -> dict:
         if not self._loaded:
-            from tools.skills_hub_search import _load_hermes_index
-            self._index, self._loaded = _load_hermes_index(), True
+            from tools.skills_hub_search import _load_hermes_index_result
+            self._index_load = _load_hermes_index_result()
+            self._index, self._loaded = self._index_load.payload, True
         return self._index or {}
+
+    @property
+    def index_load(self):
+        """Reader-row 2/3 (search/resolve provenance): the honest load — payload,
+        generated_at and the stale/failure stamp consumers print."""
+        self._ensure_loaded()
+        return self._index_load
 
     def _skills(self) -> list:
         return self._ensure_loaded().get("skills", [])

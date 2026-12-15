@@ -115,8 +115,13 @@ def manage_catalog(
     if connection_callback is None or not card_surface:
         return tool_error(NOT_HERE)
     if args["action"] == "search":
-        return json.dumps(search(str(args.get("query") or ""), args.get("kind"), installer=installer),
-                          ensure_ascii=False)
+        try:
+            payload = search(str(args.get("query") or ""), args.get("kind"), installer=installer)
+        except HubCatalogUnavailable as exc:
+            # Row 6: tool error with the honest reason — never rows implying an
+            # exhaustive search over an unusable hub catalog.
+            return tool_error(f"hub catalog unavailable: {exc}")
+        return json.dumps(payload, ensure_ascii=False)
     return install(args["items"], session_id=session_id, tool_call_id=tool_call_id,
                    connection_callback=connection_callback, installer=installer)
 
@@ -145,17 +150,38 @@ def install(items: list[dict[str, str]], *, session_id: Optional[str], tool_call
         runner.close()
 
 
+class HubCatalogUnavailable(Exception):
+    """No usable hub catalog payload (consumer-matrix row 6): the tool errors with
+    the honest reason instead of returning rows that imply an exhaustive search."""
+
+
 def search(query: str, kind: Optional[str], *, installer: Any = None) -> dict[str, Any]:
     """Runs on the tool call's thread, in this chat's profile scope, so ``installed`` is this
     chat's profile's."""
     from hermes_constants import get_hermes_home, profile_name_for_home
 
     rows: list[dict[str, Any]] = []
+    hub_stamp: Optional[str] = None
+    hub_error: Optional[str] = None
     if kind in (None, "plugin"):
         rows += _plugin_rows(query)
     if kind in (None, "skill") and query.strip():
-        rows += _skill_rows(query)
-    return {"results": rows, "installed_in": profile_name_for_home(get_hermes_home())}
+        try:
+            skill_rows, hub_stamp = _skill_rows(query)
+            rows += skill_rows  # APPEND: never overwrite the plugin rows
+        except HubCatalogUnavailable as exc:
+            if kind == "skill":
+                raise  # skill-only search: the hub IS the requested work
+            # kind=None: plugins were requested AND returned; the hub half
+            # is reported as failed work, not silently dropped
+            hub_error = f"hub catalog unavailable: {exc}"
+    result: dict[str, Any] = {"results": rows, "installed_in": profile_name_for_home(get_hermes_home())}
+    if hub_stamp is not None:
+        # Row 6: stamped in the tool output (stale catalog disclosed to the agent/user).
+        result["hub_catalog"] = hub_stamp
+    if hub_error is not None:
+        result["hub_catalog_error"] = hub_error
+    return result
 
 
 def _plugin_rows(query: str) -> list[dict[str, Any]]:
@@ -173,13 +199,22 @@ def _plugin_rows(query: str) -> list[dict[str, Any]]:
             for e in filter_entries(load_catalog_live(), query)[:SEARCH_LIMIT]]
 
 
-def _skill_rows(query: str) -> list[dict[str, Any]]:
+def _skill_rows(query: str) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """``(rows, hub_stamp)``; raises HubCatalogUnavailable when the hub catalog is
+    consulted and no usable payload exists. The stamp is None when the router has
+    no index source (plugins-only routers in tests)."""
     from tools.skills_hub import HubLockFile, installed_entry
     from tools.skills_hub_github import GitHubAuth
-    from tools.skills_hub_search import create_source_router, unified_search
+    from tools.skills_hub_search import create_source_router, hub_index_status, unified_search
 
     installed = HubLockFile().by_identifier()
-    return [{"id": r.identifier, "kind": "skill", "display": r.name,
-             "tier": "official" if r.source == "official" else "community", "platforms": [],
-             "installed": installed_entry(installed, r.identifier, r.source) is not None}
-            for r in unified_search(query, create_source_router(GitHubAuth()), limit=SEARCH_LIMIT)]
+    sources = create_source_router(GitHubAuth())
+    results = unified_search(query, sources, limit=SEARCH_LIMIT)
+    status = hub_index_status(sources)
+    if status is not None and status.payload is None:
+        raise HubCatalogUnavailable(status.stamp_line())
+    return [{
+        "id": r.identifier, "kind": "skill", "display": r.name,
+        "tier": "official" if r.source == "official" else "community", "platforms": [],
+        "installed": installed_entry(installed, r.identifier, r.source) is not None}
+        for r in results], status.stamp_line() if status is not None else None

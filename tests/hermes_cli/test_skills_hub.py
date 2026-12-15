@@ -296,6 +296,10 @@ def test_inspect_reuses_one_ssrf_safe_client_for_metadata_and_bundle(monkeypatch
     clients = []
     client_kwargs = []
 
+    import time as _time
+
+    _NOW_Z = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+
     class Response:
         status_code = 200
         text = "ok"
@@ -303,7 +307,8 @@ def test_inspect_reuses_one_ssrf_safe_client_for_metadata_and_bundle(monkeypatch
         headers = {}
 
         def json(self):
-            return {"skills": []}
+            return {"version": 1, "skill_count": 0, "generated_at": _NOW_Z,
+                    "skills": []}
 
     class Client:
         def __enter__(self):
@@ -322,7 +327,7 @@ def test_inspect_reuses_one_ssrf_safe_client_for_metadata_and_bundle(monkeypatch
         def inspect(self, _identifier):
             hub._guarded_http_get("https://example.com/metadata")
             # The Hermes-index fetch must ride the same pool (no cache → real GET).
-            assert search._load_hermes_index() == {"skills": []}
+            assert search._load_hermes_index()["skills"] == []
             return SkillMeta("example", "metadata", "test", "example/id", "community")
 
         def fetch(self, _identifier):

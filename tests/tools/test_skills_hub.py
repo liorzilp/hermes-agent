@@ -17,7 +17,7 @@ from tools.skills_hub_install import (
 from tools.skills_hub_models import SkillBundle, SkillMeta, SkillSource, _parse_frontmatter, _referenced_support_paths
 from tools.skills_hub_official import OptionalSkillSource
 from tools.skills_hub_search import (
-    HERMES_INDEX_TTL, _load_hermes_index, create_source_router, parallel_search_sources, unified_search,
+    _load_hermes_index, create_source_router, parallel_search_sources, unified_search,
 )
 from tools.skills_hub_skillssh import SkillsShSource
 from tools.skills_hub_sources import LobeHubSource, UrlSource, WellKnownSkillSource
@@ -2075,7 +2075,9 @@ class TestLoadHermesIndex:
     attachment decoding) raises DecodingError on payloads this size, which
     used to cascade into a silently-empty Skills Hub. The fetch must therefore
     (a) not ask for Brotli, and (b) survive a DecodingError by retrying
-    uncompressed instead of blanking the hub.
+    uncompressed instead of blanking the hub. (Build 3: the mtime-TTL cache is
+    gone — the fetcher is patched, not the clock; a usable-but-time-invalid
+    cache is SERVED STALE with a stamp, never a failure.)
     """
 
     @staticmethod
@@ -2084,6 +2086,15 @@ class TestLoadHermesIndex:
         cache_file = tmp_path / "hermes-index.json"
         monkeypatch.setattr("tools.skills_hub_search._hermes_index_cache_file", lambda: cache_file)
         return cache_file
+
+    @staticmethod
+    def _valid_payload(skills):
+        import time as _time
+        return {
+            "version": 1, "skill_count": len(skills),
+            "generated_at": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
+            "skills": skills,
+        }
 
     def test_fetch_does_not_request_brotli(self, monkeypatch, tmp_path):
         """The index fetch must not negotiate Brotli (the broken decoder path)."""
@@ -2095,13 +2106,13 @@ class TestLoadHermesIndex:
             captured["headers"] = kwargs.get("headers", {})
             resp = MagicMock()
             resp.status_code = 200
-            resp.json.return_value = {"skills": [{"name": "x"}]}
+            resp.json.return_value = self._valid_payload([{"name": "x", "description": "X"}])
             return resp
 
         monkeypatch.setattr("tools.skills_hub._ssrf_safe_http_get", fake_get)
 
         data = _load_hermes_index()
-        assert data == {"skills": [{"name": "x"}]}
+        assert data["skills"] == [{"name": "x", "description": "X"}]
 
         accept = captured["headers"].get("Accept-Encoding", "")
         assert "br" not in [tok.strip() for tok in accept.split(",")], (
@@ -2111,14 +2122,12 @@ class TestLoadHermesIndex:
     def test_persistent_decoding_error_falls_back_to_stale_cache(
         self, monkeypatch, tmp_path
     ):
-        """If every attempt fails to decode, serve the stale cache rather than None."""
+        """If every attempt fails to decode, serve the usable stale cache."""
         cache_file = self._isolate_cache(monkeypatch, tmp_path)
-        cache_file.write_text(json.dumps({"skills": [{"name": "stale"}]}))
-        # Force the cache to look expired so the network path runs.
-        old = time.time() - (HERMES_INDEX_TTL + 100)
-        import os
-
-        os.utime(cache_file, (old, old))
+        stale_payload = self._valid_payload([{"name": "stale", "description": "Old"},
+                                             {"name": "stale2", "description": "Older"}])
+        stale_payload["generated_at"] = "not-a-timestamp"  # forces refresh-on-use
+        cache_file.write_text(json.dumps(stale_payload))
 
         def fake_get(url, *args, **kwargs):
             raise httpx.DecodingError("brotli boom")
@@ -2126,7 +2135,7 @@ class TestLoadHermesIndex:
         monkeypatch.setattr("tools.skills_hub._ssrf_safe_http_get", fake_get)
 
         data = _load_hermes_index()
-        assert data == {"skills": [{"name": "stale"}]}
+        assert data["skills"] == stale_payload["skills"]
 
 # ---------------------------------------------------------------------------
 # Referenced-path extraction & missing support files (regression: a prose

@@ -352,23 +352,37 @@ def _prompt_for_category(c: Console, existing: list[str]) -> str:
 # --- search / browse / inspect ---
 
 def do_search(query: str, source: str = "all", limit: int = 10, console: Optional[Console] = None,
-              as_json: bool = False) -> None:
-    """Search registries -> Rich table, or a clean JSON array (``as_json``) for scripting."""
-    from tools.skills_hub_search import unified_search
+              as_json: bool = False) -> Optional[bool]:
+    """Search registries -> Rich table, or a clean JSON array (``as_json``) for scripting.
+
+    Returns False when the hub catalog is unavailable (a hub-dependent search
+    fails explicitly rather than implying an empty registry)."""
+    from tools.skills_hub_search import hub_index_status, unified_search
     c = console or _console
     sources = _sources()
+    status = hub_index_status(sources, source)
     if as_json:
         results = unified_search(query, sources, source_filter=source, limit=limit)
+        if status is not None and status.payload is None:
+            print(status.stamp_line(), file=sys.stderr)
+            return False
         print(json.dumps([_row(r, "name", "identifier", "source", "trust_level", "description")
                           for r in results], indent=2))
-        return
+        return None
 
     c.print(f"\n[bold]Searching for:[/] {query}")
-    with c.status("[bold]Searching registries..."):
+    with c.status("[bold]Searching registries...[/]"):
         results = unified_search(query, sources, source_filter=source, limit=limit)
+    if status is not None:
+        if status.payload is None:
+            # Explicit failure: the hub catalog is half of an honest search; never
+            # print a results table that implies a count while it is unavailable.
+            _print_error(c, status.stamp_line())
+            return False
+        c.print(f"[{'yellow' if status.status != 'fresh' else 'dim'}]{status.stamp_line()}[/]")
     if not results:
         c.print("[dim]No skills found matching your query.[/]\n")
-        return
+        return None
 
     table = _table(("Name", {"style": "bold cyan"}), ("Description", {"max_width": 60}), "Source",
                    "Trust", _ident_col("dim"), title=f"Skills Hub — {len(results)} result(s)")
@@ -756,7 +770,8 @@ def _upstream_repo(bundle) -> Optional[str]:
     return (getattr(bundle, "metadata", None) or {}).get("upstream_repo") if bundle.source == "official" else None
 
 
-def _confirm_install(c: Console, bundle, category: str, official: bool) -> bool:
+def _confirm_install(c: Console, bundle, category: str, official: bool,
+                     hub_stamp: str = "") -> bool:
     """Source-appropriate disclaimer panel + `Install '<name>'?` prompt."""
     files_at = f"Files will be at: [cyan]{display_hermes_home()}/skills/{category + '/' if category else ''}{bundle.name}/[/]"
     upstream_repo = _upstream_repo(bundle) if official else None
@@ -765,6 +780,10 @@ def _confirm_install(c: Console, bundle, category: str, official: bool) -> bool:
     body = body.replace("{repo}", str(upstream_repo or ""))
     c.print()
     c.print(Panel(body + files_at, title=title, border_style=style))
+    # Row 3: the resolution rode the hub catalog — the confirm prompt shows its generation
+    # (serving-stale status included) so the user consents knowing what they resolved against.
+    if hub_stamp:
+        c.print(f"[dim]{hub_stamp}[/]")
     return _confirm_or_cancel(c, f"[bold]Install '{bundle.name}'?[/]",
                               cancel="[dim]Installation cancelled.[/]\n")
 
@@ -908,12 +927,37 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
     if sources is None:
         attempt["failure_class"] = "not_found"
         return None, "failed", False
+    # Consumer-matrix row 3: provenance + honesty stamp from the hub catalog. A
+    # SHORT NAME resolves THROUGH the catalog, so an unusable one is an explicit
+    # failure (not a silent "no match"); a stale catalog may still resolve —
+    # stamped. Slashed identifiers and URLs resolve against an adapter directly.
+    from tools.skills_hub_search import hub_index_status as _hub_index_status
+    hub_status = _hub_index_status(sources)
+    # Row 3 (folded): the explicit hub-catalog failure fires only AFTER the
+    # other sources had their chance — a SHORT NAME may resolve via clawhub/
+    # skills.sh/lobehub even with no usable index, so an offline-but-
+    # alternatively-resolvable install must not regress. The gate catches the
+    # case that truly NEEDS the catalog: short name, other sources silent.
+    hub_unavailable_short = (hub_status is not None and hub_status.payload is None
+                             and "/" not in identifier
+                             and not identifier.startswith(("http://", "https://")))
+    if hub_status is not None and ("/" not in identifier
+                                    and not identifier.startswith(("http://", "https://"))):
+        # F10: the generation stamp matters when the install resolves through
+        # the catalog; owner/repo and URL installs resolve elsewhere (quieter).
+        c.print(f"[{'yellow' if hub_status.status != 'fresh' else 'dim'}]Pre-install summary: {hub_status.stamp_line()}[/]")
     # One pooled guarded client for the whole resolve + fetch fan-out (tree, SKILL.md, N support files).
     with skills_hub_http_session():
         identifier = _full_identifier(identifier, sources, c, attempt)
         if not identifier:
             # Search fans out to every adapter and swallows their errors: a name that resolved to
             # nothing while GitHub was refusing us is the refusal, not a missing skill.
+            if hub_unavailable_short and attempt.get("failure_class") != "ambiguous":
+                # F7 folded: an AMBIGUOUS short name keeps its own diagnosis —
+                # the gate explains only a plain not-found.
+                _print_error(c, hub_status.stamp_line())
+                attempt["failure_class"] = "hub_unavailable"
+                return None, "failed", False
             if _hub_rate_limited(sources):
                 attempt["failure_class"] = "rate_limited"
             elif _hub_rejected_credentials(sources):
@@ -978,7 +1022,9 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
             c.print(Panel("\n".join(metadata_lines), title="Upstream Metadata", border_style="blue"))
 
         # skip_confirm bypasses the prompt (TUI mode, where input() hangs).
-        if not force and not skip_confirm and not _confirm_install(c, bundle, category, official):
+        if not force and not skip_confirm and not _confirm_install(
+                c, bundle, category, official,
+                hub_stamp=hub_status.stamp_line() if hub_status is not None else ""):
             return bundle, None, None
 
         try:
@@ -1030,9 +1076,13 @@ def _print_tier1_advisory(skill_dir, console) -> None:
 # --- list / check / update / audit ---
 
 def do_list(source_filter: str = "all", enabled_only: bool = False,
-            console: Optional[Console] = None) -> None:
+            console: Optional[Console] = None) -> Optional[bool]:
     """List installed skills (hub / builtin / local). Enabled state comes from the active
-    profile's config — ``-p`` swaps HERMES_HOME at process start, so no profile flag here."""
+    profile's config — ``-p`` swaps HERMES_HOME at process start, so no profile flag here.
+
+    ``--source hub`` additionally reports the hub CATALOG's standing (count vs the
+    installed set, stamped with its generation); with no usable catalog it fails
+    explicitly (returns False → non-zero exit) instead of implying counts."""
     from tools.skills_hub import HubLockFile, ensure_hub_dirs
     from tools.skills_sync import _read_manifest
     from tools.skills_tool import _skill_catalog
@@ -1046,6 +1096,16 @@ def do_list(source_filter: str = "all", enabled_only: bool = False,
     all_skills = [{**s, "name": s["load_name"]} for s in _skill_catalog(skip_disabled=True) if s["load_name"]]
     root_labels = {TIER_PROJECT: "project", TIER_LOCAL: "local", TIER_OVERLAY: "overlay", TIER_CREATE_DIR: "create_dir", TIER_EXTERNAL: "external"}
     disabled_names = get_disabled_skill_names()
+
+    if source_filter == "hub":
+        # Consumer-matrix row 2: "hub catalog (N)" vs "installed (M)" — labels differ
+        # by source; a stale catalog is stamped, a missing one is an explicit failure.
+        from tools.skills_hub_index import load_index
+        status = load_index()
+        if status.payload is None:
+            _print_error(c, status.stamp_line())
+            return False
+        c.print(f"[dim]hub catalog ({status.skill_count}) — {status.stamp_line()}[/]")
 
     table = _table(("Name", {"style": "bold cyan"}), "Category", "Source", "Trust", "Status",
                    title="Installed Skills" + (" (enabled only)" if enabled_only else ""))
@@ -1079,6 +1139,49 @@ def do_list(source_filter: str = "all", enabled_only: bool = False,
             else f"{enabled_count} enabled, {disabled_count} disabled")
     c.print(f"[dim]{counts['hub']} hub-installed, {counts['builtin']} builtin, "
             f"{counts['local']} local — {tail}[/]\n")
+
+
+def do_sync(console: Optional[Console] = None, quiet: bool = False) -> Optional[bool]:
+    """`hermes skills sync` — a MIXED command: the local bundled-skills sync runs and
+    completes, and the read-only hub-catalog comparison for hub-installed skills is
+    reported with its generation stamp. When no usable catalog exists the hub half is
+    explicitly reported as skipped and the FINAL exit status is non-zero (the skipped
+    hub half is a failure of the requested work, never a silent success)."""
+    from tools.skills_sync import sync_skills_with_hub
+    c = console or _console
+    if not quiet:
+        c.print("[bold]Syncing bundled skills into your skills directory...[/]")
+    result = sync_skills_with_hub(quiet=quiet)
+    local, hub = result["local"], result["hub"]
+    if not quiet:
+        parts = [f"{len(local['copied'])} new", f"{len(local['updated'])} updated",
+                 f"{local['skipped']} unchanged"]
+        if names := local["user_modified"]:
+            shown = ", ".join(names[:5]) + (f", +{len(names) - 5} more" if len(names) > 5 else "")
+            parts.append(f"{len(names)} user-modified (kept): {shown}")
+        if local["cleaned"]:
+            parts.append(f"{len(local['cleaned'])} cleaned from manifest")
+        c.print(f"[bold green]Local sync complete:[/] {', '.join(parts)}. "
+                f"{local['total_bundled']} total bundled.")
+    if local.get("manifest_write_failed"):
+        # surfaced, never silent (bookkeeping failure: skill files are on disk)
+        c.print("[yellow]manifest bookkeeping failed: the sync manifest was not "
+                "persisted; next sync will re-baseline unchanged skills.[/]")
+    if not hub["ok"]:
+        c.print(f"[yellow]hub catalog half skipped: {hub['message']}[/]\n")
+        return False
+    status = hub["status"]
+    c.print(f"[dim]hub catalog: {len(hub['rows'])} hub-installed skill(s) compared — "
+            f"{status.stamp_line()}[/]")
+    for row in hub["rows"]:
+        if row["status"] == "in_catalog":
+            marker = "✓" if row["identifier_matches"] else "≈"
+            note = "listed" if row["identifier_matches"] else "listed under a different identifier"
+            c.print(f"  {marker} {row['name']} ({note})")
+        else:
+            c.print(f"  ? {row['name']} (not in the current hub catalog)")
+    c.print()
+    return None
 
 
 def do_check(name: Optional[str] = None, console: Optional[Console] = None) -> None:
@@ -1631,6 +1734,7 @@ _CLI_ACTIONS = {
     "list": lambda a: do_list(source_filter=a.source,
                               enabled_only=getattr(a, "enabled_only", False)),
     "check": lambda a: do_check(name=getattr(a, "name", None)),
+    "sync": lambda a: do_sync(quiet=getattr(a, "quiet", False)),
     "update": lambda a: do_update(name=getattr(a, "name", None), force=getattr(a, "force", False)),
     "audit": lambda a: do_audit(name=getattr(a, "name", None), deep=getattr(a, "deep", False)),
     "uninstall": lambda a: do_uninstall(a.name, skip_confirm=getattr(a, "yes", False)),

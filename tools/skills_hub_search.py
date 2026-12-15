@@ -24,61 +24,50 @@ from tools.skills_hub_sources import BrowseShSource, LobeHubSource, UrlSource, W
 # Log-record parity with the origin module.
 logger = logging.getLogger("tools.skills_hub")
 
-HERMES_INDEX_URL = "https://hermes-agent.nousresearch.com/docs/api/skills-index.json"
-HERMES_INDEX_TTL = 6 * 3600  # 6 hours
-
-
 def _hermes_index_cache_file() -> Path:
-    from tools.skills_hub import _index_cache_dir
-    return _index_cache_dir() / "hermes-index.json"
+    # single path owner: tools.skills_hub_index owns the cache-path construction
+    from tools.skills_hub_index import _hermes_index_cache_file as _owned
+    return _owned()
 
 
 def _load_hermes_index() -> Optional[dict]:
-    """Fetch the centralized skills index (docs site, rebuilt daily), cached
-    locally for HERMES_INDEX_TTL; on any failure serve the stale cache.
+    """Usable Hermes index payload (served stale when the cache carries one), or
+    None when no usable catalog payload exists and the refresh failed. The full
+    reader semantics (stamps, envelope state, bounded refresh-on-use) live in
+    :func:`_load_hermes_index_result` / :mod:`tools.skills_hub_index`.
 
-    Brotli is deliberately NOT negotiated: the index is tens of MB and httpx's
-    streaming Brotli decoder (brotlicffi, pinned for Discord attachments) raises
-    DecodingError on payloads this size — which surfaced as a silently empty
-    Skills Hub. gzip/deflate first; the identity retry covers proxies that
-    ignore the header and return Brotli anyway.
+    The upstream fetch negotiates gzip/deflate then identity; Brotli is
+    deliberately NOT negotiated (see tools.skills_hub_index._fetch_index_payload).
     """
-    from tools.skills_hub import _read_json_if_fresh
-    cache_file = _hermes_index_cache_file()
-    cached = _read_json_if_fresh(cache_file, HERMES_INDEX_TTL)
-    if cached is not None:
-        return cached
-    data = None
-    for accept_encoding in ("gzip, deflate", "identity"):
+    from tools.skills_hub_index import load_index
+    return load_index(_hermes_index_cache_file()).payload
+
+
+def _load_hermes_index_result():
+    """:meth:`tools.skills_hub_index.IndexLoad` for consumers that must print the
+    honesty stamp / explicit failure instead of just consuming rows."""
+    from tools.skills_hub_index import load_index
+    return load_index(_hermes_index_cache_file())
+
+
+def hub_index_status(sources, source_filter: str = "all"):
+    """The router's ``hermes-index`` source load (IndexLoad), or None when the
+    router has no index source or a filter that never consults it (providers
+    read like "all"; the index only answers "all"/provider/"hermes-index").
+    Consumers print stamps/labels from THIS return value — CLI/web modules stay
+    readers-via-helper, never cache openers."""
+    from tools.skills_hub_github import _provider_filter_of
+    effective = "all" if _provider_filter_of(source_filter) else source_filter
+    if effective not in ("all", "hermes-index"):
+        return None
+    for src in sources or []:
         try:
-            resp = hub()._skills_hub_http_get(
-                HERMES_INDEX_URL, timeout=15,
-                headers={"Accept-Encoding": accept_encoding},
-            )
-            if resp.status_code != 200:
-                logger.debug("Hermes index fetch returned %d", resp.status_code)
-                return _load_stale_index_cache()
-            data = resp.json()
-            break
-        except httpx.DecodingError as e:
-            logger.debug("Hermes index decode failed (Accept-Encoding=%s): %s", accept_encoding, e)
-        except (httpx.HTTPError, json.JSONDecodeError) as e:
-            logger.debug("Hermes index fetch failed: %s", e)
-            return _load_stale_index_cache()
-    if not isinstance(data, dict) or "skills" not in data:
-        return _load_stale_index_cache()
-    try:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps(data), encoding="utf-8")
-    except OSError:
-        pass
-    return data
-
-
-def _load_stale_index_cache() -> Optional[dict]:
-    """Fall back to the cache regardless of age when the network fetch fails."""
-    from tools.skills_hub import _read_json_if_fresh
-    return _read_json_if_fresh(_hermes_index_cache_file(), float("inf"))
+            if src.source_id() != "hermes-index":
+                continue
+        except Exception:
+            continue
+        return getattr(src, "index_load", None)
+    return None
 
 
 # External API sources the centralized index already covers; skipped when the

@@ -49,6 +49,35 @@ def _hub_sources(profile: Optional[str]):
         return create_source_router()
 
 
+def _hub_catalog_info_soft(profile: Optional[str]) -> dict:
+    """Non-raising provenance block: the honest error rides on the payload
+    (``hub_catalog_error``) instead of failing a route whose core work has
+    no hub-cache dependency (5d official scan; 5c per-source updates)."""
+    from tools.skills_hub_index import load_index
+
+    with _config_profile_scope(profile):
+        status = load_index()
+    if status.payload is None:
+        return {"hub_catalog_error": status.stamp_line()}
+    return {"source": "hub-catalog", "generated_at": status.generated_at,
+            "hub_stamp": status.stamp_line()}
+
+
+def _hub_catalog_info_from_sources(sources, source_filter: str = "all") -> Optional[dict]:
+    """Same provenance block, taken from a router that was already built (rows 5e's
+    search/sources); None when the router carries no index source or the filter
+    never consults one (fakes in tests simply get no block)."""
+    from tools.skills_hub_search import hub_index_status
+
+    status = hub_index_status(sources, source_filter)
+    if status is None:
+        return None
+    if status.payload is None:
+        raise HTTPException(status_code=502, detail=status.stamp_line())
+    return {"source": "hub-catalog", "generated_at": status.generated_at,
+            "hub_stamp": status.stamp_line()}
+
+
 def _resolve_hub_skill(ident: str, profile: Optional[str]):
     """``(meta, bundle, source)`` for a hub identifier, resolved under ``profile``'s scope."""
     from hermes_cli.skills_hub import _resolve_source_meta_and_bundle
@@ -97,10 +126,19 @@ def _clear_skills_prompt_cache() -> None:
 async def install_skill_hub(body: SkillInstallRequest, profile: Optional[str] = None):
     identifier = require(body.identifier, "identifier is required")
     target_profile = body.profile or profile
-    return spawn_profile_action(
-        target_profile, ["skills", "install", identifier, "--yes"],
-        _hub_action_name("install", identifier, target_profile), log_msg="Failed to spawn skills install",
-        prefix="Failed to install skill")
+    # Row 5a: hub-catalog provenance (source + generated_at) on the spawn payload,
+    # SOFT (F4 folded): the spawned CLI is the single executor of row 3's rules —
+    # bundled restores and alternate-source resolves legitimately succeed with no
+    # catalog, and a genuine catalog failure surfaces as its non-zero exit.
+    # _identifier_needs_hub_catalog stays for the CLI-side scoping story only.
+    hub_info = await asyncio.to_thread(_hub_catalog_info_soft, target_profile)
+    return {
+        **spawn_profile_action(
+            target_profile, ["skills", "install", identifier, "--yes"],
+            _hub_action_name("install", identifier, target_profile), log_msg="Failed to spawn skills install",
+            prefix="Failed to install skill"),
+        **hub_info,
+    }
 
 
 @hub_router.post("/api/skills/hub/uninstall")
@@ -116,9 +154,18 @@ async def uninstall_skill_hub(body: SkillUninstallRequest, profile: Optional[str
 @hub_router.post("/api/skills/hub/update")
 async def update_skills_hub(
     body: Optional[SkillsUpdateRequest] = None, profile: Optional[str] = None):
-    return spawn_profile_action(
-        (body.profile if body else None) or profile, ["skills", "update"], "skills-update",
-        log_msg="Failed to spawn skills update", prefix="Failed to update skills")
+    target = (body.profile if body else None) or profile
+    # Row 5c: same labels as install — stamped when usable. Updates resolve
+    # per-skill from recorded sources; with no usable catalog the comparison
+    # half degrades honestly (hub_catalog_error on the payload) instead of
+    # refusing work that never touches the catalog (N5).
+    hub_info = await asyncio.to_thread(_hub_catalog_info_soft, target)
+    return {
+        **spawn_profile_action(
+            target, ["skills", "update"], "skills-update",
+            log_msg="Failed to spawn skills update", prefix="Failed to update skills"),
+        **hub_info,
+    }
 
 
 @hub_router.get("/api/skills/hub/updates")
@@ -135,7 +182,10 @@ async def list_skill_hub_updates(profile: Optional[str] = None):
             for row in rows if row.get("status") == "update_available"]}
 
     with http_failure("skills hub update check failed", 502, "Update check failed"):
-        return await scoped_to_thread(profile, _run)
+        # F1 folded: SOFT provenance (the update check reads recorded sources and
+        # never needs the catalog — N5 semantics) AND off the event loop (B4).
+        return {**await scoped_to_thread(profile, _run),
+                **await asyncio.to_thread(_hub_catalog_info_soft, profile)}
 
 
 @hub_router.get("/api/skills/hub/official")
@@ -156,7 +206,10 @@ async def list_official_skills(profile: Optional[str] = None):
             payload["category"] = rel.split("/", 1)[0] if "/" in rel else "general"
             payload["installed"] = ident in installed
             out.append(payload)
-        return {"skills": out}
+        # Row 5d (GET /skills hub half): the hub-catalog block rides along when
+        # usable; the official catalog itself is a LOCAL scan with NO
+        # hub-cache dependency — a missing catalog must never 502 this route.
+        return {"skills": out, **_hub_catalog_info_soft(profile)}
 
     with http_failure("official skills catalog listing failed", 502, "Official catalog failed"):
         return await asyncio.to_thread(_run)
@@ -192,9 +245,12 @@ async def list_skills_hub_sources(profile: Optional[str] = None):
         # Which sources are worth searching individually (see _API_SOURCE_IDS).
         for entry in out:
             entry["searchable"] = not (index_available and entry["id"] in _API_SOURCE_IDS)
+        # Row 5e: hub-catalog block (stamped, or HTTP error with the reason); absent
+        # for test routers that carry no index source.
+        hub_info = _hub_catalog_info_from_sources(sources) or {}
         return {
             "sources": out, "index_available": index_available, "featured": featured,
-            "installed": _installed_hub_identifiers(profile)}
+            "installed": _installed_hub_identifiers(profile), **hub_info}
 
     with http_failure("skills hub sources listing failed", 502, "Hub sources failed"):
         return await asyncio.to_thread(_run)
@@ -225,9 +281,12 @@ async def search_skills_hub(
                 seen[r.identifier] = r
         deduped = list(seen.values())[:capped]
 
+        # Row 5e: hub-catalog block when the index was consulted (stamped, or HTTP
+        # error with the reason); nothing added for source-filtered searches.
+        hub_info = _hub_catalog_info_from_sources(sources, source or "all") or {}
         return {
             "results": [_skill_meta_to_payload(m) for m in deduped], "source_counts": source_counts,
-            "timed_out": timed_out, "installed": _installed_hub_identifiers(profile)}
+            "timed_out": timed_out, "installed": _installed_hub_identifiers(profile), **hub_info}
 
     with http_failure("skills hub search failed", 502, "Hub search failed"):
         return await asyncio.to_thread(_run)

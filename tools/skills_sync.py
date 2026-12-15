@@ -158,15 +158,19 @@ def _read_suppressed_names() -> set:
         return names
 
 
-def _write_manifest(entries: dict[str, str]):
-    """Atomic v2 write, preserving an existing file's mode/owner (not mkstemp's 0600)."""
+def _write_manifest(entries: dict[str, str]) -> bool:
+    """Atomic v2 write, preserving an existing file's mode/owner (not mkstemp's
+    0600). Returns False (and logs at WARNING) when the manifest could not be
+    persisted — the caller surfaces it; bookkeeping failures are never silent."""
     from hermes_constants import mkdir_under_hermes_home
     mkdir_under_hermes_home(_manifest_file().parent)
     try:
         data = "".join(f"{n}:{h}\n" for n, h in sorted(entries.items()))
         atomic_write_text(_manifest_file(), data, tmp_prefix=".bundled_manifest_", preserve_mode=True)
+        return True
     except Exception as e:
-        logger.debug("Failed to write skills manifest %s: %s", _manifest_file(), e, exc_info=True)
+        logger.warning("Failed to write skills manifest %s: %s", _manifest_file(), e, exc_info=True)
+        return False
 
 
 def _discover_bundled_skills(bundled_dir: Path) -> list[tuple[str, Path]]:
@@ -449,14 +453,59 @@ def sync_skills(quiet: bool = False) -> dict:
     _seed_category_descriptions(
         bundled_dir,
         {_compute_relative_dest(src, bundled_dir).parent for _, src in bundled_skills} if essential_only else None)
-    _write_manifest(st.manifest)
+    manifest_written = _write_manifest(st.manifest)
     return {
         "copied": st.copied, "updated": st.updated, "skipped": st.skipped, "user_modified": st.user_modified,
         "cleaned": cleaned, "suppressed": st.suppressed, "relocated": st.relocated,
         "total_bundled": len(bundled_skills),
+        # a failed bookkeeping write is surfaced, never a silent success
+        "manifest_write_failed": not manifest_written,
         "optional_provenance_backfilled": _backfill_optional_provenance(quiet=quiet),
         "shadowed_by_external": st.shadowed_by_external,
         "skipped_opt_out": essential_only}  # lets callers report "opted out", not a normal sync
+
+
+def hub_catalog_comparison() -> dict:
+    """READ-ONLY comparison of hub-installed skills against the hub catalog (design
+    item-8 row 4). Uses hub provenance (the .hub lock), never the network beyond the
+    cache's own bounded refresh. Returns ``{"ok", "status" (IndexLoad), "rows",
+    "message"}``; ``ok`` is False exactly when no usable catalog payload exists —
+    callers report the hub half as SKIPPED and must exit non-zero (mixed command)."""
+    from tools.skills_hub import HubLockFile
+    from tools.skills_hub_index import load_index
+
+    status = load_index()
+    rows: list[dict] = []
+    if status.payload is not None:
+        catalog: dict[str, dict] = {}
+        for entry in status.payload.get("skills") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                catalog[entry["name"]] = entry
+        for installed in HubLockFile().list_installed():
+            name = installed.get("name", "")
+            listed = catalog.get(name)
+            rows.append({
+                "name": name,
+                "status": "in_catalog" if listed else "not_in_catalog",
+                "identifier_matches": bool(listed) and listed.get("identifier") == installed.get("identifier"),
+            })
+    return {
+        "ok": status.payload is not None,
+        "status": status,
+        "rows": rows,
+        "message": "" if status.payload is not None else (
+            status.stamp_line() or "hub catalog unavailable"),
+    }
+
+
+def sync_skills_with_hub(quiet: bool = False) -> dict:
+    """`hermes skills sync` engine — the MIXED command (design item-8 row 4): the
+    local bundled-skills sync runs and completes regardless of the hub's fate; the
+    hub-catalog comparison half is reported (stamped) or explicitly skipped. The
+    caller decides the exit status from ``result["hub"]["ok"]`` (non-zero on skip)."""
+    local = sync_skills(quiet=quiet)
+    hub = hub_catalog_comparison()
+    return {"local": local, "hub": hub}
 
 
 def _rmtree_writable(path: Path) -> None:

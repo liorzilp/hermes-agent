@@ -76,6 +76,15 @@ def build_skills_parser(subparsers, *, cmd_skills: Callable) -> None:
         "check", help="Check installed hub skills for updates")
     skills_check.add_argument("name", nargs="?", help="Specific skill to check (default: all)")
 
+    skills_sync = skills_subparsers.add_parser(
+        "sync", help="Sync bundled skills and compare hub-installed skills with the hub catalog",
+        description="Local half: seed/update bundled skills into ~/.hermes/skills/ (same engine "
+            "as `hermes update`). Hub half: a read-only comparison of hub-installed skills "
+            "against the cached hub catalog, stamped with its generation. When no usable "
+            "catalog exists the local work still completes, the hub half is reported as "
+            "skipped, and the command exits non-zero.")
+    _flag(skills_sync, "--quiet", help="Suppress the per-skill sync report lines")
+
     skills_update = skills_subparsers.add_parser("update", help="Update installed hub skills")
     skills_update.add_argument(
         "name", nargs="?", help="Specific skill to update (default: all outdated skills)")

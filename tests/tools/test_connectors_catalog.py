@@ -341,4 +341,6 @@ def test_search_rows_mark_an_installed_clawhub_hit_but_not_another_sources_bare_
     monkeypatch.setattr("tools.skills_hub_search.create_source_router", lambda auth: [])
     monkeypatch.setattr("tools.skills_hub_search.unified_search", lambda query, sources, limit: hits)
 
-    assert [row["installed"] for row in _skill_rows("agent git oracle")] == [True, False]
+    rows, hub_stamp = _skill_rows("agent git oracle")
+    assert [row["installed"] for row in rows] == [True, False]
+    assert hub_stamp is None  # empty router: no hub-index source consulted

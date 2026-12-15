@@ -11,6 +11,7 @@ import pytest
 import hermes_cli.config as _cfg_mod
 import hermes_cli.web_server_files as _web_server_files
 import hermes_cli.web_server_gateway as _web_server_gateway
+from datetime import UTC
 
 
 def _client():
@@ -23,6 +24,28 @@ def _client():
     client = TestClient(app)
     client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
     return client, _SESSION_HEADER_NAME
+
+
+def _seed_hub_index() -> None:
+    """Write a valid hub-index envelope into the ACTIVE home (build-3 hub routes
+    carry catalog provenance and 502 without a usable catalog)."""
+    import json
+    import time
+    from datetime import datetime, timezone
+
+    from tools.skills_hub_index import (
+        _hermes_index_cache_file, catalog_digest, clear_load_memo, format_utc_timestamp,
+    )
+
+    payload = {"version": 1, "skill_count": 0, "skills": [],
+               "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    envelope = dict(payload)
+    envelope["catalog_digest"] = catalog_digest(envelope)
+    envelope["local_refresh_time"] = format_utc_timestamp(datetime.now(UTC))
+    path = _hermes_index_cache_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+    clear_load_memo()
 
 
 class TestMcpEndpoints:
@@ -669,6 +692,7 @@ class TestOfficialSkillsCatalogEndpoint:
     def test_lists_full_catalog_with_installed_flags(self, monkeypatch):
         # Serve the catalog from OptionalSkillSource.list_local() (no network),
         # with the per-profile installed map marking already-installed rows.
+        _seed_hub_index()  # row 5d: the payload carries hub-catalog provenance
         metas = [
             _FakeMeta("official/gifs/gif-search", "builtin", "official"),
             _FakeMeta("official/creative/ascii-art", "builtin", "official"),
@@ -1314,7 +1338,10 @@ class TestSkillHubUpdatesEndpoint:
             {"name": "gone", "identifier": "x/gone", "source": "github", "status": "orphaned"},
         ]
         monkeypatch.setattr("tools.skills_hub_install.check_for_skill_updates", lambda **_: rows)
+        _seed_hub_index()  # row 5c: the payload carries hub-catalog provenance
         r = self.client.get("/api/skills/hub/updates")
         assert r.status_code == 200
-        assert r.json() == {"updates": [
-            {"name": "gif-search", "identifier": "official/gifs/gif-search", "source": "official"}]}
+        body = r.json()
+        assert body["updates"] == [
+            {"name": "gif-search", "identifier": "official/gifs/gif-search", "source": "official"}]
+        assert body["source"] == "hub-catalog" and body["generated_at"]

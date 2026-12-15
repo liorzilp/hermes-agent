@@ -14,6 +14,7 @@ import pytest
 import hermes_yaml as yaml
 import hermes_cli.web_server_gateway as _web_server_gateway
 import hermes_cli.web_server_profiles as _web_server_profiles
+from datetime import UTC
 
 
 def _write_skill(skills_dir, name, description="test skill"):
@@ -23,6 +24,26 @@ def _write_skill(skills_dir, name, description="test skill"):
         f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n",
         encoding="utf-8",
     )
+
+
+def _seed_hub_index(home) -> None:
+    """Write a valid hub-index envelope into ``home`` (build-3 routes gate on a
+    usable catalog)."""
+    import json
+    import time
+    from datetime import datetime, timezone
+
+    from tools.skills_hub_index import catalog_digest, clear_load_memo, format_utc_timestamp
+
+    payload = {"version": 1, "skill_count": 0, "skills": [],
+               "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    envelope = dict(payload)
+    envelope["catalog_digest"] = catalog_digest(envelope)
+    envelope["local_refresh_time"] = format_utc_timestamp(datetime.now(UTC))
+    path = home / "skills" / ".hub" / "index-cache" / "hermes-index.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+    clear_load_memo()
 
 
 @pytest.fixture
@@ -217,6 +238,7 @@ class TestProfileScopedHubActions:
         import-time SKILLS_DIR binding."""
         from hermes_cli import web_server
 
+        _seed_hub_index(isolated_profiles["worker_alpha"])
         calls = []
 
         class _FakeProc:
@@ -265,6 +287,8 @@ class TestProfileScopedHubActions:
 
         # Ambient home of a dashboard serving under the named profile.
         monkeypatch.setenv("HERMES_HOME", str(isolated_profiles["worker_alpha"]))
+        _seed_hub_index(isolated_profiles["worker_alpha"])
+        _seed_hub_index(isolated_profiles["default"])
         monkeypatch.setattr(_web_server_gateway, "_spawn_hermes_action", _fake_spawn)
         resp = client.post(
             "/api/skills/hub/install",
