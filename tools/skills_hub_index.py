@@ -10,8 +10,10 @@ Semantics (design item-8 build 3, "Honest hub index"):
   but is never consulted for this file.
 * USABLE CATALOG PAYLOAD (:func:`is_usable_catalog_payload`): JSON-parseable and
   schema-valid — top-level ``version`` (int), ``skill_count`` (int == len(skills)),
-  ``skills`` (list; every record has a unique string ``name`` and a non-empty
-  string ``description``). Independently of generation-time validity.
+  ``skills`` (list; every record has a non-empty string ``name``, a string
+  ``description`` that MAY be empty, and a unique non-empty string
+  ``identifier`` — duplicate names across sources are legitimate).
+  Independently of generation-time validity.
 * VALID GENERATION TIME: the upstream ``generated_at`` — ISO-8601 UTC with a
   literal ``Z`` suffix, second precision, not more than five minutes in the
   future. Any other shape (offsets, fractional seconds, naive datetimes) is
@@ -204,9 +206,14 @@ def is_usable_catalog_payload(obj: Any) -> bool:
     """USABLE CATALOG PAYLOAD: schema-valid, independent of generation-time validity.
 
     Top-level ``version`` (int), ``skill_count`` (int == len(skills)) and
-    ``skills`` (list) are required; every record requires a unique string
-    ``name`` and a non-empty string ``description`` (other fields are free).
-    Duplicate names make the payload unusable."""
+    ``skills`` (list) are required; every record requires a non-empty string
+    ``name``, a string ``description`` (MAY be empty — upstream publishes
+    ~25 such records), and a unique non-empty string ``identifier`` — the
+    identity key every payload has carried per-record-distinct since the
+    first cache generation. Duplicate NAMES are legitimate (the same name
+    published from different sources; the live upstream index carries
+    thousands, and the long-served 2026-10-14 cache carried 5,629); duplicate
+    or missing IDENTIFIERS make the payload unusable."""
     if not isinstance(obj, dict):
         return False
     version, count, skills = obj.get("version"), obj.get("skill_count"), obj.get("skills")
@@ -217,16 +224,20 @@ def is_usable_catalog_payload(obj: Any) -> bool:
         return False
     if not isinstance(skills, list) or count != len(skills):
         return False
-    names: set[str] = set()
+    identifiers: set[str] = set()
     for record in skills:
         if not isinstance(record, dict):
             return False
-        name, description = record.get("name"), record.get("description")
-        if not isinstance(name, str) or not name or name in names:
+        name = record.get("name")
+        if not isinstance(name, str) or not name:
             return False
-        if not isinstance(description, str) or not description:
+        description = record.get("description")
+        if not isinstance(description, str):
             return False
-        names.add(name)
+        identifier = record.get("identifier")
+        if not isinstance(identifier, str) or not identifier or identifier in identifiers:
+            return False
+        identifiers.add(identifier)
     return True
 
 

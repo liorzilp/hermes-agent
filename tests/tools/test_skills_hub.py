@@ -2090,10 +2090,17 @@ class TestLoadHermesIndex:
     @staticmethod
     def _valid_payload(skills):
         import time as _time
+        # 2026-12-15 validator contract: every record needs a unique
+        # non-empty identifier (name uniqueness was superseded — the same
+        # name from different sources is legitimate upstream reality).
+        records = [
+            {**s, "identifier": s.get("identifier") or f"test/{s.get('name', 'skill')}-{i}"}
+            for i, s in enumerate(skills)
+        ]
         return {
-            "version": 1, "skill_count": len(skills),
+            "version": 1, "skill_count": len(records),
             "generated_at": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
-            "skills": skills,
+            "skills": records,
         }
 
     def test_fetch_does_not_request_brotli(self, monkeypatch, tmp_path):
@@ -2112,7 +2119,7 @@ class TestLoadHermesIndex:
         monkeypatch.setattr("tools.skills_hub._ssrf_safe_http_get", fake_get)
 
         data = _load_hermes_index()
-        assert data["skills"] == [{"name": "x", "description": "X"}]
+        assert [s["name"] for s in data["skills"]] == ["x"]
 
         accept = captured["headers"].get("Accept-Encoding", "")
         assert "br" not in [tok.strip() for tok in accept.split(",")], (

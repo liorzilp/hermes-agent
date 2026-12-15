@@ -158,10 +158,15 @@ class TestUsableCatalogPayload:
         {"version": None}, {"version": "1"}, {"version": True}, {"version": 1.0},
         {"skill_count": 3}, {"skill_count": None}, {"skill_count": "2"},
         {"skills": {"alpha": {}}, "skill_count": 1},
-        {"skills": [{"name": "a", "description": ""}]},
-        {"skills": [{"name": "a"}]},
-        {"skills": [{"name": 1, "description": "d"}]},
-        {"skills": [{"name": "a", "description": "d"}, {"name": "a", "description": "dup"}]},
+        {"skills": [{"name": "a", "description": "d"}]},                      # missing identifier
+        {"skills": [{"name": "a", "identifier": "official/a"}]},                # missing description
+        {"skills": [{"name": 1, "description": "d", "identifier": "x/a"}]},    # non-str name
+        {"skills": [{"name": "a", "description": "d", "identifier": 123}]},     # non-str identifier
+        {"skills": [{"name": "", "description": "d", "identifier": "x/a"}]},   # empty name
+        {"skills": [{"name": "a", "description": "d", "identifier": ""}]},     # empty identifier
+        {"skills": [{"name": "a", "description": "d", "identifier": "x/a"},
+                    {"name": "b", "description": "d", "identifier": "x/a"}]},  # duplicate identifier
+        {"skills": [{"name": "a", "description": None, "identifier": "x/a"}]},  # non-str description
         {"skills": ["not-a-record"]},
     ])
     def test_rejects_schema_violations(self, mutation):
@@ -171,6 +176,37 @@ class TestUsableCatalogPayload:
             mutation = {**mutation, "skill_count": len(mutation["skills"])}
         mutated = {**payload, **mutation}
         assert not is_usable_catalog_payload(mutated), mutation
+
+    def test_real_payload_shape_is_usable(self):
+        """The live upstream shape that the name-uniqueness rule wrongly
+        rejected (2026-12-15 post-close defect): the same NAME published from
+        different sources (9,249 duplicates in the live index; 5,629 already
+        served by the 2026-10-14 cache), a per-record-distinct IDENTIFIER, and
+        a handful of empty descriptions — all legitimate."""
+        payload = {
+            "version": 1,
+            "skill_count": 4,
+            "generated_at": hub_index.format_utc_timestamp(_NOW),
+            "skills": [
+                {"name": "1password", "description": "official op CLI setup",
+                 "identifier": "official/security/1password", "source": "official"},
+                {"name": "1password", "description": "community mirror",
+                 "identifier": "community/1password", "source": "community"},
+                {"name": "empty-desc", "description": "",
+                 "identifier": "official/tools/empty-desc"},
+                {"name": "beta", "description": "Second", "identifier": "skills-sh/beta"},
+            ],
+        }
+        assert is_usable_catalog_payload(payload)
+
+    def test_duplicate_names_without_distinct_identifiers_are_unusable(self):
+        payload = make_payload()
+        dup_name_same_id = [
+            {"name": "alpha", "description": "First", "identifier": "skills-sh/alpha"},
+            {"name": "alpha", "description": "Twin", "identifier": "skills-sh/alpha"},
+        ]
+        mutated = {**payload, "skills": dup_name_same_id, "skill_count": 2}
+        assert not is_usable_catalog_payload(mutated)
 
     def test_non_dict_payload_is_unusable(self):
         assert not is_usable_catalog_payload(["skills"])
@@ -346,7 +382,8 @@ class TestRefreshOnUse:
         seeded = seed_cache(cache_file, make_payload())
         corrupted = {**seeded, "catalog_digest": "ab" * 32}
         cache_file.write_text(json.dumps(corrupted), encoding="utf-8")
-        good = make_payload(skill_count=1, skills=[{"name": "new", "description": "Fresh"}])
+        good = make_payload(skill_count=1, skills=[{"name": "new", "description": "Fresh",
+                                                     "identifier": "skills-sh/new"}])
         _patch_fetch(monkeypatch, payload=good)
         result = load_index(cache_file)
         assert result.status == STATUS_FRESH and result.envelope == ENVELOPE_VALID
@@ -376,7 +413,8 @@ class TestRefreshOnUse:
     def test_legacy_cache_is_wholesale_replaced_on_first_successful_refresh(
             self, monkeypatch, cache_file):
         seed_cache(cache_file, make_payload(
-            skill_count=1, skills=[{"name": "old", "description": "Old"}],
+            skill_count=1, skills=[{"name": "old", "description": "Old",
+                                    "identifier": "skills-sh/old"}],
             generated_at=hub_index.format_utc_timestamp(_NOW - timedelta(days=30))),
             envelope=False)
         _patch_fetch(monkeypatch, payload=make_payload())
@@ -971,12 +1009,15 @@ def test_jcs_appendix_vectors():
 
 
 def test_empty_skill_name_makes_the_payload_unusable():
-    """GPT FINAL r1: §2 requires unique NON-EMPTY string names."""
+    """GPT FINAL r1: §2 requires non-empty string names. (Superseded 2026-12-15:
+    uniqueness moved from name to identifier — the name rules below stand.)"""
     from tools.skills_hub_index import is_usable_catalog_payload
     assert not is_usable_catalog_payload({"version": 1, "skill_count": 1,
-                                          "skills": [{"name": "", "description": "d"}]})
+                                          "skills": [{"name": "", "description": "d",
+                                                      "identifier": "x/a"}]})
     assert is_usable_catalog_payload({"version": 1, "skill_count": 1,
-                                      "skills": [{"name": "a", "description": "d"}]})
+                                      "skills": [{"name": "a", "description": "d",
+                                                  "identifier": "x/a"}]})
 
 
 def test_flock_setup_error_means_no_publication(monkeypatch, cache_file):
