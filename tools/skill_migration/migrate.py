@@ -62,62 +62,151 @@ def _canon(obj: dict) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+# ------------------------------------------------- skill discovery (shared)
+# Mirror of the loader's scanner (agent/skill_utils.py): EXCLUDED_SKILL_DIRS
+# prunes VCS/protocol/dependency/cache dirs at ANY depth, and a SKILL.md
+# under a support dir (references/templates/assets/scripts) sitting directly
+# inside another skill root is not a standalone skill. Protocol dirs
+# (.archive/.hub/.locks/.curator_backups/...) stay WHOLE-TREE manifest
+# content (§1.6: backed up and restored) — they are just never SKILLS.
+EXCLUDED_SKILL_DIRS = frozenset((
+    ".git", ".github", ".hub", ".archive", ".curator_backups", ".locks",
+    ".hermes-dist", ".venv", "venv", "node_modules", "site-packages",
+    "__pycache__", ".tox", ".nox", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache",
+))
+SKILL_SUPPORT_DIRS = frozenset(("references", "templates", "assets", "scripts"))
+
+
+def enumerate_skills(manifest: dict) -> list[str]:
+    """SKILL rel paths (sorted, any depth) under the loader's discovery
+    rule, computed from a WHOLE-TREE manifest: a skill = a dir-type entry
+    with a direct child file entry ``<dir>/SKILL.md``, where no path
+    component is in EXCLUDED_SKILL_DIRS and the SKILL.md is not under a
+    support dir inside another skill root (e.g. ``apple/apple-notes``,
+    ``mlops/evaluation/evaluating-llms-harness``)."""
+    entries = manifest["entries"]
+    out = []
+    for rel, e in entries.items():
+        if e.get("type") != "dir":
+            continue
+        md = entries.get(rel + "/SKILL.md")
+        if md is None or md.get("type") != "file":
+            continue
+        parts = rel.split("/")
+        if any(p in EXCLUDED_SKILL_DIRS for p in parts):
+            continue
+        if _under_support_dir(entries, parts):
+            continue
+        out.append(rel)
+    return sorted(out)
+
+
+def _under_support_dir(entries: dict, parts: list[str]) -> bool:
+    """True when the SKILL.md at ``<parts>/SKILL.md`` sits under a support
+    dir directly inside another skill root (mirror of
+    agent.skill_utils.is_skill_support_path: prefixes at idx >= 1 only — a
+    top-level ``references/foo`` with no SKILL.md above stays discoverable)."""
+    for idx in range(1, len(parts)):
+        if parts[idx] in SKILL_SUPPORT_DIRS:
+            anc = entries.get("/".join(parts[:idx]) + "/SKILL.md")
+            if anc is not None and anc.get("type") == "file":
+                return True
+    return False
+
+
+def subtree_digests(m: dict, top: str) -> dict:
+    # RELATIVE artifact identity (paths inside the skill): file bytes
+    # AND modes plus the directory set — keyed RELATIVE to the skill
+    # root so a differently-NAMED sibling subtree can compare equal
+    prefix = top + "/"
+    per_entry = {}
+    for rel, e in m["entries"].items():
+        if rel == top:
+            per_entry["."] = ("d", e["mode"])
+        elif rel.startswith(prefix):
+            inner = rel[len(prefix):]
+            if e["type"] == "file":
+                per_entry[inner] = ("f", e["mode"], e["sha256"])
+            else:
+                per_entry[inner] = ("d", e["mode"])
+    return per_entry
+
+
+def subtree_identity_digest(m: dict, top: str) -> str:
+    return hashlib.sha256(_canon(subtree_digests(m, top))).hexdigest()
+
+
+def manifest_skill_file_digest(m: dict, skill: str) -> str:
+    """Main-side skill digest as BOUND in approved-stale records: sha256
+    over the skill's file-entry sha256 map (prefix-based — any depth)."""
+    subs = {
+        rel: e["sha256"]
+        for rel, e in m["entries"].items()
+        if e.get("type") == "file" and (rel == skill or rel.startswith(skill + "/"))
+    }
+    return hashlib.sha256(json.dumps(subs, sort_keys=True).encode()).hexdigest()
+
+
+def effective_inventory(profile_manifest: dict, main_manifest: dict) -> dict:
+    """§1.4 step 1: pre-overlay effective-skill inventory under the §1.1
+    resolver (profile first, else main ACTIVE), computed from the FROZEN
+    manifests — the only record of pre-change resolution. Per skill:
+    source (profile|main) + the subtree identity digest."""
+    prof = set(enumerate_skills(profile_manifest))
+    out = {}
+    for name in sorted(prof | set(enumerate_skills(main_manifest))):
+        if name in prof:
+            out[name] = {"source": "profile",
+                         "digest": subtree_identity_digest(profile_manifest, name)}
+        else:
+            out[name] = {"source": "main",
+                         "digest": subtree_identity_digest(main_manifest, name)}
+    return out
+
+
+def _overlay_flag_on(skills_cfg: dict | None) -> bool:
+    """Flag truthiness ALIGNED WITH THE LOADER: get_overlay_skills_dir
+    coerces with utils.env.is_truthy_value — a YAML string "false" counts
+    as OFF, a string "true" still enables (never bare truthiness)."""
+    from utils.env import is_truthy_value
+
+    return is_truthy_value((skills_cfg or {}).get("overlay"))
+
+
 # ------------------------------------------------------------------ classify
 
 def classify_profile(profile_manifest: dict, main_manifest: dict) -> dict:
     """§1.3 classification from frozen snapshots (order-independent).
 
-    Returns {skill_name: {"class": a|b|c|d, ...facts}} for every top-level
-    skill directory in the profile tree. Class c (APPROVED-STALE) is never
-    assigned here — only a valid approval record promotes b->c at
-    authorization time (nothing promotes b->c automatically).
+    Returns {skill_name: {"class": a|b|c|d, ...facts}} for every skill in
+    the profile tree under the loader's discovery rule (ANY depth — the
+    unit is the SKILL directory, e.g. ``mlops/inference/llama-cpp``, not
+    the top-level category). Class c (APPROVED-STALE) is never assigned
+    here — only a valid approval record promotes b->c at authorization
+    time (nothing promotes b->c automatically).
     """
-    def skills(m: dict) -> dict[str, dict]:
-        out = {}
-        for rel, e in m["entries"].items():
-            top = rel.split("/", 1)[0]
-            if "/" not in rel and e["type"] == "dir":
-                out[top] = {"dir": True}
-        return out
-
-    def subtree_digests(m: dict, top: str) -> dict:
-        # RELATIVE artifact identity (paths inside the skill): file bytes
-        # AND modes plus the directory set — keyed RELATIVE to the skill
-        # root so a differently-NAMED sibling subtree can compare equal
-        prefix = top + "/"
-        per_entry = {}
-        for rel, e in m["entries"].items():
-            if rel == top:
-                per_entry["."] = ("d", e["mode"])
-            elif rel.startswith(prefix):
-                inner = rel[len(prefix):]
-                if e["type"] == "file":
-                    per_entry[inner] = ("f", e["mode"], e["sha256"])
-                else:
-                    per_entry[inner] = ("d", e["mode"])
-        return per_entry
-
-    prof_skills = skills(profile_manifest)
-    main_skills = skills(main_manifest)
+    prof_names = enumerate_skills(profile_manifest)
+    main_names = enumerate_skills(main_manifest)
+    main_subtrees = {n: subtree_digests(main_manifest, n) for n in main_names}
+    main_set = set(main_names)
     result = {}
-    for name in sorted(prof_skills):
+    for name in prof_names:
         p_sub = subtree_digests(profile_manifest, name)
         entry: dict = {"class": "d", "profile_files": len(p_sub)}
-        if name not in main_skills:
+        if name not in main_set:
             result[name] = entry  # UNIQUE-DELTA / PROFILE-ONLY: KEEP
             continue
-        m_sub = subtree_digests(main_manifest, name)
+        m_sub = main_subtrees[name]
         entry["main_files"] = len(m_sub)
         if p_sub == m_sub:
             entry["class"] = "a"  # IDENTICAL to main: auto-delete after approval
         else:
             # SHARED-NONMAIN (default KEEP / PENDING-OWNER) — sibling matches
-            siblings = []
-            for other in main_skills:
-                if other == name:
-                    continue
-                if subtree_digests(main_manifest, other) == p_sub:
-                    siblings.append(other)
+            siblings = [
+                other for other in main_names
+                if other != name and main_subtrees[other] == p_sub
+            ]
             entry["class"] = "b"
             entry["sibling_matches"] = siblings
             entry["profile_digest"] = hashlib.sha256(_canon(p_sub)).hexdigest()
@@ -159,9 +248,11 @@ class PinnedTree:
     def walk(self, only: list[str] | None = None) -> dict:
         """Pin the directories that will be mutated.
 
-        ``only`` limits pinning to the named top-level skill subtrees (the
-        deletion set): the fd count stays proportional to the MUTATION, not
-        the whole tree (the macOS soft limit is 256 open descriptors —
+        ``only`` limits pinning to the named SKILL subtrees (the deletion
+        set — rel paths at ANY depth) plus the ANCESTOR directories on the
+        chain toward them; non-wanted siblings along that chain are never
+        pinned. The fd count stays proportional to the MUTATION, not the
+        whole tree (the macOS soft limit is 256 open descriptors —
         pinning every directory of a large profile would hit EMFILE after
         the flag is already ON).
         """
@@ -171,16 +262,30 @@ class PinnedTree:
         # `only is not None` (NOT truthiness): an EMPTY deletion set must
         # still pin only the root, not the whole tree
         wanted: set[str] | None = set(only) if only is not None else None
-        queue = [""]
+        # queue of (rel, below, free): free = every descendant is pinned
+        # (no filter at all, or already INSIDE a wanted subtree); below =
+        # wanted paths at-or-under rel (drives the ancestor chain toward
+        # NESTED wanted paths like mlops/inference/llama-cpp)
+        queue: list[tuple[str, frozenset[str] | None, bool]] = [
+            ("", None if wanted is None else frozenset(wanted), wanted is None)
+        ]
         while queue:
-            rel = queue.pop(0)
+            rel, below, free = queue.pop(0)
             dirfd = self.pins[rel]["dirfd"]
             names = sorted(os.listdir(dirfd))
             for name in names:
                 child_rel = f"{rel}/{name}" if rel else name
                 st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
-                if wanted is not None and rel == "" and name not in wanted:
-                    continue  # outside the mutation set — never pinned
+                child_below, child_free = below, free
+                if not free and wanted is not None:
+                    if child_rel in wanted:
+                        child_free = True  # inside the wanted subtree now
+                    else:
+                        child_below = frozenset(
+                            w for w in (below or ()) if w.startswith(child_rel + "/")
+                        )
+                        if not child_below:
+                            continue  # outside the mutation set — never pinned
                 pin = {"dev": st.st_dev, "ino": st.st_ino, "name": name,
                        "parent_dirfd": dirfd}
                 self.pins[child_rel] = pin
@@ -191,7 +296,7 @@ class PinnedTree:
                     )
                     self._fds.append(child_fd)
                     pin["dirfd"] = child_fd
-                    queue.append(child_rel)
+                    queue.append((child_rel, child_below, child_free))
         return self.pins
 
     def remove_skill(self, skill_rel: str) -> None:
@@ -269,7 +374,8 @@ class Migration:
     # ------------------------------------------------------- freeze (S1)
 
     def freeze(self) -> dict:
-        """S1: frozen snapshot of main + this profile (+ configs)."""
+        """S1: frozen snapshot of main + this profile (+ configs) INCLUDING
+        the §1.4 step-1 pre-overlay effective-skill inventory."""
         try:
             main_m = mf.walk_tree(self.main_root)
             prof_m = mf.walk_tree(self.profile_root)
@@ -280,7 +386,10 @@ class Migration:
         # run — each of which freezes — resolve the same frozen artifact,
         # receipt, and approval records across separate CLI invocations;
         # any content change (or a rollback followed by edits) yields a new
-        # id, which per §1.7 invalidates prior approvals
+        # id, which per §1.7 invalidates prior approvals. The id inputs
+        # stay EXACTLY (main manifest digest, profile manifest digest,
+        # config): the classification shape and the effective inventory
+        # are DERIVED facts and must NOT leak into the id.
         sid_input = _canon({
             "main": mf.manifest_digest(main_m),
             "profile": mf.manifest_digest(prof_m),
@@ -294,6 +403,11 @@ class Migration:
             "profile_manifest": prof_m,
             "profile_config": self.config_getter(),
             "classification": classify_profile(prof_m, main_m),
+            # §1.4 step 1: the pre-overlay effective-skill inventory under
+            # the §1.1 resolver (profile first, else main ACTIVE) — the
+            # only record of pre-change resolution; part of the frozen
+            # artifact but NOT of the snapshot id
+            "effective_inventory": effective_inventory(prof_m, main_m),
         }
         # durable frozen-manifest artifact (idempotent: identical content
         # re-uses the existing artifact rather than failing no-overwrite)
@@ -513,8 +627,9 @@ class Migration:
         # S5: flag ON first, then deletions (the drift check already ran
         # BEFORE the reservation — no ledger object precedes it)
         self.config_setter(True)
-        # verify the flag actually landed (no unverified config_result claim)
-        if not self.config_getter().get("overlay"):
+        # verify the flag actually landed (no unverified config_result
+        # claim) — LOADER-ALIGNED truthiness: a YAML string "false" is OFF
+        if not _overlay_flag_on(self.config_getter()):
             raise MigrationRefused("overlay flag did not land ON after set")
         # pass the deletion set EXPLICITLY (even when empty): `only=[]`
         # pins just the root, never the whole tree (N3)
@@ -545,10 +660,12 @@ class Migration:
     # ------------------------------------- step-8 verification (S7/S8)
 
     def verify_final(self, snapshot: dict, authorized: dict, mutation: dict) -> list[str]:
-        """S7: THREE-class allowed-difference set against the frozen snapshot."""
+        """S7: THREE-class allowed-difference set against the frozen snapshot
+        + the §1.4 step-6/step-8 resolution check (every pre-overlay
+        resolved skill must still resolve byte-identically)."""
         diffs: list[str] = []
-        # flag must be on
-        if not self.config_getter().get("overlay"):
+        # flag must be on (loader-aligned truthiness — a string "false" is OFF)
+        if not _overlay_flag_on(self.config_getter()):
             diffs.append("overlay flag is not ON")
         # pre-existing skills byte-identical (everything not deleted)
         try:
@@ -561,12 +678,26 @@ class Migration:
             name for name, c in authorized["classification"].items()
             if c["class"] in ("a", "c")
         )
+        # ancestor dirs of deleted skills: the authorized rmdir updates
+        # the parent directory's mtime as a mechanical consequence of the
+        # DELETION itself — that mtime-only drift belongs to the deletion's
+        # allowed-difference class (type/mode/content changes do not)
+        ancestors = set()
+        for d in deleted:
+            parts = d.split("/")
+            for i in range(1, len(parts)):
+                ancestors.add("/".join(parts[:i]))
+        ancestors -= deleted
         for rel in sorted(set(want) | set(got)):
-            top = rel.split("/", 1)[0]
             w, gv = want.get(rel), got.get(rel)
-            if top in deleted:
+            # an entry belongs to deleted skill D iff rel == D or rel is
+            # under D (per-SKILL prefix membership, any nesting depth)
+            owner = next(
+                (d for d in deleted if rel == d or rel.startswith(d + "/")), None
+            )
+            if owner is not None:
                 if gv is not None:
-                    diffs.append(f"deleted skill {top} still has entry {rel}")
+                    diffs.append(f"deleted skill {owner} still has entry {rel}")
                 continue
             if w is None:
                 diffs.append(f"unexpected new entry: {rel}")
@@ -574,8 +705,96 @@ class Migration:
             if gv is None:
                 diffs.append(f"missing entry: {rel}")
                 continue
+            if rel in ancestors:
+                wa = {k: v for k, v in w.items() if k != "mtime_ns"}
+                ga = {k: v for k, v in gv.items() if k != "mtime_ns"}
+                if wa != ga:
+                    diffs.append(
+                        f"changed entry (non-mtime) on deletion ancestor: {rel}"
+                    )
+                continue
             if w != gv:
                 diffs.append(f"changed entry: {rel}")
+        diffs.extend(self._resolution_diffs(snapshot, authorized, current))
+        return diffs
+
+    def _resolution_diffs(self, snapshot: dict, authorized: dict,
+                          current_profile: dict) -> list[str]:
+        """§1.4 step 6/step 8: post-mutation, every skill the pre-overlay
+        inventory resolved must STILL resolve byte-identically under the
+        §1.1 rule (profile first, else main ACTIVE): class-a deletions fall
+        through to main's identical copy; class-c deletions fall through to
+        main's digest AS BOUND in the corresponding approval record (main
+        changing under the approval aborts); skills that resolved from
+        main pre-flag must still resolve from main."""
+        # GPT FINAL r1 fold (fail-closed) + r3 fold (self-consistency): the
+        # inventory is a DERIVED fact — absence of the field is MISSING
+        # EVIDENCE (an older build's frozen artifact can share this
+        # snapshot id while lacking the field), and a present inventory is
+        # trusted ONLY when it equals the recomputation from the snapshot's
+        # OWN frozen manifests (a malformed/truncated/tampered inventory —
+        # e.g. {} on a non-empty installation — is a verification failure,
+        # never a silent pass; a genuinely skill-empty installation
+        # recomputes to {} and passes vacuously)
+        if "effective_inventory" not in snapshot:
+            return [
+                "snapshot has no pre-overlay effective inventory "
+                "(§1.4 step 1) — resolution cannot be verified"
+            ]
+        inv = snapshot["effective_inventory"]
+        expected_inv = effective_inventory(
+            snapshot["profile_manifest"], snapshot["main_manifest"]
+        )
+        if inv != expected_inv:
+            return [
+                "pre-overlay effective inventory does not match the frozen "
+                "manifests (§1.4 step 1) — recorded inventory is not the "
+                "recomputed derivation"
+            ]
+        try:
+            main_now = mf.walk_tree(self.main_root)
+        except mf.NonMigratable as e:
+            return [f"main non-migratable at final verification: {e}"]
+        profile_skills = set(enumerate_skills(current_profile))
+        main_skills = set(enumerate_skills(main_now))
+        # class-c approval bindings: skill -> the record's bound main digest
+        bound_main: dict[str, str | None] = {}
+        for rec in authorized.get("valid_records", []):
+            if isinstance(rec, dict) and rec.get("kind") == "approved-stale":
+                skill_key = rec.get("skill")
+                if isinstance(skill_key, str):
+                    bound_main[skill_key] = rec.get("main_digest")
+        diffs: list[str] = []
+        for name in sorted(inv):
+            rec = inv[name]
+            if name in profile_skills:
+                src_now = "profile"
+                dig_now = subtree_identity_digest(current_profile, name)
+            elif name in main_skills:
+                src_now = "main"
+                dig_now = subtree_identity_digest(main_now, name)
+            else:
+                diffs.append(f"resolution lost: {name} (was {rec['source']})")
+                continue
+            cls = authorized["classification"].get(name, {}).get("class")
+            if cls == "c":
+                # the profile bytes were stale BY DEFINITION — the binding
+                # is the approval record's main-side digest, never the
+                # profile-side inventory digest
+                bound = bound_main.get(name)
+                if bound is None:
+                    diffs.append(f"class-c {name} has no bound main digest")
+                elif manifest_skill_file_digest(main_now, name) != bound:
+                    diffs.append(
+                        f"class-c {name} fall-through digest != "
+                        f"approval-bound main digest (main changed under the approval)"
+                    )
+                continue
+            if dig_now != rec["digest"]:
+                diffs.append(
+                    f"resolution changed: {name} "
+                    f"({rec['source']} -> {src_now})"
+                )
         return diffs
 
     def complete(self, snapshot: dict, mutation: dict, final_diffs: list[str]) -> str:
@@ -770,7 +989,8 @@ class Migration:
             os.utime(self.profile_root, ns=(root_entry["mtime_ns"],) * 2)
         self.config_setter(False)
         # read back the flag: never record an unverified config_result
-        if self.config_getter().get("overlay"):
+        # (loader-aligned truthiness — a string "true" still means ON)
+        if _overlay_flag_on(self.config_getter()):
             raise RecoveryRequired("overlay flag still ON after rollback set")
         post = mf.walk_tree(self.profile_root)
         post_diffs = mf.verify_tree(self.profile_root, snapshot["profile_manifest"])

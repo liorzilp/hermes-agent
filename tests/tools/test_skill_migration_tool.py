@@ -14,6 +14,13 @@ Drills prove, on synthetic installation trees:
   - migrate: classification a/b/d, expansion approval gate, pinned-handle
     deletion, step-8 verification, fail-closed mid-mutation, verified
     rollback (bytes, structure, modes, mtimes), flag off
+  - t_1983d2fd tool-fix drills: YAML config round-trip (comments and
+    unrelated keys preserved; .json configs stay JSON), loader-aligned
+    overlay-flag truthiness, SKILL-granular classification/expansion/
+    deletion/verification on category-nested trees incl. depth-3
+    (mlops-style), protocol dirs never skills (but always manifest
+    content), pre-overlay effective-skill inventory capture + post-run
+    resolution verification (§1.4 steps 1/6/8), snapshot-id stability
 """
 
 from __future__ import annotations
@@ -1390,3 +1397,618 @@ def test_cross_profile_approval_never_authorizes(install, monkeypatch):
     rc = smt.main(["run"] + base_alpha)
     assert rc == 0
     assert not (prof / "s").exists()
+
+
+# --------------------------------------- t_1983d2fd tool-fix drills
+# (FIX 1: YAML config round-trip; FIX 2: SKILL-dir granularity incl.
+# depth-3; FIX 3: protocol dirs never skills; FIX 4: §1.4-1 pre-overlay
+# effective inventory + step-6/8 resolution verification)
+
+
+def _tool_migration(profile: str, prof, main, cfg, ws):
+    """A Migration built through the TOOL's own _make_migration (its
+    getter/setter — the YAML round-trip under drill), not the test's
+    json-only helper."""
+    import argparse
+
+    from tools.skill_migration_tool import _make_migration
+
+    return _make_migration(argparse.Namespace(
+        profile=profile, profile_root=str(prof), main_root=str(main),
+        profile_config=str(cfg), workspace=str(ws),
+    ))
+
+
+def test_yaml_config_roundtrip_preserves_comments_and_keys(install):
+    """FIX 1: `plan` must START on a live-style YAML config (build 2
+    crashed at char 0 with json.loads), and the setter must round-trip
+    PRESERVING the owner's file — comments, ordering, unrelated keys —
+    touching only skills.overlay."""
+    tmp, main, prof, _, _ = install
+    cfg = tmp / "profiles" / "alpha" / "config.yaml"
+    cfg.write_text(
+        "# owner-maintained config — do not rewrite\n"
+        "model: default-corp-llm\n"
+        "\n"
+        "skills:\n"
+        "  # nudge cadence\n"
+        "  creation_nudge_interval: 15\n"
+        "\n"
+        "gateway:\n"
+        "  port: 8080\n"
+    )
+    make_skill(main, "x")
+    make_skill(prof, "x")
+    r = _cli(tmp, prof, cfg, "plan")  # subprocess: the CLI entry point
+    assert r.returncode == 0, r.stderr
+    assert "snapshot_id" in r.stdout
+    m = _tool_migration("alpha", prof, main, cfg, tmp / "ws")
+    assert m.config_getter().get("creation_nudge_interval") == 15
+    m.config_setter(True)
+    text = cfg.read_text()
+    assert "# owner-maintained config — do not rewrite" in text
+    assert "# nudge cadence" in text
+    assert "creation_nudge_interval: 15" in text
+    assert "port: 8080" in text
+    assert m.config_getter().get("overlay") is True
+    from hermes_yaml import safe_load
+
+    parsed = safe_load(cfg.read_text())
+    assert parsed["skills"]["creation_nudge_interval"] == 15
+    assert parsed["skills"]["overlay"] is True
+    assert parsed["model"] == "default-corp-llm"
+    assert parsed["gateway"]["port"] == 8080
+    m.config_setter(False)
+    parsed2 = safe_load(cfg.read_text())
+    assert "overlay" not in parsed2["skills"]
+    assert parsed2["skills"]["creation_nudge_interval"] == 15
+    assert "# owner-maintained config — do not rewrite" in cfg.read_text()
+
+
+def test_json_config_still_roundtrips_as_json(install):
+    """FIX 1 compat: a `.json` config keeps JSON output (existing
+    fixtures read back with json.loads)."""
+    tmp, main, prof, _, cfg = install
+    make_skill(main, "x")
+    make_skill(prof, "x")
+    m = _tool_migration("alpha", prof, main, cfg, tmp / "ws2")
+    m.config_setter(True)
+    data = json.loads(cfg.read_bytes())
+    assert data["skills"]["overlay"] is True
+    m.config_setter(False)
+    data = json.loads(cfg.read_bytes())
+    assert "overlay" not in data["skills"]
+    # and the tool's own YAML-parse getter reads the JSON config too
+    m2 = _tool_migration("alpha", prof, main, cfg, tmp / "ws2")
+    assert m2.config_getter().get("overlay") is None
+
+
+def test_overlay_flag_truthiness_loader_aligned(install, monkeypatch):
+    """FIX 1: the tool's ON/OFF read-backs coerce with the LOADER's
+    is_truthy_value — a YAML string "false" is OFF, a string "true"
+    still enables — so a config-write that lands a string "false" makes
+    mutate REFUSE before any deletion."""
+    tmp, main, prof, _, _cfg = install
+    key = tmp / "k.key"
+    monkeypatch.setattr(ap, "DEFAULT_KEY_PATH", key)
+    ap.ensure_key(key)
+    make_skill(main, "s")
+    make_skill(prof, "s")
+    from tools.skill_migration.migrate import _overlay_flag_on
+
+    assert not _overlay_flag_on({"overlay": "false"})
+    assert not _overlay_flag_on({})
+    assert not _overlay_flag_on(None)
+    assert _overlay_flag_on({"overlay": "true"})
+    assert _overlay_flag_on({"overlay": True})
+
+    state: dict = {"value": "false"}
+
+    def getter():
+        return {"overlay": state["value"]}
+
+    def setter(overlay):
+        state["value"] = "false" if overlay else None  # hostile write
+
+    m = Migration(profile_name="alpha", profile_root=prof, main_root=main,
+                  workspace=tmp / "ws3", config_getter=getter,
+                  config_setter=setter)
+    m._acquire_locks()
+    try:
+        snap = m.freeze()
+        receipt = m.backup(snap)
+        m.verify_backup(receipt, snap)
+        gate = m.check_approvals(snap, receipt, [], "e")
+        gate["classification"] = snap["classification"]
+        gate["approved"] = True  # exercised via the dict the mutator consumes
+        with pytest.raises(MigrationRefused, match="did not land ON"):
+            m.mutate(snap, receipt, gate)
+    finally:
+        m._release_locks()
+    assert (prof / "s").exists()  # nothing deleted under a broken flag
+
+
+def test_category_nested_skill_granularity_end_to_end(install, monkeypatch):
+    """FIX 2: classification / expansion / deletion / verify_final at
+    SKILL granularity on a category-nested tree, incl. the depth-3
+    mlops-style skills — the category dirs survive, only class-a/c
+    skill subtrees are removed."""
+    tmp, main, prof, _, _ = install
+    key = tmp / "k.key"
+    monkeypatch.setattr(ap, "DEFAULT_KEY_PATH", key)
+    ap.ensure_key(key)
+    cfg = tmp / "profiles" / "alpha" / "config.yaml"
+    cfg.write_text("# owner config\nskills:\n  creation_nudge_interval: 15\n")
+    make_skill(main, "apple/apple-notes", {"SKILL.md": b"apple notes"})
+    make_skill(main, "mlops/evaluation/evaluating-llms-harness",
+               {"SKILL.md": b"eval harness"})
+    make_skill(main, "mlops/inference/llama-cpp", {"SKILL.md": b"main cpp"})
+    make_skill(main, "research/arxiv", {"SKILL.md": b"arxiv"})
+    make_skill(prof, "apple/apple-notes", {"SKILL.md": b"apple notes"})  # a
+    make_skill(prof, "mlops/evaluation/evaluating-llms-harness",
+               {"SKILL.md": b"eval harness"})                             # a
+    make_skill(prof, "mlops/inference/llama-cpp",
+               {"SKILL.md": b"profile cpp"})                              # b
+    make_skill(prof, "sdlc-review/guardian", {"SKILL.md": b"guardian"})   # d
+    m = _tool_migration("alpha", prof, main, cfg, tmp / "ws")
+    m._acquire_locks()
+    try:
+        snap = m.freeze()
+        cls = snap["classification"]
+        assert set(cls) == {
+            "apple/apple-notes", "mlops/evaluation/evaluating-llms-harness",
+            "mlops/inference/llama-cpp", "sdlc-review/guardian",
+        }
+        assert cls["apple/apple-notes"]["class"] == "a"
+        assert cls["mlops/evaluation/evaluating-llms-harness"]["class"] == "a"
+        assert cls["mlops/inference/llama-cpp"]["class"] == "b"
+        assert cls["sdlc-review/guardian"]["class"] == "d"
+        # §1.4-1 inventory: profile-first resolution, main-only from main
+        inv = snap["effective_inventory"]
+        assert inv["apple/apple-notes"]["source"] == "profile"
+        assert inv["research/arxiv"]["source"] == "main"
+        assert inv["mlops/inference/llama-cpp"]["source"] == "profile"
+        receipt = m.backup(snap)
+        m.verify_backup(receipt, snap)
+        from tools.skill_migration_tool import _expansion_lines
+
+        lines = _expansion_lines(snap)
+        assert "main-active-skill:apple/apple-notes" in lines
+        assert "main-active-skill:mlops/evaluation/evaluating-llms-harness" in lines
+        assert "main-active-skill:mlops/inference/llama-cpp" in lines
+        assert "main-active-skill:research/arxiv" in lines
+        assert "profile-delta:sdlc-review/guardian" in lines
+        assert len([x for x in lines if x.startswith("main-active-skill:")]) == 4
+        exp_digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+        records = [ap.mint_record({
+            "kind": "expansion", "profile": "alpha", "skill": "*",
+            "snapshot_id": snap["snapshot_id"],
+            "receipt": receipt["archive_digest"],
+            "receipt_manifest_digest": receipt["manifest_digest"],
+            "expansion_digest": exp_digest, "decision": "approved",
+        })]
+        gate = m.check_approvals(snap, receipt, records, exp_digest)
+        assert gate["approved"], gate
+        mutation = m.mutate(snap, receipt, gate)
+        diffs = m.verify_final(snap, gate, mutation)
+        assert diffs == [], diffs
+        f_digest = m.complete(snap, mutation, diffs)
+    finally:
+        m._release_locks()
+    assert f_digest
+    # class-a deleted at SKILL granularity (depth-2 AND depth-3)
+    assert not (prof / "apple" / "apple-notes").exists()
+    assert not (prof / "mlops" / "evaluation" / "evaluating-llms-harness").exists()
+    # class-b and class-d survive; category dirs survive
+    assert (prof / "mlops" / "inference" / "llama-cpp" / "SKILL.md").read_bytes() == b"profile cpp"
+    assert (prof / "sdlc-review" / "guardian" / "SKILL.md").exists()
+    assert (prof / "apple").is_dir()
+    assert (prof / "mlops").is_dir()
+    # the YAML config landed the flag without dropping the owner's keys
+    from hermes_yaml import safe_load
+
+    parsed = safe_load(cfg.read_text())
+    assert parsed["skills"]["overlay"] is True
+    assert parsed["skills"]["creation_nudge_interval"] == 15
+    assert "# owner config" in cfg.read_text()
+
+
+def test_pinned_tree_nested_only_pins_ancestors(install):
+    """FIX 2: walk(only=[nested paths]) pins the wanted subtrees AND the
+    ancestor chain toward them — never non-wanted siblings — and
+    remove_skill removes exactly the wanted nested skill."""
+    _tmp, _main, prof, _, _ = install
+    make_skill(prof, "mlops/evaluation/victim", {"SKILL.md": b"v", "deep/f": b"d"})
+    make_skill(prof, "mlops/evaluation/neighbor", {"SKILL.md": b"n"})
+    make_skill(prof, "mlops/inference/keep", {"SKILL.md": b"k"})
+    make_skill(prof, "top/other", {"SKILL.md": b"o"})
+    pinned = PinnedTree(prof)
+    pinned.walk(only=["mlops/evaluation/victim"])
+    pinned_set = set(pinned.pins)
+    assert "mlops/evaluation/victim" in pinned_set
+    assert "mlops/evaluation/victim/deep" in pinned_set
+    assert "mlops/evaluation/victim/SKILL.md" in pinned_set
+    assert "mlops" in pinned_set and "mlops/evaluation" in pinned_set  # ancestors
+    # non-wanted siblings never pinned
+    assert "mlops/evaluation/neighbor" not in pinned_set
+    assert "mlops/inference" not in pinned_set
+    assert "top" not in pinned_set
+    # pin count proportional to the mutation, not the whole tree
+    assert pinned_set == {
+        "", "mlops", "mlops/evaluation", "mlops/evaluation/victim",
+        "mlops/evaluation/victim/SKILL.md", "mlops/evaluation/victim/deep",
+        "mlops/evaluation/victim/deep/f",
+    }
+    pinned.remove_skill("mlops/evaluation/victim")
+    pinned.close()
+    assert not (prof / "mlops" / "evaluation" / "victim").exists()
+    assert (prof / "mlops" / "evaluation" / "neighbor").exists()
+    assert (prof / "mlops" / "inference" / "keep").exists()
+    assert (prof / "top" / "other").exists()
+
+
+def test_verify_final_per_skill_prefix_membership(install, monkeypatch):
+    """FIX 2: verify_final's deleted-set membership is per-SKILL prefix
+    (rel == D or rel under D), not top-level category: a re-added entry
+    under a DELETED nested skill is 'deleted skill ... still has entry',
+    and a new entry under a KEPT sibling of the same category is
+    'unexpected new entry'."""
+    tmp, main, prof, _, _ = install
+    key = tmp / "k.key"
+    monkeypatch.setattr(ap, "DEFAULT_KEY_PATH", key)
+    ap.ensure_key(key)
+    cfg = tmp / "profiles" / "alpha" / "config.json"
+    cfg.write_bytes(b"{}")
+    make_skill(main, "apple/notes", {"SKILL.md": b"n"})
+    make_skill(prof, "apple/notes", {"SKILL.md": b"n"})      # a: deleted
+    make_skill(main, "apple/keep", {"SKILL.md": b"mk"})
+    make_skill(prof, "apple/keep", {"SKILL.md": b"pk"})      # b: kept
+    m = _tool_migration("alpha", prof, main, cfg, tmp / "ws")
+    m._acquire_locks()
+    try:
+        snap = m.freeze()
+        receipt = m.backup(snap)
+        m.verify_backup(receipt, snap)
+        from tools.skill_migration_tool import _expansion_lines
+
+        exp_digest = hashlib.sha256("\n".join(_expansion_lines(snap)).encode()).hexdigest()
+        records = [ap.mint_record({
+            "kind": "expansion", "profile": "alpha", "skill": "*",
+            "snapshot_id": snap["snapshot_id"],
+            "receipt": receipt["archive_digest"],
+            "receipt_manifest_digest": receipt["manifest_digest"],
+            "expansion_digest": exp_digest, "decision": "approved",
+        })]
+        gate = m.check_approvals(snap, receipt, records, exp_digest)
+        mutation = m.mutate(snap, receipt, gate)
+        assert m.verify_final(snap, gate, mutation) == []
+        # re-add an entry under the DELETED skill (same category, kept sibling)
+        (prof / "apple" / "notes").mkdir(parents=True)
+        (prof / "apple" / "notes" / "SKILL.md").write_bytes(b"back")
+        diffs = m.verify_final(snap, gate, mutation)
+        assert any(
+            "deleted skill apple/notes still has entry apple/notes/SKILL.md" in d
+            for d in diffs
+        ), diffs
+        # a NEW entry under the KEPT sibling (whose name shares the prefix
+        # 'apple/n...') is unexpected — never swallowed by a category match
+        (prof / "apple" / "keep" / "new-file").write_bytes(b"new")
+        diffs = m.verify_final(snap, gate, mutation)
+        assert any("unexpected new entry: apple/keep/new-file" in d for d in diffs), diffs
+        assert not any("apple/keep/new-file" in d and "unexpected" not in d for d in diffs)
+        # a NON-mtime change on a deletion ANCESTOR dir is still caught
+        # (only the rmdir-caused mtime drift is allowed on ancestors)
+        orig_mode = snap["profile_manifest"]["entries"]["apple"]["mode"]
+        os.chmod(prof / "apple", 0o700)
+        diffs = m.verify_final(snap, gate, mutation)
+        assert any("non-mtime) on deletion ancestor: apple" in d for d in diffs), diffs
+        os.chmod(prof / "apple", int(orig_mode, 8))
+        # restoring the mode clears the ancestor diff (the earlier manual
+        # mutations above keep their own diffs — asserted separately)
+        after = m.verify_final(snap, gate, mutation)
+        assert not any("deletion ancestor" in d for d in after), after
+    finally:
+        m._release_locks()
+
+
+def test_manifest_skill_file_digest_nested_prefix(install):
+    """FIX 2: the approval-bound main-side digest is prefix-based at any
+    depth — includes exactly the skill's file entries, never a sibling
+    whose name shares the prefix."""
+    _tmp, _main, prof, _, _ = install
+    make_skill(prof, "mlops/evaluation", {"SKILL.md": b"a", "x.md": b"b",
+                                          "sub/y.md": b"d"})
+    make_skill(prof, "mlops/evaluation-extra", {"SKILL.md": b"c"})
+    mm = mf.walk_tree(prof)
+    from tools.skill_migration.migrate import manifest_skill_file_digest
+
+    expect = hashlib.sha256(json.dumps({
+        "mlops/evaluation/SKILL.md": hashlib.sha256(b"a").hexdigest(),
+        "mlops/evaluation/x.md": hashlib.sha256(b"b").hexdigest(),
+        "mlops/evaluation/sub/y.md": hashlib.sha256(b"d").hexdigest(),
+    }, sort_keys=True).encode()).hexdigest()
+    assert manifest_skill_file_digest(mm, "mlops/evaluation") == expect
+    # the tool's mf_manifest_skill_digest is the SAME rule over a snapshot
+    from tools.skill_migration_tool import mf_manifest_skill_digest
+
+    snap = {"main_manifest": mm}
+    assert mf_manifest_skill_digest(snap, "mlops/evaluation") == expect
+
+
+def test_protocol_dirs_are_never_skills(install):
+    """FIX 3: .archive/.hub/.locks/.curator_backups (and node_modules) are
+    not skills — zero protocol lines in the expansion, none in
+    classification — but they stay WHOLE-TREE manifest content (backed
+    up and restored)."""
+    tmp, main, prof, _, _ = install
+    make_skill(main, "real/one")
+    make_skill(main, ".archive/old-skill")
+    make_skill(main, ".hub/cache")
+    make_skill(main, ".locks/lockdir")
+    make_skill(main, ".curator_backups/backup")
+    make_skill(main, "node_modules/pkg")
+    make_skill(prof, ".archive/old-skill")  # archived photocopy
+    make_skill(prof, ".hub/cache")
+    make_skill(prof, "real/one")             # class a
+    mm = mf.walk_tree(main)
+    pm = mf.walk_tree(prof)
+    from tools.skill_migration.migrate import enumerate_skills
+
+    assert enumerate_skills(mm) == ["real/one"]
+    assert enumerate_skills(pm) == ["real/one"]
+    cls = classify_profile(pm, mm)
+    assert set(cls) == {"real/one"}
+    # manifests stay whole-tree: protocol dirs are real content
+    assert ".archive/old-skill/SKILL.md" in pm["entries"]
+    assert ".hub/cache/SKILL.md" in pm["entries"]
+    assert ".locks/lockdir/SKILL.md" in mm["entries"]
+    assert ".curator_backups/backup/SKILL.md" in mm["entries"]
+    assert "node_modules/pkg/SKILL.md" in mm["entries"]
+    # expansion: zero protocol lines
+    cfg = tmp / "profiles" / "alpha" / "config.json"
+    cfg.write_bytes(b"{}")
+    m = _tool_migration("alpha", prof, main, cfg, tmp / "ws")
+    m._acquire_locks()
+    try:
+        snap = m.freeze()
+        from tools.skill_migration_tool import _expansion_lines
+
+        lines = _expansion_lines(snap)
+        assert lines == ["main-active-skill:real/one"]
+        for proto in (".archive", ".hub", ".locks", ".curator_backups", "node_modules"):
+            assert not any(proto in x for x in lines), (proto, lines)
+    finally:
+        m._release_locks()
+
+
+def test_freeze_captures_effective_inventory_and_keeps_id_stable(install):
+    """FIX 4: freeze captures the §1.4-1 pre-overlay effective inventory
+    (name, source, subtree identity digest) in the frozen artifact — and
+    the SNAPSHOT ID inputs stay exactly (main digest, profile digest,
+    config): the new derived facts must NOT leak into the id."""
+    tmp, main, prof, _, cfg = install
+    make_skill(main, "shared/both")
+    make_skill(main, "main/only")
+    make_skill(prof, "shared/both")
+    make_skill(prof, "prof/only")
+    m1 = _mk_migration(tmp, prof, cfg)
+    snap = m1.freeze()
+    inv = snap["effective_inventory"]
+    assert set(inv) == {"shared/both", "main/only", "prof/only"}
+    assert inv["shared/both"]["source"] == "profile"
+    assert inv["main/only"]["source"] == "main"
+    assert inv["prof/only"]["source"] == "profile"
+    from tools.skill_migration.migrate import subtree_identity_digest
+
+    assert inv["shared/both"]["digest"] == subtree_identity_digest(
+        snap["profile_manifest"], "shared/both")
+    assert inv["main/only"]["digest"] == subtree_identity_digest(
+        snap["main_manifest"], "main/only")
+    # id stability across Migration objects — inventory is NOT an input
+    m2 = _mk_migration(tmp, prof, cfg)
+    snap2 = m2.freeze()
+    assert snap2["snapshot_id"] == snap["snapshot_id"]
+    assert snap2["effective_inventory"] == inv
+    # the frozen artifact on disk carries the inventory
+    art = json.loads(Path(snap["artifact_path"]).read_bytes())
+    assert art["effective_inventory"] == inv
+
+
+def test_verify_final_resolution_checks(install, monkeypatch):
+    """FIX 4 (§1.4 steps 6/8): post-mutation every pre-overlay resolved
+    skill must still resolve byte-identically — main drift under a
+    class-a fall-through, class-c fall-through vs the approval-bound
+    main digest, and resolution loss of a profile-only skill are all
+    caught."""
+    tmp, main, prof, _, _ = install
+    key = tmp / "k.key"
+    monkeypatch.setattr(ap, "DEFAULT_KEY_PATH", key)
+    ap.ensure_key(key)
+    cfg = tmp / "profiles" / "alpha" / "config.json"
+    cfg.write_bytes(b"{}")
+    make_skill(main, "apple/ident", {"SKILL.md": b"same"})
+    make_skill(prof, "apple/ident", {"SKILL.md": b"same"})     # a
+    make_skill(main, "apple/stale", {"SKILL.md": b"main-version"})
+    make_skill(prof, "apple/stale", {"SKILL.md": b"profile-version"})  # b->c
+    make_skill(prof, "solo/only", {"SKILL.md": b"solo"})        # d
+    m = _tool_migration("alpha", prof, main, cfg, tmp / "ws")
+    m._acquire_locks()
+    try:
+        snap = m.freeze()
+        receipt = m.backup(snap)
+        m.verify_backup(receipt, snap)
+        from tools.skill_migration_tool import _expansion_lines, mf_manifest_skill_digest
+
+        exp_digest = hashlib.sha256("\n".join(_expansion_lines(snap)).encode()).hexdigest()
+        records = [
+            ap.mint_record({
+                "kind": "expansion", "profile": "alpha", "skill": "*",
+                "snapshot_id": snap["snapshot_id"],
+                "receipt": receipt["archive_digest"],
+                "receipt_manifest_digest": receipt["manifest_digest"],
+                "expansion_digest": exp_digest, "decision": "approved",
+            }),
+            ap.mint_record({
+                "kind": "approved-stale", "profile": "alpha",
+                "skill": "apple/stale",
+                "snapshot_id": snap["snapshot_id"],
+                "profile_digest": snap["classification"]["apple/stale"]["profile_digest"],
+                "main_digest": mf_manifest_skill_digest(snap, "apple/stale"),
+                "sibling_evidence": [],
+                "receipt": receipt["archive_digest"],
+                "receipt_manifest_digest": receipt["manifest_digest"],
+                "decision": "approved",
+            }),
+        ]
+        gate = m.check_approvals(snap, receipt, records, exp_digest)
+        assert gate["approved"], gate
+        assert gate["classification"]["apple/stale"]["class"] == "c"
+        mutation = m.mutate(snap, receipt, gate)
+        assert m.verify_final(snap, gate, mutation) == []
+        f_digest = m.complete(snap, mutation, [])
+    finally:
+        m._release_locks()
+    assert f_digest
+    assert not (prof / "apple" / "ident").exists()
+    assert not (prof / "apple" / "stale").exists()
+    assert (prof / "solo" / "only").exists()
+    # (b) main drift under a CLASS-A fall-through is a resolution change
+    (main / "apple" / "ident" / "SKILL.md").write_bytes(b"main drifted")
+    m2 = _tool_migration("alpha", prof, main, cfg, tmp / "ws")
+    diffs = m2.verify_final(snap, gate, mutation)
+    assert any("resolution changed: apple/ident (profile -> main)" in d for d in diffs), diffs
+    # (c) main drift under the CLASS-C approval-bound digest aborts
+    (main / "apple" / "ident" / "SKILL.md").write_bytes(b"same")  # restore
+    (main / "apple" / "stale" / "SKILL.md").write_bytes(b"main changed too")
+    diffs = m2.verify_final(snap, gate, mutation)
+    assert any(
+        "class-c apple/stale fall-through digest != approval-bound main digest" in d
+        for d in diffs
+    ), diffs
+    # restore main; the bound digest matches again -> only (d) remains
+    (main / "apple" / "stale" / "SKILL.md").write_bytes(b"main-version")
+    assert m2.verify_final(snap, gate, mutation) == []
+    # (d) losing a profile-only skill entirely is a resolution loss
+    shutil.rmtree(prof / "solo" / "only")
+    diffs = m2.verify_final(snap, gate, mutation)
+    assert any("resolution lost: solo/only (was profile)" in d for d in diffs), diffs
+
+
+def test_snapshot_without_inventory_fails_closed(install, monkeypatch):
+    """GPT FINAL r1 drill: a snapshot WITHOUT the §1.4-1 effective
+    inventory (an older build's frozen artifact can share the same
+    snapshot id while lacking the field) must NOT pass step-8
+    verification — missing evidence is a diff, never a silent pass."""
+    tmp, main, prof, _, cfg = install
+    key = tmp / "k.key"
+    monkeypatch.setattr(ap, "DEFAULT_KEY_PATH", key)
+    ap.ensure_key(key)
+    make_skill(main, "s")
+    make_skill(prof, "s")
+    m = _mk_migration(tmp, prof, cfg)
+    m._acquire_locks()
+    try:
+        snap = m.freeze()
+        receipt = m.backup(snap)
+        m.verify_backup(receipt, snap)
+        from tools.skill_migration_tool import _expansion_lines
+
+        exp_digest = hashlib.sha256("\n".join(_expansion_lines(snap)).encode()).hexdigest()
+        records = [ap.mint_record({
+            "kind": "expansion", "profile": "alpha", "skill": "*",
+            "snapshot_id": snap["snapshot_id"],
+            "receipt": receipt["archive_digest"],
+            "receipt_manifest_digest": receipt["manifest_digest"],
+            "expansion_digest": exp_digest, "decision": "approved",
+        })]
+        gate = m.check_approvals(snap, receipt, records, exp_digest)
+        mutation = m.mutate(snap, receipt, gate)
+        assert m.verify_final(snap, gate, mutation) == []
+        # strip the inventory -> the same id, older-build shape: verify
+        # must REFUSE (and complete() therefore never records F)
+        old = json.loads(json.dumps({k: v for k, v in snap.items()
+                                     if k != "effective_inventory"}))
+        assert "effective_inventory" not in old
+        diffs = m.verify_final(old, gate, mutation)
+        assert diffs == [
+            "snapshot has no pre-overlay effective inventory "
+            "(§1.4 step 1) — resolution cannot be verified"
+        ], diffs
+        with pytest.raises(MigrationRefused, match="step-8 verification failed"):
+            m.complete(old, mutation, diffs)
+        # GPT FINAL r3 fold: a PRESENT-but-empty inventory on a NON-empty
+        # installation is malformed — it must NOT silently pass (the
+        # inventory is a derived fact, verified by recomputation)
+        malformed = dict(old)
+        malformed["effective_inventory"] = {}
+        diffs = m.verify_final(malformed, gate, mutation)
+        assert diffs == [
+            "pre-overlay effective inventory does not match the frozen "
+            "manifests (§1.4 step 1) — recorded inventory is not the "
+            "recomputed derivation"
+        ], diffs
+        # a genuinely skill-empty installation records {} AND recomputes to
+        # {} — complete vacuous evidence, verified clean end-to-end
+        empty_main = prof.parent / "empty-main"
+        empty_prof = prof.parent / "empty-prof"
+        empty_main.mkdir(exist_ok=True)
+        empty_prof.mkdir(exist_ok=True)
+        (empty_prof / "loose-file").write_bytes(b"keep me")
+        m_e = Migration(profile_name="alpha", profile_root=empty_prof,
+                        main_root=empty_main, workspace=tmp / "ws-empty",
+                        config_getter=m.config_getter,
+                        config_setter=m.config_setter)
+        m_e._acquire_locks()
+        try:
+            snap_e = m_e.freeze()
+            assert snap_e["effective_inventory"] == {}
+            rec_e = m_e.backup(snap_e)
+            m_e.verify_backup(rec_e, snap_e)
+            gate_e = m_e.check_approvals(snap_e, rec_e, [], "e")
+            gate_e["classification"] = snap_e["classification"]
+            gate_e["approved"] = True  # exercised via the dict the mutator consumes
+            mut_e = m_e.mutate(snap_e, rec_e, gate_e)
+            assert m_e.verify_final(snap_e, gate_e, mut_e) == []
+        finally:
+            m_e._release_locks()
+    finally:
+        m._release_locks()
+
+
+def test_cli_approved_stale_nested_skill_path(install, monkeypatch):
+    """FIX 2 CLI drill: `approve --kind approved-stale --skill S` takes a
+    SKILL rel-path (nested) — recomputed facts bind, the promotion
+    deletes exactly that skill subtree."""
+    import io as _io
+
+    import tools.skill_migration_tool as smt
+
+    tmp, main, prof, _, cfg = install
+    key = tmp / "k.key"
+    monkeypatch.setattr(ap, "DEFAULT_KEY_PATH", key)
+    ap.ensure_key(key)
+    make_skill(main, "apple/ident", {"SKILL.md": b"same"})
+    make_skill(prof, "apple/ident", {"SKILL.md": b"same"})                 # a
+    make_skill(main, "apple/stale", {"SKILL.md": b"main-version"})
+    make_skill(prof, "apple/stale", {"SKILL.md": b"profile-version"})      # b
+    make_skill(prof, "apple/keep", {"SKILL.md": b"prof-only"})             # d
+    base = ["--profile", "alpha", "--profile-root", str(prof),
+            "--main-root", str(main), "--profile-config", str(cfg),
+            "--workspace", str(tmp / "ws")]
+    rc = smt.main(["backup"] + base)
+    assert rc == 0
+    monkeypatch.setattr("sys.stdin", _io.StringIO("yes\n"))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    rc = smt.main(["approve", "--kind", "expansion"] + base)
+    assert rc == 0
+    monkeypatch.setattr("sys.stdin", _io.StringIO("yes\n"))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    rc = smt.main(["approve", "--kind", "approved-stale",
+                   "--skill", "apple/stale"] + base)
+    assert rc == 0
+    rc = smt.main(["run"] + base)
+    assert rc == 0
+    assert not (prof / "apple" / "ident").exists()   # class-a deleted
+    assert not (prof / "apple" / "stale").exists()   # class-c deleted (nested)
+    assert (prof / "apple" / "keep").exists()        # class-d kept
+    assert (prof / "apple").is_dir()

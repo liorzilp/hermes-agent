@@ -65,30 +65,77 @@ def _save_approval(workspace: Path, minted: dict) -> dict:
     return record
 
 
+def _parse_config(cfg_path: Path) -> dict:
+    """Parse a profile config as YAML (a ``.json`` config parses too —
+    YAML is a JSON superset). None/empty documents read as ``{}``."""
+    from hermes_yaml import safe_load
+
+    text = cfg_path.read_bytes()
+    cfg = safe_load(text) if text.strip() else None
+    if cfg is None:
+        return {}
+    if not isinstance(cfg, dict):
+        raise ValueError(f"profile config is not a mapping: {cfg_path}")
+    return cfg
+
+
 def _make_migration(args) -> Migration:
     from tools.skill_migration.migrate import Migration
 
     def getter() -> dict:
         cfg_path = Path(args.profile_config)
         if cfg_path.exists():
-            cfg = json.loads(cfg_path.read_bytes())
+            cfg = _parse_config(cfg_path)
         else:
             cfg = {}
-        return cfg.get("skills", {})
+        return cfg.get("skills", {}) or {}
 
     def setter(overlay: bool) -> None:
-        cfg_path = Path(args.profile_config)
-        cfg = {}
-        if cfg_path.exists():
-            cfg = json.loads(cfg_path.read_bytes())
-        cfg.setdefault("skills", {})
-        if overlay:
-            cfg["skills"]["overlay"] = True
-        else:
-            cfg["skills"].pop("overlay", None)
         from tools.skill_migration.durability import durable_replace_bytes
 
-        durable_replace_bytes(cfg_path, json.dumps(cfg, indent=1).encode())
+        cfg_path = Path(args.profile_config)
+        if cfg_path.suffix == ".json":
+            # JSON configs keep JSON output (fixtures read back with
+            # json.loads); YAML is a superset, so the parse still works.
+            cfg = _parse_config(cfg_path) if cfg_path.exists() else {}
+            cfg.setdefault("skills", {})
+            if overlay:
+                cfg["skills"]["overlay"] = True
+            else:
+                cfg["skills"].pop("overlay", None)
+            durable_replace_bytes(cfg_path, json.dumps(cfg, indent=1).encode())
+            return
+        # YAML config: round-trip PRESERVING the owner's file — comments,
+        # ordering, and unrelated keys survive; only ``skills.overlay`` is
+        # set or removed (a full-file rewrite that drops comments is NOT
+        # acceptable for owner-maintained configs)
+        from io import StringIO
+
+        from hermes_yaml import roundtrip_yaml
+
+        yaml = roundtrip_yaml()
+        data = None
+        if cfg_path.exists():
+            text = cfg_path.read_text(encoding="utf-8")
+            if text.strip():
+                data = yaml.load(text)
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError(f"profile config is not a mapping: {cfg_path}")
+        skills = data.get("skills")
+        if skills is None:
+            skills = {}
+            data["skills"] = skills
+        if not isinstance(skills, dict):
+            raise ValueError(f"'skills' section is not a mapping: {cfg_path}")
+        if overlay:
+            skills["overlay"] = True
+        else:
+            skills.pop("overlay", None)
+        out = StringIO()
+        yaml.dump(data, out)
+        durable_replace_bytes(cfg_path, out.getvalue().encode("utf-8"))
 
     return Migration(
         profile_name=args.profile,
@@ -146,28 +193,29 @@ def _cmd_backup_locked(args, m) -> int:
 
 
 def mf_manifest_skill_digest(snap: dict, skill: str) -> str:
-    import hashlib as _h
+    from tools.skill_migration.migrate import manifest_skill_file_digest
 
-    subs = {
-        rel: e["sha256"]
-        for rel, e in snap["main_manifest"]["entries"].items()
-        if e.get("type") == "file" and (rel == skill or rel.startswith(skill + "/"))
-    }
-    return _h.sha256(json.dumps(subs, sort_keys=True).encode()).hexdigest()
+    return manifest_skill_file_digest(snap["main_manifest"], skill)
+
+
+def _expansion_lines(snap: dict) -> list[str]:
+    """§1.4-5 canonical expansion: main ACTIVE skills under the loader's
+    discovery rule (any depth; protocol dirs like ``.archive`` are never
+    skills) + class-d profile deltas. ONE shared rule with classification."""
+    from tools.skill_migration.migrate import enumerate_skills
+
+    cls = snap["classification"]
+    active_main = enumerate_skills(snap["main_manifest"])  # sorted
+    lines = [f"main-active-skill:{n}" for n in active_main]
+    lines += [f"profile-delta:{n}" for n in sorted(cls) if cls[n]["class"] == "d"]
+    return lines
 
 
 def _compute_expansion(m) -> str:
     """In-process canonical ordered expansion list (no subprocess: sys.path
     fragility)."""
     snap = m.freeze()
-    cls = snap["classification"]
-    active_main = sorted(
-        name for name, e in snap["main_manifest"]["entries"].items()
-        if "/" not in name and e["type"] == "dir"
-    )
-    lines = [f"main-active-skill:{n}" for n in active_main]
-    lines += [f"profile-delta:{n}" for n in sorted(cls) if cls[n]["class"] == "d"]
-    return "\n".join(lines)
+    return "\n".join(_expansion_lines(snap))
 
 
 def cmd_approve(args) -> int:
@@ -270,14 +318,7 @@ def cmd_expansion(args) -> int:
 
 def _cmd_expansion_locked(args, m) -> int:
     snap = m.freeze()
-    cls = snap["classification"]
-    active_main = sorted(
-        name for name, e in snap["main_manifest"]["entries"].items()
-        if "/" not in name and e["type"] == "dir"
-    )
-    lines = [f"main-active-skill:{n}" for n in active_main]
-    lines += [f"profile-delta:{n}" for n in sorted(cls) if cls[n]["class"] == "d"]
-    print("\n".join(lines))
+    print("\n".join(_expansion_lines(snap)))
     return 0
 
 
