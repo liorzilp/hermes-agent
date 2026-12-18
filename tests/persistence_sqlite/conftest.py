@@ -1,5 +1,5 @@
 """Fixtures for the SQLite backend's tests: a backend over two profile stores under the test's HERMES_HOME, with
-the contract suites' two scopes, and a registry left empty after every test."""
+the contract suites' two scopes, and a registry left empty before and after every test."""
 
 from __future__ import annotations
 
@@ -49,5 +49,11 @@ def backend(scope_a, scope_b):
 
 @pytest.fixture(autouse=True)
 def _empty_registry():
+    # Before the test as well: a file that ran earlier in this process (the gateway
+    # suite's session flows) legitimately leaves live generations behind -- its store
+    # handles sit in per-profile process caches by design, one writer per file per
+    # process, released only at gateway shutdown. No test in this suite may see
+    # another file's registry state on either side of it.
+    _registry.close_all()
     yield
     _registry.close_all()

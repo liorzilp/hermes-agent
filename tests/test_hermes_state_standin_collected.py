@@ -78,6 +78,18 @@ def quiet(monkeypatch):
     monkeypatch.setattr(hermes_state, "_warned", True)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_registry():
+    # Before the test as well: a file that ran earlier in this process (the gateway
+    # suite's session flows) legitimately leaves live generations behind -- its store
+    # handles sit in per-profile process caches by design, one writer per file per
+    # process, released only at gateway shutdown. This file's close_all_stores() count
+    # is a process-global census, so no test here may see another file's generations.
+    close_all_stores()
+    yield
+    close_all_stores()
+
+
 def _run_bounded(tmp_path, scenario: str) -> str:
     """Run *scenario* in a child under the deadline; its stdout, or a failure carrying every thread's stack."""
     child = subprocess.run(

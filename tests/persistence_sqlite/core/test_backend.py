@@ -17,6 +17,7 @@ from persistence import (
     CorruptStoreError, MalformedSchema, PermanentStoreError, ProfileScope, SearchIndexCorrupt, StoreContention,
     StoreQuarantined, StoreReplaced, StoreUnavailable, TransientStoreError,
 )
+import persistence_assembly
 from persistence.sqlite import SQLiteBackend, translated
 from persistence.sqlite import _registry
 from hermes_constants import get_hermes_home
@@ -28,6 +29,34 @@ def test_a_profile_the_backend_holds_no_store_for_is_refused(backend):
     foreign = ProfileScope(profile_dir="/contract-homes/elsewhere", name="elsewhere")
     with pytest.raises(ValueError):
         backend.open(foreign)
+    assert _registry.stats()["live_generations"] == 0
+
+
+@pytest.fixture(scope="module")
+def process_cached_handle_from_an_earlier_file(tmp_path_factory):
+    """One process-cached store handle planted the way an earlier file in this process
+    leaves one behind: its session flows opened a home's state.db through the
+    per-profile process caches (the recovery cache and the assembly's shared backends),
+    which hold the handle for the process lifetime by design. Module scope plants it
+    before this module's per-test registry reset, exactly as cross-file state arrives --
+    after the file that opened it, before the test that must not see it. The home is a
+    module-private temporary directory (not the session sandbox), so the simulation
+    writes nothing outside its own containment; the module-end teardown unwinds the
+    process-cache entry and removes the home so the simulation itself leaves no residue
+    for later files (the reset the cure adds is what must do the hiding, not absence)."""
+    home = tmp_path_factory.mktemp("leftover-process-cache-home")
+    handle = persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home))
+    handle.state_meta.set("k", "left")  # the touch that mints the generation
+    yield handle
+    handle.close()
+    shutil.rmtree(home, ignore_errors=True)
+
+
+def test_a_process_cached_handle_an_earlier_file_left_never_reaches_a_test(
+        process_cached_handle_from_an_earlier_file):
+    # The publish-reconcile interaction: the gateway guard suite's four session flows
+    # each left one live generation, and this file's first test asserted a global zero.
+    # The suite's per-test reset owns the cure; the census assertion itself stands.
     assert _registry.stats()["live_generations"] == 0
 
 
