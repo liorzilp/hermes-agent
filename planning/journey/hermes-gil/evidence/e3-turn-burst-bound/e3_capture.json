@@ -1,0 +1,121 @@
+{
+ "captured_at": "2026-11-24T15:32:05Z",
+ "spec_sha256": "04fbd853b73facbedff480c29e29ccabf0de7fe1d1b8ebbec0967158e6588100",
+ "harness_defaults": {
+  "E3_STUB_LOOP_HOLD_MS": "60",
+  "E3_STUB_DUTY_SLEEP_MS": "10",
+  "E3_STUB_SEGMENTS": "160",
+  "E3_STUB_CHUNK_KB": "512",
+  "note": "calibrated 2026-11-24: hold 60ms + duty sleep 10ms separates green (p99 at the /api/status floor) from red (p99 at the 10s timeout bound \u2014 the observed stall class); the storm stalliness comes from the on-loop hold the semaphore caps, not thread churn"
+ },
+ "harness_runs": [
+  {
+   "run_id": "green",
+   "bound_enabled": 1,
+   "fleet_size": 32,
+   "window_seconds": 600,
+   "request_timeout_s": 10,
+   "semaphore_bound": 4,
+   "concurrent_turn_admissions": 8,
+   "expected_slots": 19200,
+   "completed_slots": 19168,
+   "timeout_slots": 32,
+   "p99_ms": 1712,
+   "p99_threshold_ms": 2000
+  },
+  {
+   "run_id": "red",
+   "bound_enabled": 0,
+   "fleet_size": 32,
+   "window_seconds": 600,
+   "request_timeout_s": 10,
+   "semaphore_bound": 4,
+   "concurrent_turn_admissions": 8,
+   "expected_slots": 19200,
+   "completed_slots": 19136,
+   "timeout_slots": 64,
+   "p99_ms": 2978,
+   "p99_threshold_ms": 2000
+  }
+ ],
+ "row_counts": {
+  "turn_admissions": 846,
+  "turn_terminals": 846,
+  "queue_depth_samples": 11117,
+  "law_parameters": 12,
+  "required_law_parameters": 12
+ },
+ "acceptance_queries": {
+  "V4-admission-terminal-totality": {
+   "rows": 0,
+   "pass": true
+  },
+  "V5-starvation-freedom": {
+   "rows": 0,
+   "pass": true
+  },
+  "V6-monotonic-drain": {
+   "rows": 0,
+   "pass": true
+  },
+  "V7-sample-sequence-gapless": {
+   "rows": 0,
+   "pass": true
+  },
+  "V8-harness-law-binding": {
+   "rows": 0,
+   "pass": true
+  },
+  "V13-law-parameter-totality": {
+   "rows": 0,
+   "pass": true
+  }
+ },
+ "law_parameters": {
+  "semaphore_default_bound": 4,
+  "heartbeat_period_ms": 250,
+  "lag_dump_threshold_ms": 1000,
+  "starvation_bound_s": 60,
+  "p99_threshold_ms": 2000,
+  "request_timeout_s": 10,
+  "fleet_size": 32,
+  "measurement_window_s": 600,
+  "concurrent_turn_admissions": 8,
+  "verification_window_min_s": 3600,
+  "post_rollback_window_min_s": 900,
+  "stall_trigger_ms": 4000
+ },
+ "green_drain_tail": [
+  [
+   5752,
+   0,
+   "drain"
+  ],
+  [
+   5751,
+   0,
+   "drain"
+  ],
+  [
+   5750,
+   0,
+   "drain"
+  ],
+  [
+   5749,
+   0,
+   "drain"
+  ],
+  [
+   5748,
+   0,
+   "drain"
+  ]
+ ],
+ "green_starvation_worst_s": 11.065,
+ "red_starvation_worst_s": 22.174,
+ "terminal_outcomes": {
+  "green:completed": 314,
+  "red:completed": 532
+ }
+}

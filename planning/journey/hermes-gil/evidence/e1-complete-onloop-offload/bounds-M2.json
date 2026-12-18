@@ -1,0 +1,23 @@
+{
+ "card": "t_5f846db4",
+ "frozen_at": "2026-12-10",
+ "doctrine": "the E5 kit22 criterion-7 discipline: every delivered byte pinned; proof-M2.py re-derives the digests on every run; a changed byte is a reviewed supersession, never a quiet edit",
+ "per_file": {
+  "tests/hermes_state/test_prefix_upper_bound.py": "99a5cd135601ef387952df3c619e9754889d814a08710b88f51979c99aa26346",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/README-M2.md": "b0349ef19112573e47226d3a959a79fe1591bebd2e9a56119a00995c95122d51",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/proof-M2.py": "87d5f106103d70db51b77ee04bb6f0a28c517f6f500f3b2b56642e9130744547",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/freeze_bounds.py": "e558bd979da2db257779eccb5295990db003efcdde807e78d1d87f6cb2a04981",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/m1-proof-supersession.output": "19965e3441102cf0f0c31bd9493d999537fe21056be685d8d79771a48e1d5100",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/machine-state.txt": "bdfe2a8aad55ea61bf0035ba2a241b288dd6404fd587c2c678424fe1227d5984",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/prefix-probe.output": "78193cb39b1f558ae9676729471668650a5966513fb738373c7a5f8d72b1b54c",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/raise-path-probe.output": "0add2fb133fc511a4051930e42ed4d6bcaa5eb35d576ce982bd305fa6b80e498",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/regression-slice-ab.txt": "8c49299599c7810e07c51d87d41eb0e7a885469c73305333257c13742c92fec3",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/regression-slice-baseline.output": "bb066ec790bb05242c5458211be9f74e1a1eba034290b9299f1963c7c4f26c9a",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/regression-slice-m2.output": "2535da102bc6c851e4b7799184cf3522223527bcacb8fc8f188032eef1357d0e",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/regression-touched.output": "c5a804e70826f801dbd16f6573125e1086bc2421d7c71c799406e29d095d28df",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/t1-suite-census.json": "538465f19e92bedccce2f0ac0d12eba3912162b2aa851b39691109808aa63ebe",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/t1-suite.output": "b6d5825393b5180a917b1ea714b21c5415e5d1f284c5d8445b6da8018ea381eb",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/t5-live-era1.output": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-m2/t5-live-era2.output": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ }
+}

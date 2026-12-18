@@ -2080,6 +2080,11 @@ DEFAULT_CONFIG = {
         "loop_watchdog_probe_interval_s": 30.0,
         "loop_watchdog_probe_timeout_s": 10.0,
         "loop_watchdog_max_strikes": 3,
+        # Loop-lag diagnostic (hermes-gil E2): 250 ms schedule-vs-run heartbeat; a lag above the
+        # 1 s dump threshold writes a named-thread dump under logs/loop-lag/ and one
+        # lag_dump_records row — log + dump, no process exit. Diagnostic, not a backstop, so it
+        # is independent of loop_watchdog above.
+        "loop_lag_watchdog": True,
         # Debug: flag SessionDB calls made on the event loop ("warn" logs each site once, "raise" fails it).
         "sessiondb_loop_guard": "off",
         # Allow all users without allowlists (security opt-in).

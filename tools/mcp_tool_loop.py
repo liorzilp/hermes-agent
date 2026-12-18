@@ -119,6 +119,11 @@ def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
             coro_or_factory.close()
         raise RuntimeError("MCP event loop is not running")
     coro = coro_or_factory() if callable(coro_or_factory) else coro_or_factory
+    # A serving session that triggered this connect stamps ITS session source into the loop task,
+    # so the stdio children it spawns carry the session's marker (t_d34b69b2).  A no-session
+    # caller (boot discovery, reconcile) wraps untouched: the spawn env stays fail-closed.
+    from tools.mcp_tool_session_env import wrap_coro_with_spawn_env
+    coro = wrap_coro_with_spawn_env(coro)
     future = safe_schedule_threadsafe(coro, loop, logger=logger, log_message="MCP scheduling failed")
     if future is None:
         raise RuntimeError("MCP event loop unavailable (failed to schedule)")
@@ -145,7 +150,15 @@ def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
 def _signal_reconnect(server: Any) -> bool:
     """Ask a server task to rebuild its transport, thread-safely: the event lives on the MCP loop,
     so set via ``call_soon_threadsafe`` when it runs (direct ``.set()`` otherwise). False when the
-    server has no reconnect machinery."""
+    server has no reconnect machinery.
+
+    A caller serving a session (a chat tool call reviving a parked transport) also hands the
+    server the calling session's env refs, so the revival spawns with THAT session's marker
+    (t_d34b69b2); a waker that binds no session stamps ``None`` — the rebuild stays fail-closed
+    instead of reusing a stale session's marker."""
+    from tools.mcp_tool_session_env import stamp_wake_session_env
+
+    stamp_wake_session_env(server)
     event = getattr(server, "_reconnect_event", None)
     if event is None:
         return False

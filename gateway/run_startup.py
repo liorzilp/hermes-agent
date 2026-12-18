@@ -29,7 +29,9 @@ from gateway.restart import (
 from gateway.run_shutdown import _log_suppressed, _send_error
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
-    DEFAULT_HEARTBEAT_INTERVAL_S, loop_heartbeat_forever,
+    DEFAULT_HEARTBEAT_INTERVAL_S, DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS,
+    DEFAULT_LOOP_LAG_HEARTBEAT_PERIOD_MS, loop_heartbeat_forever,
+    start_loop_lag_watchdog,
 )
 from typing import Any, Dict, Optional, Tuple
 
@@ -705,8 +707,37 @@ class GatewayStartupMixin:
         return True
 
     def _start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
+        # The loop-lag diagnostic watcher (hermes-gil E2) is armed BEFORE the loop-liveness
+        # delegation: a diagnostic must survive an operator disabling the hard-exit backstop
+        # (``gateway.loop_watchdog: false`` returns early inside the guard stack).
+        config = getattr(self, "config", None)
+        self._start_loop_lag_watchdog(loop, config)
         from gateway.run_startup_liveness import start_loop_liveness_guards
         start_loop_liveness_guards(self, loop)
+
+    def _start_loop_lag_watchdog(self, loop: asyncio.AbstractEventLoop, config: Any) -> None:
+        """Arm the loop-lag diagnostic watcher (hermes-gil E2 law: schedule-vs-run heartbeat every
+        ``heartbeat_period_ms``; a lag above ``lag_dump_threshold_ms`` writes a named-thread dump
+        under ``logs/loop-lag/`` plus one ``lag_dump_records`` row — log + dump, never exits).
+
+        The period/threshold are the committed law values, not config: moving them off the law
+        would surface as V12 finding rows on the evidence query. Opt out entirely with
+        ``gateway.loop_lag_watchdog: false``; independent of ``gateway.loop_watchdog`` because a
+        diagnostic must survive an operator disabling the hard-exit backstop.
+        """
+        if config is not None and not getattr(config, "loop_lag_watchdog", True):
+            return
+        existing = getattr(self, "_loop_lag_watchdog", None)
+        if existing is not None and existing.is_alive():
+            return
+        try:
+            self._loop_lag_watchdog = start_loop_lag_watchdog(
+                loop,
+                heartbeat_period_ms=DEFAULT_LOOP_LAG_HEARTBEAT_PERIOD_MS,
+                lag_dump_threshold_ms=DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS,
+            )
+        except Exception:
+            logger.debug("Failed to start gateway loop lag watchdog", exc_info=True)
 
     def _stop_loop_liveness_guards(self) -> None:
         """Disarm lifetime liveness guards before shutdown can load the loop — including the
@@ -715,6 +746,7 @@ class GatewayStartupMixin:
             ("_loop_liveness_watchdog", "stop", "stop gateway loop liveness watchdog"),
             ("_loop_floor_timer_handle", "cancel", "cancel gateway loop floor timer"),
             ("_loop_heartbeat_task", "cancel", "cancel gateway loop heartbeat task"),
+            ("_loop_lag_watchdog", "stop", "stop gateway loop lag watchdog"),
         ):
             guard = getattr(self, attr, None)
             setattr(self, attr, None)

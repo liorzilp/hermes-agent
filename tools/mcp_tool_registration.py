@@ -359,11 +359,14 @@ def _resolve_name_collisions(name: str, candidates: list[_Candidate]) -> list[_C
 
 
 def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: Callable,
-                         scope: Callable[[], Optional[str]], lazy: bool, key=None, execution_timeout=None) -> list[str]:
+                         scope: Callable[[], Optional[str]], lazy: bool, key=None, execution_timeout=None,
+                         deadline_floor: Optional[Callable] = None) -> list[str]:
     """Register candidates under toolset ``mcp-{name}``; returns the names that landed. The
     ownership pre-check is advisory (servers connect in parallel): ``registry.register()`` is
     the atomic gate and its verdict is re-read after every call. *key* is the connection whose
-    ``_server_tool_scopes`` records the registering scope (default: this scope's own)."""
+    ``_server_tool_scopes`` records the registering scope (default: this scope's own).
+    ``deadline_floor`` lowers-bound the executor's per-batch deadline for these tools (the
+    parked surface's reconnect affordance blocks up to its wake budget)."""
     from tools.registry import registry
     toolset_name = f"mcp-{name}"
     registered: list[str] = []
@@ -387,7 +390,7 @@ def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: C
         registry.register(
             name=c.registry_name, toolset=toolset_name, schema=c.schema, handler=c.handler, check_fn=check_fn,
             is_async=False, description=c.schema.get("description") or "", scope=scope_value,
-            execution_timeout=execution_timeout)
+            execution_timeout=execution_timeout, deadline_floor=deadline_floor)
         if registry.get_toolset_for_tool(c.registry_name) == toolset_name:
             _track_mcp_tool_server(c.registry_name, name)
             if scope_value is not None:

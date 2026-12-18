@@ -1,0 +1,7 @@
+{
+ "_derivation": "The M2 GREEN census: the T1-guard-suite passed (run-20261210-m2/t1-suite.output, '4 passed'), and each flow's assertion is exactly 'the census stayed empty' — a green run therefore records NO door sites. This is the flipped state of run-20261210/t1-suite-census.json (M1's RED census, 11 doors over 4 flows).",
+ "test_chat_admission_and_turn_settlement_never_touch_sqlite_on_the_loop": [],
+ "test_a_replayed_terminal_turn_reads_its_result_off_the_loop": [],
+ "test_the_authority_claim_pump_reads_off_the_loop": [],
+ "test_the_pending_publish_route_reads_its_snapshot_off_the_loop": []
+}

@@ -1,0 +1,6 @@
+=== green run 1 (post-fold, 16:23:01) ===
+PERMIT_LEAK_PROBE: PASS (no_wedge=True, handle_release_once=idempotent, handle_finalizer=reclaims, admit_exception_release=present)
+exit:0
+=== green run 2 (post-fold, 16:23:03) ===
+PERMIT_LEAK_PROBE: PASS (no_wedge=True, handle_release_once=idempotent, handle_finalizer=reclaims, admit_exception_release=present)
+exit:0

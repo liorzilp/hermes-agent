@@ -149,6 +149,13 @@ async def _connect_server(name: str, config: dict) -> _core.MCPServerTask:
     """Create an MCPServerTask, start it, return once ready (tear down with ``server.shutdown()``
     on the same loop). Raises on bad config, missing HTTP support or connect failure."""
     server = _core.MCPServerTask(name)
+    # A serving session that triggered this connect (a chat tool call's lazy start, a scoped
+    # registration) stamped its env refs into THIS task: the run task inherits them, so every
+    # stdio child it spawns carries the session's marker (t_d34b69b2).  No session bound here
+    # (boot discovery, the reconcile chore, probes) leaves the field None — fail-closed.
+    from tools.mcp_tool_session_env import current_spawn_env
+
+    server._session_spawn_env = current_spawn_env()
     claim = _core._connect_server_claim.get()
     if claim is not None:
         claim(server)
@@ -190,6 +197,12 @@ def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bo
     loop = _loop._running_loop() if server._is_recycled_stdio() else None
     if loop is None:
         return False
+
+    # The serving session waking a recycled transport hands it ITS env refs, so the respawned
+    # child carries that session's marker (t_d34b69b2) — same handoff as _signal_reconnect.
+    from tools.mcp_tool_session_env import stamp_wake_session_env
+
+    stamp_wake_session_env(server)
 
     def _wake() -> None:
         server._ready.clear()
@@ -314,11 +327,18 @@ def _get_connected_server_for_call(server_name: str) -> Optional[_core.MCPServer
 
     Also the single first-use connect point for lazy (schema-cache registered) servers, so raw tool calls
     AND the resource/prompt utility handlers all trigger the deferred spawn (#56832).
-    """
+
+    A lazy key with an EXISTING parked task never re-enters the lazy connect: a parked run task
+    (a first-use connect that failed recoverably) self-probes and is woken by the parked
+    surface's session-scoped wake; spawning a second ``_discover_and_register_server`` task for
+    the same key would race it with duplicate children (t_623aba9b)."""
     with _core._lock:
         key = _resolve_server_key(server_name)
         server = _core._servers.get(key)
         is_lazy = key in _core._lazy_server_configs
+    if (is_lazy and server is not None and getattr(server, "_park_reason", None) is not None
+            and not server._shutdown_event.is_set()):
+        return server  # parked: the parked surface's wake owns the revival
     if is_lazy and (server is None or server.session is None):
         _ensure_lazy_server_connected(server_name)
     elif server is not None and server.session is None and server._is_recycled_stdio():
@@ -892,6 +912,12 @@ def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runt
             entry["tools"] = lazy_tools[name]
         # Parked on a rejected OAuth credential: the one failure only the user can fix (sign in again).
         entry["needs_auth"] = bool(server is not None and not live and server._auth_park is not None)
+        if parked and server is not None:
+            # The parked surface (t_623aba9b): what sessions CAN still call while the entry is
+            # parked — the optimistic cache listing plus the reconnect affordance — and why.
+            surface = sorted(getattr(server, "_parked_surface_names", None) or [])
+            entry["park_reason"] = server._park_reason
+            entry["parked_tools"] = surface
         result.append(entry)
     return result
 

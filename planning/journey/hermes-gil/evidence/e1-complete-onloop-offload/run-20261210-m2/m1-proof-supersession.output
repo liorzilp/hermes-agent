@@ -1,0 +1,13 @@
+# M1 proof.py re-run at the M2-converted tree (the designed supersession record, 2026-12-10)
+# M1's own docstring: 'The M2 card's landing (the off-loop conversion) flips both expectations; its proof asserts 4 passed.'
+T1 tail: 4 passed in 9.86s
+prefix probe tail: 3 passed in 2.88s
+raise-path probe: RAISE_MODE_REFUSES_ON_LOOP + WORKER_THREAD_CLEAN
+T5 live: both eras exit 0, empty output
+bounds: 16 pinned files match
+FAIL: T1 unexpectedly green on the unconverted tree (M2 landed? update this proof)
+FAIL: T1 flow count is not 4: 0 (4 passed in 9.86s)
+FAIL: T1 failures are not all census refusals: 0/4 (mechanical failure?)
+FAIL: prefix probe tail is not "1 failed, 2 passed": 3 passed in 2.88s
+FAIL: prefix probe did not refuse the SCAN plan at the SEARCH assertion
+M1-proof exit code: 1 (nonzero: its RED expectations are flipped by design; its bounds check still passes)

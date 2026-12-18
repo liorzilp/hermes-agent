@@ -1,0 +1,59 @@
+=== suite scope: 43 test files ===
+tests/gateway/test_admission_result_reply_once.py
+tests/gateway/test_adversarial_responses_eviction.py
+tests/gateway/test_api_admission_queued_on_drain.py
+tests/gateway/test_api_authority_continuity.py
+tests/gateway/test_api_canonical_projection.py
+tests/gateway/test_api_chat_run_owner.py
+tests/gateway/test_api_compressed_receipt_history.py
+tests/gateway/test_api_cutover_contract.py
+tests/gateway/test_api_cutover_results.py
+tests/gateway/test_api_doors_logical_owner.py
+tests/gateway/test_api_idempotency_after_delete.py
+tests/gateway/test_api_idle_retirement.py
+tests/gateway/test_api_image_capture_lease.py
+tests/gateway/test_api_image_delete_scale.py
+tests/gateway/test_api_image_mislabelled_mime.py
+tests/gateway/test_api_media_admission_bounds.py
+tests/gateway/test_api_media_profile_scope.py
+tests/gateway/test_api_media_retention.py
+tests/gateway/test_api_model_lock_fallback.py
+tests/gateway/test_api_observe_settled.py
+tests/gateway/test_api_relay_metadata_handoff.py
+tests/gateway/test_api_responses_replay_frozen_tool_events.py
+tests/gateway/test_api_retired_media.py
+tests/gateway/test_api_room_policy_settings.py
+tests/gateway/test_api_route_heal_minted.py
+tests/gateway/test_api_session_compression_exhaustion.py
+tests/gateway/test_api_settled_history_release.py
+tests/gateway/test_api_settled_payload_compaction.py
+tests/gateway/test_api_settled_row_retention.py
+tests/gateway/test_api_synthetic_nudge_receipt.py
+tests/gateway/test_authority_pause_recovery.py
+tests/gateway/test_config.py
+tests/gateway/test_no_onloop_sqlite.py
+tests/gateway/test_owner_loop_writes_create_api.py
+tests/gateway/test_parked_profile_unserved_ingress.py
+tests/gateway/test_peer_client_approvals.py
+tests/gateway/test_preclaim_conflict_settles_head.py
+tests/gateway/test_responses_chain_api_content.py
+tests/gateway/test_responses_idem_replay_record.py
+tests/gateway/test_responses_output_order.py
+tests/gateway/test_session_authority_cancel_settlement.py
+tests/gateway/test_session_group_discard_refused_admission.py
+tests/gateway/test_settlement_lock_liveness.py
+=== tree: testcopy ===
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_chat_admission_and_turn_settlement_never_touch_sqlite_on_the_loop
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_a_replayed_terminal_turn_reads_its_result_off_the_loop
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_the_authority_claim_pump_reads_off_the_loop
+249 passed, 1 skipped, 1 warning, 3 errors in 66.76s (0:01:06)
+=== tree: baseline ===
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_chat_admission_and_turn_settlement_never_touch_sqlite_on_the_loop
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_a_replayed_terminal_turn_reads_its_result_off_the_loop
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_the_authority_claim_pump_reads_off_the_loop
+249 passed, 1 skipped, 1 warning, 3 errors in 65.39s (0:01:05)
+=== tree: work ===
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_chat_admission_and_turn_settlement_never_touch_sqlite_on_the_loop
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_a_replayed_terminal_turn_reads_its_result_off_the_loop
+ERROR tests/gateway/test_no_onloop_sqlite.py::test_the_authority_claim_pump_reads_off_the_loop
+249 passed, 1 skipped, 1 warning, 3 errors in 76.18s (0:01:16)

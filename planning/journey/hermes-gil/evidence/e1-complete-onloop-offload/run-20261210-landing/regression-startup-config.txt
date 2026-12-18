@@ -1,0 +1,11 @@
+# startup/config family — landed tree
+# expect: 32 passed (M3 receipt)
+................................                                         [100%]
+=============================== warnings summary ===============================
+tests/gateway/test_sessiondb_loop_guard.py::test_guard_is_inert_until_installed
+  /Users/user/.hermes/hermes-agent/tests/gateway/test_sessiondb_loop_guard.py:63: DeprecationWarning: hermes_state.SessionDB is deprecated and is removed in v0.27.0; use persistence_assembly.open_persistence(profile_scope()), or open_persistence_reader(...) for read_only instead (https://hermes-agent.nousresearch.com/docs/developer-guide/plugins#hermes_state-deprecated-use-the-storage-interface).
+    from hermes_state import SessionDB
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+32 passed, 1 warning in 11.09s
+RC=0

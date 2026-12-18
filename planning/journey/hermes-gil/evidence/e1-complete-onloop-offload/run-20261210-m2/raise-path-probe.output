@@ -1,0 +1,2 @@
+RAISE_MODE_REFUSES_ON_LOOP: SessionDB read on the event-loop thread from /Users/user/.hermes/hermes-agent/planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/raise-path-probe.py:30
+WORKER_THREAD_CLEAN: the same door on a worker thread passes

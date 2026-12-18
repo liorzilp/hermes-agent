@@ -296,6 +296,35 @@ def row_turn_author(policy, row):
     return forward_author(policy)
 
 
+def bind_served_source_marker(authority, live_source) -> tuple:
+    """Bind the serving LOCAL session's receipt-derived kind into the CALLING context.
+
+    THE SERVING SESSION'S KIND AT THE SPAWN BOUNDARY (t_ff52faa8): the MCP session-scoped
+    marker transport (t_d34b69b2) stamps the child env from the CONNECT-SCHEDULING context;
+    the drain-scope cells a served session's spawn rides outside the rail's own turn bind
+    (the agent-build discovery before prepare binds, the parked revivals the executing task
+    fathers) scheduled with NO bound session, so every serving-gateway launch of a launch-
+    authenticated MCP server failed closed marker-less (the shim's CLASS-DENY — measured
+    2026-12-04 15:05:09, mcp-stderr.log line 1156). This binds the created surface — the
+    same value the Local rail's turn bind computes (t_7473c26b, ``local_session_surface``) —
+    as a RESTORING single-var token the caller resets in its ``finally``: the rail's later
+    ``set_session_vars`` bind (and its clearing finally) are untouched, and scopes that
+    serve no session (boot discovery, cron, detached probes) still fail closed — a
+    non-LOCAL platform, an unreceipted or adopted chat, an unreadable receipt, and every
+    empty surface return ``(None, None)`` and bind nothing.
+    """
+    from gateway.config import Platform
+    if getattr(live_source, 'platform', None) != Platform.LOCAL:
+        return None, None
+    from gateway.session_context import _VAR_MAP
+    from gateway.session_local import local_session_surface
+    surface = local_session_surface(authority.runner, live_source)
+    if not surface:
+        return None, None
+    var = _VAR_MAP['HERMES_SESSION_SOURCE']
+    return var, var.set(surface)
+
+
 async def execute_admission(authority, ref, row):
     busy_turn_started(row['admission_id'])
     from gateway.session_completion_notes import note_if_unviewed
@@ -359,6 +388,7 @@ async def execute_admission(authority, ref, row):
     captured = {}
     result_token = execution_result.set(captured)
     token = executing_admission.set(True)
+    marker_var, marker_token = bind_served_source_marker(authority, live.source)
     # This drain, not the handler's unwind, releases the turn's crash marker (see below).
     event._turn_marker_handoff = True
     handed = False
@@ -420,6 +450,8 @@ async def execute_admission(authority, ref, row):
         if not handed:
             await _release_turn_marker(authority, event)
         executing_admission.reset(token)
+        if marker_var is not None and marker_token is not None:
+            marker_var.reset(marker_token)
         execution_result.reset(result_token)
         api_execution.reset(api_token)
         admission_author.reset(author_token)

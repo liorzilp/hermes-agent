@@ -1,0 +1,23 @@
+{
+ "card": "t_cb84a5a0",
+ "frozen_at": "2026-12-10",
+ "doctrine": "the E5 kit22 criterion-7 discipline: every delivered byte pinned; proof.py re-derives the digests on every run; a changed byte is a reviewed supersession, never a quiet edit",
+ "per_file": {
+  "tests/gateway/test_no_onloop_sqlite.py": "e4f70a6d0281248bd8f7ba650af6ed7e2f35e7acc04e4bd15a787d418392e878",
+  "tests/hermes_state/test_list_meta_prefix_range_scan.py": "1402eb508ebe051d496d9aaf81978162e94f1fe426ac46e5b1631557c85bf287",
+  "tests/hermes_state/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/proof.py": "3837a91130e3c9c9dee8297302a477c3a9966317b13b7730ee29a745ebd058ed",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/README.md": "a20d67e2eb4fb1a7923c39c318ab16ffbf69c0872693497f2fe009418d2e4ae6",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/raise-path-probe.py": "a5b71c7049fdbfa3d416c5b443d24b5da9fdb0e12144b0d0f927728f02e58e3c",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/extract_sites.py": "ac2a4142eefe86ad7c8f90144116621f768fcaee8dd11c12f96076c3d4e235c4",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/record_machine_state.py": "0bc9486f2977ac877f4d971c783a12572272deecba9285878f641946ff4874ab",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/t1-suite.output": "e59882085f08a34f01d343018d8f8ee6beb77134fe761f255ff27c6c8194f668",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/t1-suite-sites.txt": "8d265fd0dd414ec91b403245027ef3e084e6bce703286bd28a372581275684fb",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/t1-suite-census.json": "1a4ae186b617ab50d24ddcc665f46d8294dc410a9d50c14adf433730a6398d00",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/prefix-probe.output": "a551a3a1a1c1b8a6421a9204e999e7cbe43e8779916fc3e7c5d949fa44e6b8d1",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/raise-path-probe.output": "0add2fb133fc511a4051930e42ed4d6bcaa5eb35d576ce982bd305fa6b80e498",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/t5-live-era1.output": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/t5-live-era2.output": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210/machine-state.txt": "3dc1af34d0277395a64a650535bd2c9ac0a66094f265fb2c416326aafddf39f3"
+ }
+}

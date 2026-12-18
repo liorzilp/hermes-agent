@@ -2162,9 +2162,11 @@ def _dispatch_lane_task(
     except Exception as exc:
         from tools.process_registry import RestartSafeScopeUnavailable
 
-        # The host refused the spawn (no restart-safe scope): nothing about the
-        # card ran, so it must not spend the card's retry budget (#114720).
-        infrastructure = isinstance(exc, RestartSafeScopeUnavailable)
+        # The host refused the spawn (no restart-safe scope, or a workspace that
+        # overlaps the checkout — both host-level shapes, never the card's
+        # property): nothing about the card ran, so it must not spend the
+        # card's retry budget (#114720).
+        infrastructure = isinstance(exc, (RestartSafeScopeUnavailable, WorkspaceCheckoutOverlap))
         if infrastructure:
             _kb._log.warning("kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s", claimed.id, exc)
         if _record_task_failure(
@@ -2637,9 +2639,136 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
 
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
-    """The profile owner executes; this subprocess only waits for its receipt."""
+    """The profile owner executes; this subprocess only waits for its receipt.
+
+    ``-P`` (3.11+) keeps the spawn cwd off ``sys.path``: with ``-m`` alone the cwd is
+    ``sys.path[0]``, which made a task workspace importable and let one leftover
+    ``inspect.py`` shadow the stdlib for every worker in it (2026-11-04 crash class;
+    ``PYTHONSAFEPATH`` the env var is silently ignored on the same older interpreters,
+    so the flag — not an env var — is what is gated). Interpreters that do not know
+    ``-P`` reject it outright, so they are skipped and rely on the safe spawn cwd plus
+    the client's fail-closed guard for the same invariant. ``-P`` does NOT ignore
+    PYTHONPATH — and ``site`` imports ``sitecustomize`` from it before any module
+    code — so the dispatcher also scrubs workspace-resolving entries from the env
+    it hands the child (``_scrub_workspace_from_pythonpath``).
+    """
     import sys
-    return [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    argv = [sys.executable]
+    # UP036: the declared floor is 3.11, but the field has run this exact path on a
+    # 3.9 interpreter (2026-11-04 advisory evidence), where ``-P`` is a hard argv
+    # error — the gate keeps the flag layer safe below the floor; the client's
+    # fail-closed guard is the version-independent half.
+    if sys.version_info >= (3, 11):  # noqa: UP036
+        argv.append("-P")
+    argv += ["-m", "hermes_cli.kanban_worker_client"]
+    return argv
+
+
+def _worker_spawn_cwd() -> str:
+    """The directory the worker subprocess is launched from — never the task workspace.
+
+    With ``python -m`` the process cwd is ``sys.path[0]``, so a task-controlled
+    workspace as the cwd made every stdlib-name file there importable: one leftover
+    ``inspect.py`` crashed two workers inside ``import hermes_bootstrap``
+    (``AttributeError: module 'inspect' has no attribute 'signature'``, 2026-11-04 —
+    shared workspace t_5dcbfbc6, log t_c4dbaf17). The dispatcher's own checkout root is
+    the directory the PYTHONPATH pin below already places on the worker's ``sys.path``,
+    so launching from it adds no import surface; cron's external worker launches from
+    its repo root for the same reason (#112729). ``TERMINAL_CWD`` — not the process
+    cwd — keeps the worker's file tools and context loading anchored on the workspace.
+
+    The degenerate overlaps — a workspace that equals, contains, or sits
+    inside this checkout at an importable path — cannot satisfy "outside the
+    workspace" (the PYTHONPATH pin points here too, and ``-m`` resolves module
+    names from here before the client's guard can run);
+    ``_default_spawn`` refuses them up front (``WorkspaceCheckoutOverlap``)
+    instead of spawning into them.
+    """
+    return str(Path(__file__).resolve().parent.parent)
+
+
+class WorkspaceCheckoutOverlap(RuntimeError):
+    """The task workspace overlaps the dispatcher checkout — isolation is impossible.
+
+    Either direction breaks the invariant: a workspace that contains the
+    checkout (the spawn cwd, the PYTHONPATH pin and ``-m``'s package
+    resolution all land inside task-controlled bytes), or a workspace inside
+    the checkout at an importable path (the child imports whatever module
+    names the workspace's checkout-relative path spells — ``hermes_cli``
+    itself in the worst case). Host-level, never a property of the card's
+    work; callers that keep per-job retry budgets must not charge it — the
+    same accounting as ``RestartSafeScopeUnavailable`` (#114720).
+    """
+
+
+def _path_resolves_inside(entry: str, normalized_root: str) -> bool:
+    """True when *entry* (resolved, case-normalized) is *normalized_root* or under it.
+
+    The same containment semantics the worker client's fail-closed guard uses,
+    duplicated here because that guard may import nothing before it runs.
+    The root's trailing separators are stripped first: for the filesystem
+    root itself (``/`` -> ``""``) every absolute path then matches, which is
+    the truth — a workspace pinned at ``/`` contains the whole control plane
+    (``root + os.sep`` would otherwise build ``//`` and match nothing).
+    """
+    resolved = os.path.normcase(os.path.realpath(entry))
+    root = normalized_root.rstrip(os.sep)
+    return resolved == root or resolved.startswith(root + os.sep)
+
+
+def _workspace_overlaps_checkout(workspace_normalized: str, checkout_normalized: str) -> bool:
+    """True when the workspace and the checkout overlap in either direction.
+
+    ``checkout inside workspace`` refuses outright. ``workspace inside
+    checkout`` refuses only when the workspace's checkout-relative path is
+    importable — its first component does not start with ``.``: a dotted
+    directory is not a module name, so ``.worktrees``-style task workspaces
+    inside a repo are deliberately allowed through.
+    """
+    if _path_resolves_inside(checkout_normalized, workspace_normalized):
+        return True
+    if not _path_resolves_inside(workspace_normalized, checkout_normalized):
+        return False
+    rel = os.path.relpath(workspace_normalized, checkout_normalized)
+    if rel == os.curdir:
+        return True
+    return not rel.split(os.sep)[0].startswith(".")
+
+
+def _scrub_workspace_from_pythonpath(env: dict, workspace: str, spawn_cwd: str) -> dict:
+    """Drop worker-env PYTHONPATH entries that resolve inside the task workspace.
+
+    ``site`` imports ``sitecustomize`` from PYTHONPATH during interpreter
+    startup — before any module code runs, the worker client's fail-closed
+    guard included — and ``-P`` does not ignore PYTHONPATH. The dispatcher
+    owns the environment it hands the worker: no entry of it may make the
+    workspace importable at startup, whatever put the entry there (inherited
+    from the dispatching process, a routed profile, an operator shell).
+
+    Entries are checked the way the CHILD resolves them — relative entries
+    against the spawn cwd, not this process's cwd — and every kept relative
+    entry is rewritten to its spawn-cwd absolute form, so nothing downstream
+    of the scrub can resolve an entry against a different base than it was
+    checked against. The checkout pin is added before this runs and is never
+    inside the workspace — a workspace overlapping the checkout is refused
+    earlier (``WorkspaceCheckoutOverlap``).
+    """
+    if not workspace:
+        return env
+    raw = env.get("PYTHONPATH")
+    if not raw:
+        return env
+    normalized_root = os.path.normcase(os.path.realpath(workspace))
+    kept: list[str] = []
+    for entry in raw.split(os.pathsep):
+        if not entry:
+            continue
+        child_entry = entry if os.path.isabs(entry) else os.path.join(spawn_cwd, entry)
+        if _path_resolves_inside(child_entry, normalized_root):
+            continue
+        kept.append(child_entry)
+    env["PYTHONPATH"] = os.pathsep.join(kept)
+    return env
 
 
 def _open_worker_log(task: Task, board: Optional[str]):
@@ -2704,6 +2833,24 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
 
+    # The isolation invariant is unsatisfiable when the workspace overlaps this
+    # checkout in EITHER direction: containing it (the spawn cwd AND the
+    # PYTHONPATH pin below resolve inside task-controlled bytes) or inside it
+    # at an importable path (``-m`` resolves whatever module names that path
+    # spells — ``hermes_cli`` itself in the worst case — before the client's
+    # guard can run). Refuse at dispatch — named, host-level, never charged
+    # to the card.
+    spawn_cwd = _worker_spawn_cwd()
+    if _workspace_overlaps_checkout(
+            os.path.normcase(os.path.realpath(workspace)),
+            os.path.normcase(os.path.realpath(spawn_cwd))):
+        raise WorkspaceCheckoutOverlap(
+            f"task {task.id}: workspace {workspace} overlaps the dispatcher "
+            f"checkout ({spawn_cwd}) — the worker's spawn cwd, PYTHONPATH pin "
+            f"and module resolution would reach task-controlled bytes; "
+            f"refusing the spawn (move the workspace, or run the dispatcher "
+            f"from a checkout outside it)")
+
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 
     profile_arg = normalize_profile_name(task.assignee)
@@ -2761,12 +2908,12 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # user's home and workers load the gateway's AGENTS.md. file_tools rejects
     # relative / sentinel values, so only set a real absolute directory.
     # Pin TERMINAL_CWD to the task's workspace so the worker's file tools and context-file loader anchor on
-    # the workspace, not whatever cwd the dispatching gateway happened to export. The worker subprocess is
-    # already launched with cwd=workspace, but TERMINAL_CWD takes precedence over the process cwd in both
-    # file_tools._resolve_base_dir (#41312 — relative write_file paths were landing in the gateway user's
-    # home) and build_context_files_prompt (#34619 — workers loaded the dispatching gateway's AGENTS.md
-    # instead of the task's). Setting it to the workspace fixes both: the workspace is where the task's work
-    # actually happens.
+    # the workspace, not whatever cwd the dispatching gateway happened to export. TERMINAL_CWD takes precedence
+    # over the process cwd in both file_tools._resolve_base_dir (#41312 — relative write_file paths were
+    # landing in the gateway user's home) and build_context_files_prompt (#34619 — workers loaded the
+    # dispatching gateway's AGENTS.md instead of the task's). It is also the ONLY cwd anchoring the worker
+    # gets: the subprocess itself is deliberately launched from outside the workspace
+    # (_worker_spawn_cwd) so its python never imports task-controlled bytes.
     if workspace and os.path.isabs(workspace) and os.path.isdir(workspace):
         env["TERMINAL_CWD"] = workspace
     if task.branch_name:
@@ -2807,6 +2954,12 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
     env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
+    # ``site`` imports sitecustomize from PYTHONPATH before any module code
+    # (the client's fail-closed guard included) and ``-P`` does not ignore
+    # PYTHONPATH — strip every workspace-resolving entry from the env we hand
+    # the child, whatever put it there; relative entries are checked the way
+    # the child resolves them and handed down absolute.
+    env = _scrub_workspace_from_pythonpath(env, workspace, spawn_cwd)
     # A worker spawned by a managed systemd gateway must leave the gateway's
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.
@@ -2817,7 +2970,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=workspace if os.path.isdir(workspace) else None,
+            # Never the task workspace: with ``-m`` the cwd is sys.path[0] and every
+            # stdlib-name file there shadows the stdlib (see _worker_spawn_cwd).
+            cwd=_worker_spawn_cwd(),
             stdin=subprocess.DEVNULL,
             stdout=log_f,
             stderr=subprocess.STDOUT,

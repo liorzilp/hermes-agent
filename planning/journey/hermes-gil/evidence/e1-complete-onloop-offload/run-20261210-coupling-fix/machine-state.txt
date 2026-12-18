@@ -1,0 +1,9 @@
+# machine state at the 2026-12-10 t_9f101e52 coupling-fix run
+date: 2026-12-10T20:07Z (final, at the freeze/commit gate)
+hermes-agent HEAD at run start: 44f4016398 (the landing close: E2 four-path 25fda93df5 + receipts, on E1's M2 80b3e0e619) - the card is NOT gated but sequenced after the landing card's commits (t_82f0d456 closed 22:04 local; this run's first tree write followed it)
+hermes-agent branch: gateway-mcp-session-context-var-fallback (local; nothing pushed)
+adp HEAD: f65e9379 (the e2-lane mirror; both E5 eras re-read live from /Users/user/projects/zbubu/adp - T5 receipts below)
+python: Python 3.14.7 | pytest 9.1.1 | sqlite3 3.54.0
+the card's whole staging diff: one test function in tests/persistence_sqlite/core/test_backend.py (the-diff.txt); the file otherwise byte-identical b2b64a9e63..44f4016398
+engine bytes: UNTOUCHED (list_meta_prefix / prefix_upper_bound at their M2-landed bytes; no repo byte beyond the test file + this lane's append)
+final gate: proof.py exits 0 at this tree (node 1 passed; file 27 passed; guard 4 passed; range 6 passed; T5 both eras live-green; bounds matching)

@@ -1,0 +1,9 @@
+# machine state at the 2026-12-10 E1-M1 run
+date: 2026-12-10T13:50:56Z
+hermes-agent HEAD: b2b64a9e6374667c0465a26f9044b88550be3dba
+hermes-agent branch: gateway-mcp-session-context-var-fallback
+hermes-agent clean-tree files at run: see run notes
+adp HEAD: e35698f0c311d98ef256d43e303b5da7640dbb1f
+python: Python 3.14.7
+pytest: pytest 9.1.1
+guard module hermes_state_loop_guard.py last touched by: 46d290382c fix(state): wrap the store loop guard around StoreHolder's choke points

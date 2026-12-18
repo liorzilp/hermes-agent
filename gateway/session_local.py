@@ -250,6 +250,49 @@ def create_local_session(authority, actor, params, *, trusted_policy=None, trust
     return staged
 
 
+def local_session_surface(runner, source) -> str:
+    """The LOCAL session's creation surface, for the serving turn's ``HERMES_SESSION_SOURCE``.
+
+    The gateway is not a session: under the one-identity-per-turn law every platform's turn
+    binding set no ``HERMES_SESSION_SOURCE`` at all, so ``session_source_for()`` collapsed
+    to the platform name and a chat hosted by the local transport presented 'local' where
+    its creation surface is 'cli' (run 435 §4: two identical ``chat --source cli -Q
+    --oneshot`` launches, one with an ineligible kind, from the never-bound bridge). The
+    truthful value is the creation receipt's label — the ROW's ``source`` column is a
+    STORAGE label, folded to 'local' by ``STORED_AS_LOCAL`` on peer refresh, and cannot
+    name the kind. ``created_surface`` renames ``gui`` to ``desktop`` (the kind vocabulary
+    the class rosters admit); ``tool``/``oneshot`` keep their own labels, which is also the
+    class law's answer for them. An adopted pre-authority chat, an unreadable receipt and
+    every failure bind ``""`` — exactly the bound-empty, fail-closed bridge that preceded
+    this: the marker consumer (``tools/mcp_tool_session_env``) decides what an empty kind
+    means, and nothing is invented here.
+    """
+    if getattr(source, 'platform', None) != Platform.LOCAL:
+        return ""
+    chat_id = str(getattr(source, 'chat_id', '') or '')
+    if not chat_id.startswith('local-'):
+        return ""  # an adopted pre-authority route keeps no creation receipt
+    try:
+        from gateway.session_authorities import active_authority
+        authority = active_authority(runner)
+        if authority is None:
+            return ""
+        store = authority_persistence(authority)
+        receipt = store.bindings.receipt(chat_id)
+        label = receipt.policy['source']
+        if receipt.legacy_session_id is not None:
+            # An adopted pre-authority row keeps the label main wrote for it (session_a2a.storage_source).
+            root = store.sessions.get(receipt.legacy_session_id)
+            label = (root.source if root is not None else None) or label
+        from gateway.session_policy import created_surface
+        return created_surface(label) or ""
+    except Exception:
+        # An unreadable receipt degrades the turn's bridge to the bound-empty pre-fix state:
+        # the serving turn must never fail because its kind marker could not be read.
+        logger.debug('local session surface lookup failed for %s', chat_id, exc_info=True)
+        return ""
+
+
 def commit_local_session(store, *, epoch, receipt, owner=None):
     """Reserve the row, route and immutable policy of a staged creation *receipt* together on *store*, before
     publication. A staged receipt's ``on_create`` (owner memory, never stored) reads before the write, is held

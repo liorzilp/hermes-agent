@@ -1,0 +1,6 @@
+T1 tail: 4 passed in 5.93s
+probe tail: 6 passed in 2.16s
+raise-path probe: RAISE_MODE_REFUSES_ON_LOOP + WORKER_THREAD_CLEAN
+T5 live: both eras exit 0, empty output
+bounds: 16 pinned files match
+E1-M2 PROOF: ALL CHECKS PASS (the converted, green state)

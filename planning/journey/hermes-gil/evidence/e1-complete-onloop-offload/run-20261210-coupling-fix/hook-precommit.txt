@@ -1,0 +1,65 @@
+# card t_9f101e52 - the pre-commit hook re-run after the proof-script lint fix (check=False added; expect a clean pass)
+# argv: .git/hooks/pre-commit (lefthook)
+[38;2;56;56;56m╭─────────────────────────────────────────╮[m
+[38;2;56;56;56m│[m 🥊 lefthook  v2.2.1   hook:  [1mpre-commit[m [38;2;56;56;56m│[m
+[38;2;56;56;56m╰─────────────────────────────────────────╯[m
+┃  lint python ❯ 
+scripts/hermes-python -m scripts.code_health.ruff_runner check "$@"
+
+[0;36m☤ Hermes Agent Setup[0m
+
+[0;36m→[0m Checking for uv...
+[0;32m✓[0m pinned uv found (uv 0.13.5 (46776a95d 2026-10-21 aarch64-apple-darwin))
+[0;36m→[0m Installing python + tools + dependencies via pm (hash-verified via uv.lock)...
+[0;36m→[0m (first run on a fresh checkout can take 1-5 minutes)
+Python 3.14 is already installed
+✓ ffmpeg
+✓ node
+✓ npm
+✓ pnpm
+✓ python
+✓ ripgrep
+✓ just
+✓ venv
+✓ test environment
+✓ chromium
+✓ cua-driver
+[0;32m✓[0m Tools + dependencies installed (hash-verified via pm + uv.lock)
+All checks passed!
+
+┃  move shims ❯ 
+scripts/hermes-python scripts/check "$@"
+
+[0;36m☤ Hermes Agent Setup[0m
+
+[0;36m→[0m Checking for uv...
+[0;32m✓[0m pinned uv found (uv 0.13.5 (46776a95d 2026-10-21 aarch64-apple-darwin))
+[0;36m→[0m Installing python + tools + dependencies via pm (hash-verified via uv.lock)...
+[0;36m→[0m (first run on a fresh checkout can take 1-5 minutes)
+Python 3.14 is already installed
+✓ ffmpeg
+✓ node
+✓ npm
+✓ pnpm
+✓ python
+✓ ripgrep
+✓ just
+✓ venv
+✓ test environment
+✓ chromium
+✓ cua-driver
+[0;32m✓[0m Tools + dependencies installed (hash-verified via pm + uv.lock)
+
+scripts/check: 1 checks, ok
+
+│  lint web (skip) no files for inspection
+│  lint bootstrap installer (skip) no files for inspection
+│  lint desktop app (skip) no files for inspection
+│  lint tui (skip) no files for inspection
+│  lint shared (skip) no files for inspection
+│  lint tests (skip) no files for inspection
+[38;2;56;56;56m  ────────────────────────────────────[m
+summary: (done in 5.14 seconds)
+✔️ lint python (1.94 seconds)
+✔️ move shims (3.20 seconds)
+# rc: 0

@@ -1,0 +1,7 @@
+# card t_9f101e52 G3 (GREEN) - the rewritten range-semantics test on the LANDED tree (the post receipt)
+# HEAD: 44f4016398c1317fcf7fd18c6efefbb426f64949
+# argv: .venv/bin/python -m pytest -q -p no:cacheprovider tests/persistence_sqlite/core/test_backend.py::test_list_prefix_answers_the_store_range_rows_in_key_order
+# cwd: /Users/user/.hermes/hermes-agent
+.                                                                        [100%]
+1 passed in 0.94s
+# rc: 0

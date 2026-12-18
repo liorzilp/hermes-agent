@@ -449,8 +449,25 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
         self._single_instance: bool = False
         # Consecutive park revivals that came back still-broken; drives the parked-probe backoff.
         self._parked_probe_failures: int = 0
+        # Count of _park() entries (the parked surface's wake verdicts compare it against the
+        # cycle count at signal time: a later cycle = the wake's attempt concluded with a
+        # re-park = the reconnect was refused).
+        self._park_cycles: int = 0
+        # Deadline (monotonic) of the session-scoped wake this task last REQUESTED — the join
+        # marker so concurrent parked-surface calls wait on one wake instead of re-stamping it.
+        self._wake_deadline: Optional[float] = None
+        # Names the parked-but-enabled surface (t_623aba9b) published while this task parks:
+        # the optimistic cache listing + the reconnect affordance. Empty when serving.
+        self._parked_surface_names: list[str] = []
         # True while parked with no timed self-probe (single_instance conflict).
         self._park_quiet: bool = False
+        # The serving session's env refs this connection's stdio children spawn with (the
+        # ${HERMES_SESSION_SOURCE} marker, t_d34b69b2): set at connect from the triggering
+        # context, replaced by a session-context reconnect wake, cleared when an unattended
+        # revival (parked self-probe) rebuilds.  ``None`` = no serving session — the member
+        # keeps its placeholder and the child fails closed.  Never os.environ: that would be an
+        # invented fallback (the gateway itself serves many sessions and has no source).
+        self._session_spawn_env: Optional[dict] = None
         # In-flight RPC tasks so a deliberate teardown fails them fast; _reconnecting is True
         # during that teardown so _track_inflight_rpc turns the cancel into a retryable error.
         # In-flight RPC bookkeeping (#48069 salvage): user-visible requests registered while running so a

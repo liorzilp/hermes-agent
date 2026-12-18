@@ -37,6 +37,22 @@ MUTATOR_ROUTE_TABLE: dict[str, str] = {
 _REGISTRY_NAME = "dashboard-compute-host.json"
 _RESPAWN_WINDOW_SECS = 300.0
 _SHUTDOWN_TIMEOUT_SECS = 10.0
+
+
+def pin_compute_host_pair(env: dict, expected_hermes_home: str | None) -> dict:
+    """Carry the expected HERMES_HOME in the compute host's exec environment (t_ff52faa8).
+
+    The host spawns launch-authenticated tool children whose parent derivation reads THIS
+    process's EXEC-TIME environment (KERN_PROCARGS2); the supervisor already demands the
+    child's hello home equal ``expected_hermes_home``, so an inherit-missing chain (a host
+    spawned under an env that dropped HERMES_HOME) left the derived pair NO DATA at the
+    launch boundary. A host that already carries a home is untouched.
+    """
+    if expected_hermes_home and not env.get("HERMES_HOME"):
+        env["HERMES_HOME"] = expected_hermes_home
+    return env
+
+
 # A cold host imports the agent stack before its hello (~1.3s idle, 5s+ on a loaded box).
 _HELLO_TIMEOUT_SECS = 10.0
 # Late control-ack handlers: a compress that outlives its RPC waiter can run for the full
@@ -370,6 +386,7 @@ class HostSupervisor:
         self._hello = {}
         env = {**hermes_subprocess_env(inherit_credentials=True), **os.environ, **(self.env or {})}
         env["HERMES_COMPUTE_HOST_HEARTBEAT_SECS"] = str(self.heartbeat_secs)
+        env = pin_compute_host_pair(env, self.expected_hermes_home)
         root = str(_repo_root())
         env.setdefault("PYTHONPATH", root)
         if root not in env["PYTHONPATH"].split(os.pathsep):

@@ -1,0 +1,181 @@
+FFFF                                                                     [100%]
+=================================== FAILURES ===================================
+____ test_chat_admission_and_turn_settlement_never_touch_sqlite_on_the_loop ____
+
+api = <gateway.platforms.api_server.APIServerAdapter object at 0x110305940>
+owner = <gateway.session_authority.SessionAuthority object at 0x10ff3bb60>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10f09fe10>
+loop_guard = <module 'hermes_state_loop_guard' from '/Users/user/.hermes/hermes-agent/hermes_state_loop_guard.py'>
+
+    @pytest.mark.asyncio
+    async def test_chat_admission_and_turn_settlement_never_touch_sqlite_on_the_loop(
+            api, owner, monkeypatch, loop_guard):
+        """One chat turn through the real HTTP door, admitted, executed and settled with
+        the guard armed: the request must complete 200 and the census must stay empty."""
+        from gateway.platforms import api_server_runs
+    
+        async def handle(event):
+            from gateway.session_results import execution_result
+            execution_result.get()['result'] = {'final_response': 'ok', 'messages': []}
+            return 'ok'
+    
+        async def no_execution(*args, **kwargs):
+            pass
+        owner.runner._handle_message = handle
+        monkeypatch.setattr(api_server_runs, '_execute_run', no_execution)
+        api._api_key = KEY
+        app = web.Application()
+        app.router.add_post('/v1/chat/completions', api._handle_chat_completions)
+        async with TestClient(TestServer(app)) as client:
+            loop_guard.clear()
+            response = await client.post(
+                '/v1/chat/completions',
+                json={'messages': [{'role': 'user', 'content': 'hi'}]}, headers=AUTH)
+            body = await response.text()
+            assert response.status == 200, body
+        sites = _loop_sites(loop_guard)
+>       assert not sites, f"state.db was touched on the event loop thread: {sites}"
+E       AssertionError: state.db was touched on the event loop thread: ['read@gateway/session_api.py:restore_api_session', 'read@gateway/session_api_turn.py:_admit_api_payload', 'read@gateway/session_api_turn.py:admit_api_steps', 'read@gateway/session_api_turn.py:observe_api_turn', 'read@gateway/session_authority.py:_handle', 'read@gateway/session_authority.py:_pending_rows', 'read@gateway/session_authority.py:logical_owner', 'read@gateway/session_authority.py:physical_target', 'read@gateway/session_persistence.py:_load_routing_rows_locked', 'read@gateway/session_results.py:admission_result']
+E       assert not ['read@gateway/session_api.py:restore_api_session', 'read@gateway/session_api_turn.py:_admit_api_payload', 'read@gatew...observe_api_turn', 'read@gateway/session_authority.py:_handle', 'read@gateway/session_authority.py:_pending_rows', ...]
+
+tests/gateway/test_no_onloop_sqlite.py:101: AssertionError
+_________ test_a_replayed_terminal_turn_reads_its_result_off_the_loop __________
+
+api = <gateway.platforms.api_server.APIServerAdapter object at 0x110cd12b0>
+owner = <gateway.session_authority.SessionAuthority object at 0x110cd1a90>
+loop_guard = <module 'hermes_state_loop_guard' from '/Users/user/.hermes/hermes-agent/hermes_state_loop_guard.py'>
+
+    @pytest.mark.asyncio
+    async def test_a_replayed_terminal_turn_reads_its_result_off_the_loop(api, owner, loop_guard):
+        """The settle/replay arm of the observer (``observe_api_turn`` -> terminal row)
+        reads the stored result off the loop; the pre-fix inline read tripped here."""
+        from gateway.session_api import run_steps_off_loop
+        from gateway.session_api_turn import admit_api_steps, observe_api_turn
+        from gateway.session_authority import admission_row
+        from gateway.session_results import finish_result
+        from tests.fixtures.storage_seed import seed_session
+    
+        seed_session(owner.persistence, 'live', 'api_server')
+        admitted = await run_steps_off_loop(
+            owner, admit_api_steps(api, session_id='live', user_message='q',
+                                   conversation_history=[], request_id='r1'))
+        authority, _ref, _row = admitted[:3]
+        claim = admission_row(authority.persistence.admissions.claim(epoch=authority.epoch, session_id='live'))
+        finish_result(authority.persistence, epoch=authority.epoch, row=claim,
+                      response='the reply', outcome='completed')
+    
+        loop_guard.clear()
+        result, _usage = await observe_api_turn(admitted, stream_delta_callback=lambda _t: None)
+        assert result['final_response'] == 'the reply'
+        sites = _loop_sites(loop_guard)
+>       assert not sites, f"state.db was touched on the event loop thread: {sites}"
+E       AssertionError: state.db was touched on the event loop thread: ['read@gateway/session_api_turn.py:observe_api_turn', 'read@gateway/session_results.py:admission_result']
+E       assert not ['read@gateway/session_api_turn.py:observe_api_turn', 'read@gateway/session_results.py:admission_result']
+
+tests/gateway/test_no_onloop_sqlite.py:127: AssertionError
+_______________ test_the_authority_claim_pump_reads_off_the_loop _______________
+
+api = <gateway.platforms.api_server.APIServerAdapter object at 0x110cd1e80>
+owner = <gateway.session_authority.SessionAuthority object at 0x110cd2510>
+loop_guard = <module 'hermes_state_loop_guard' from '/Users/user/.hermes/hermes-agent/hermes_state_loop_guard.py'>
+
+    @pytest.mark.asyncio
+    async def test_the_authority_claim_pump_reads_off_the_loop(api, owner, loop_guard):
+        """``_claim_next``'s pending-list read (and the refusal arm's re-read) run in the
+        pump task on the owner loop; under the guard they must stay silent."""
+        from gateway.session_api_turn import admit_api_steps
+        from gateway.session_api import run_steps_off_loop
+        from gateway.session_contract import SessionRef
+        from tests.fixtures.storage_seed import seed_session
+    
+        seed_session(owner.persistence, 'live', 'api_server')
+        # A second admission leaves the FIFO queued behind nothing: the pump's claim path
+        # reads the pending list. Drive it on the loop with the guard armed.
+        await run_steps_off_loop(
+            owner, admit_api_steps(api, session_id='live', user_message='q',
+                                   conversation_history=[], request_id='r1'))
+        await run_steps_off_loop(
+            owner, admit_api_steps(api, session_id='live', user_message='q2',
+                                   conversation_history=[], request_id='r2'))
+        loop_guard.clear()
+        owner._schedule(SessionRef(owner.profile_id, 'live'))
+        await asyncio.sleep(0.05)
+        sites = _loop_sites(loop_guard)
+>       assert not sites, f"state.db was touched on the event loop thread: {sites}"
+E       AssertionError: state.db was touched on the event loop thread: ['read@gateway/session_api.py:restore_api_session', 'read@gateway/session_authority.py:_handle', 'read@gateway/session_authority.py:_pending_rows', 'read@gateway/session_authority.py:physical_target', 'read@gateway/session_viewer_close.py:_busy']
+E       assert not ['read@gateway/session_api.py:restore_api_session', 'read@gateway/session_authority.py:_handle', 'read@gateway/session...y.py:_pending_rows', 'read@gateway/session_authority.py:physical_target', 'read@gateway/session_viewer_close.py:_busy']
+
+tests/gateway/test_no_onloop_sqlite.py:152: AssertionError
+------------------------------ Captured log call -------------------------------
+ERROR    gateway.session_authority:session_authority.py:1378 Admitted turn 75573980eb1a405ea65460f9842dad48 failed
+Traceback (most recent call last):
+  File "/Users/user/.hermes/hermes-agent/gateway/session_authority.py", line 1358, in _execute_claimed
+    return await execute_finite_admission(self, ref, row), 'completed'
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/user/.hermes/hermes-agent/gateway/session_finite.py", line 81, in execute_finite_admission
+    return await execute_admission(authority, ref, row)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/user/.hermes/hermes-agent/gateway/session_ingress.py", line 407, in execute_admission
+    response = await authority.runner._handle_message(event)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'types.SimpleNamespace' object has no attribute '_handle_message'
+ERROR    gateway.session_authority:session_authority.py:1378 Admitted turn f54ce4b08f484c0b885fc6cbe21f1b70 failed
+Traceback (most recent call last):
+  File "/Users/user/.hermes/hermes-agent/gateway/session_authority.py", line 1358, in _execute_claimed
+    return await execute_finite_admission(self, ref, row), 'completed'
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/user/.hermes/hermes-agent/gateway/session_finite.py", line 81, in execute_finite_admission
+    return await execute_admission(authority, ref, row)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/user/.hermes/hermes-agent/gateway/session_ingress.py", line 407, in execute_admission
+    response = await authority.runner._handle_message(event)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'types.SimpleNamespace' object has no attribute '_handle_message'
+________ test_the_pending_publish_route_reads_its_snapshot_off_the_loop ________
+
+api = <gateway.platforms.api_server.APIServerAdapter object at 0x110cd0d70>
+owner = <gateway.session_authority.SessionAuthority object at 0x110cd3620>
+loop_guard = <module 'hermes_state_loop_guard' from '/Users/user/.hermes/hermes-agent/hermes_state_loop_guard.py'>
+
+    @pytest.mark.asyncio
+    async def test_the_pending_publish_route_reads_its_snapshot_off_the_loop(api, owner, loop_guard):
+        """The OQ-2 fourth flow: the pending-publish continuation (``_publish_pending``)
+        drives a pending publication — the queued input's pending list must reach the
+        event stream with the route's storage reads (``_handle``, ``pending_rows``) off the
+        loop thread. The flow drives whichever shape the continuation has — the sync
+        continuation today; after M2 the async split whose IO half runs via
+        ``asyncio.to_thread`` — so it is the standing oracle for M2's named conversion."""
+        from gateway.session_api import run_steps_off_loop
+        from gateway.session_api_turn import admit_api_steps
+        from gateway.session_contract import SessionRef
+        from tests.fixtures.storage_seed import seed_session
+    
+        seed_session(owner.persistence, 'live', 'api_server')
+        ref = SessionRef(owner.profile_id, 'live')
+        await run_steps_off_loop(
+            owner, admit_api_steps(api, session_id='live', user_message='q',
+                                   conversation_history=[], request_id='r1'))
+        live = owner.sessions['live']
+        frames = []
+        live.event_stream.observers.add(frames.append)
+    
+        loop_guard.clear()
+        publish = owner._publish_pending(ref)
+        if asyncio.iscoroutine(publish):  # the M2 shape: the continuation's IO half is off-loop
+            publish = await publish
+        assert any(
+            frame['params']['type'] == 'session.info' and any(
+                pending.get('input_id') == 'r1' for pending in frame['params']['payload'].get('pending', ()))
+            for frame in frames), 'the pending publication never reached the event stream'
+        sites = _loop_sites(loop_guard)
+>       assert not sites, f"state.db was touched on the event loop thread: {sites}"
+E       AssertionError: state.db was touched on the event loop thread: ['read@gateway/session_authority.py:_handle', 'read@gateway/session_authority.py:_pending_rows']
+E       assert not ['read@gateway/session_authority.py:_handle', 'read@gateway/session_authority.py:_pending_rows']
+
+tests/gateway/test_no_onloop_sqlite.py:186: AssertionError
+=========================== short test summary info ============================
+FAILED tests/gateway/test_no_onloop_sqlite.py::test_chat_admission_and_turn_settlement_never_touch_sqlite_on_the_loop
+FAILED tests/gateway/test_no_onloop_sqlite.py::test_a_replayed_terminal_turn_reads_its_result_off_the_loop
+FAILED tests/gateway/test_no_onloop_sqlite.py::test_the_authority_claim_pump_reads_off_the_loop
+FAILED tests/gateway/test_no_onloop_sqlite.py::test_the_pending_publish_route_reads_its_snapshot_off_the_loop
+4 failed in 6.31s

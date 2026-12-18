@@ -1,0 +1,7 @@
+# T5 window-ledger live run — G2 — post-E2-port, landed tree
+# argv: sqlite3 planning/journey/hermes-gil/evidence/<era>/ledger.sqlite ".read planning/journey/hermes-gil/evidence/<era>/validation.sql"
+# cwd: /Users/user/projects/zbubu/adp
+# validation.sql sha256: 381f5339cff7b4de13885e2adc41f2ed9a86897480cef60ebebd285e847757a4 (spec reads pin: 381f5339cff7b4de13885e2adc41f2ed9a86897480cef60ebebd285e847757a4)
+[e5-deploy-verification] T5_EXIT=0 (expect 0) stdout=0B stderr=0B (expect 0/0)
+[e5-deploy-verification-r2] T5_EXIT=0 (expect 0) stdout=0B stderr=0B (expect 0/0)
+T5_OK=True

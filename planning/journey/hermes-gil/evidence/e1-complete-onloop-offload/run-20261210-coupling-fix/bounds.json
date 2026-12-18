@@ -1,0 +1,26 @@
+{
+  "card": "t_9f101e52 (E1 coupling fix: the stale LIKE case-fold test -> the BINARY range semantics)",
+  "generated": "2026-12-10",
+  "per_file": {
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/README.md": "9765de58ad227cb6893175f783e81ad7c29b54a5cd8bbc7f82caae22fc3c0439",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/ddl-and-plan-probe.txt": "cbc1bf3ad7b06d4e861ff0998cf8bc20f7a2b8a993489705a1ef99da82e9b230",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/freeze_bounds.py": "cdd8166b367d2bdd6d3d9bea720d3176bbd085d9c55fb9b69f90781cec47d2bd",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/green-new-test-landed.txt": "2db715fd8eaae62774a323661c6d628a9da3ec132b59c27b3e6e1af03e812fc2",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/hook-precommit-first-run-findings.txt": "416cbf4c26943c3d979fa027139b57fd4c3d193f2e2601410679d07a7995a2a1",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/hook-precommit.txt": "ebb9f217557f6975b02c023cc846d2670294a6cd0000ba9bc9a225ebce9a5067",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/machine-state.txt": "b4625ea80aa570278c04618daafdac814f1988977e8e35aa31ac302f6335d163",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/proof.py": "dc691f4f3a2ef3aa8791985d2774cb4ef111a12fd8350072768d77cfbc6b29a4",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/red-new-test-pre-conversion.txt": "63becbb7bd65312ac7d9f01f3725fe47ebf0aa20a42a94abb4a8583d6134fbd7",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/red-stale-expectation-landed.txt": "83e25754c4f199a1181104bf833726499f8536b189fc2475b9fd543aa69cd5cb",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/regression-guard-suite.txt": "0c36064b6dcdcd7cc8065d93e285a41d1d520d80d10744211c9c525ac7838bda",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/regression-range-neighbors.txt": "ae8a0e7dbaa820881e6e905c9a70832ef45986b33d1b56c02793fa4c62edd69a",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/regression-test-backend-file.txt": "9e6170fa2b3744bfaec5c700474d522ca633b028eb04326b62d2f806002b0648",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/t5-live-g1-red-stale.txt": "322ba1616ae57a4404afd735d06308cba4ef3625ff29ab80756e4605643f3d69",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/t5-live-g2-red-pre.txt": "a0fd581c3343e9cc550661d4e7f2efd289d1960be8f49f54fe13458a258b603f",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/t5-live-g3-green.txt": "f5efa6a9f00f02d27535948cd83cb3eab9a382f5446ea9550fc7ac079120e86d",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/t5-live-g4-regression.txt": "201abb642fc0d862f5d10c4abc01ee7e33c9bc1dc104ac198faf68ea561bf121",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/the-diff.txt": "99d8ff02365b1a528b792bbddd36f868fc4993d16d2be968c5f1cd7c5cb8a330",
+    "planning/journey/hermes-gil/evidence/e1-complete-onloop-offload/run-20261210-coupling-fix/tsuite-first-run.txt": "a847ba40f4cfa0274b54f45d311545bde20b2c904e255817a2e7384d4f0830ca",
+    "tests/persistence_sqlite/core/test_backend.py": "ccd9ee39f5047b22aad32dd81dde4d71ad46fbf945d46c5d7b8e570b3bd3171a"
+  }
+}

@@ -119,7 +119,16 @@ def local_receipt(holder, session_id):
     with holder._read_ctx() as conn:
         row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
     if row is None:
-        raise AuthorityRefusal('storage_unavailable')
+        # Receipt and row are written in one transaction, so both-missing is stable: the session
+        # was fully deleted and no receipt is coming. Answer not_found (a clean gone: clients drop
+        # the conversation, the wake drain counts it permanent) — storage_unavailable here turns
+        # every caller that offers work for the session into an endless retry (a renderer poll,
+        # the notification requeue), flooding the log for the lifetime of the install.
+        with holder._read_ctx() as conn:
+            row_present = conn.execute('SELECT 1 FROM sessions WHERE id=?', (session_id,)).fetchone() is not None
+        if row_present:
+            raise AuthorityRefusal('storage_unavailable')  # torn state: a repaired receipt can still land
+        raise AuthorityRefusal('not_found')
     try:
         value = json.loads(row[0])
         if not isinstance(value, dict):

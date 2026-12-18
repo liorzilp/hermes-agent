@@ -833,9 +833,24 @@ class _KanbanNotification:
                 for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()
                 self.clear_failures()
-            except WakeNotAccepted:
+            except WakeNotAccepted as exc:
                 # Startup / full queue is not a dead destination. Keep the durable
-                # subscription alive regardless of how long admission takes.
+                # subscription alive regardless of how long admission takes --
+                # unless the refusal is permanent: ``not_found`` (the destination
+                # session row is gone) or ``invalid_params`` (the payload can
+                # never be admitted), or a conflict the authority proved final
+                # (``exc.permanent``). Such a destination can never receive the
+                # notice, and rewinding it retries the refusal once per tick
+                # forever -- the 11-day not_found restore-storm residual. Drop
+                # the subscription instead, like the send-failure limit does.
+                from gateway.wake import PERMANENT_REFUSAL_REASONS
+                if exc.reason in PERMANENT_REFUSAL_REASONS or exc.permanent:
+                    logger.info(
+                        "kanban notifier: dropping subscription %s on %s: wake refused permanently (%s)",
+                        self.task_id, self.platform_str, exc.reason or "proven permanent")
+                    await self.unsub()
+                    self.clear_failures()
+                    return
                 await self.rewind()
                 return
             except Exception as _wk_err:

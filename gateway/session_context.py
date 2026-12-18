@@ -8,7 +8,7 @@ other's routing ids.  ``get_session_env`` is a drop-in for ``os.getenv``.
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 # "Never set here" (falls back to os.environ for CLI/cron) vs "" = explicitly cleared (no fallback).
 _UNSET: Any = object()
@@ -147,6 +147,18 @@ def bound_session_key() -> str:
     thread that inherited no context never borrows another session's key."""
     value = _SESSION_KEY.get()
     return "" if value is _UNSET else value
+
+
+def bound_session_source() -> Optional[str]:
+    """The session source bound in THIS context, ``None`` when no session is bound here.
+
+    No ``os.environ`` fallback (the same law as :func:`bound_session_key`), so a thread that
+    inherited no context — the gateway's MCP loop thread, boot discovery, a detached reconcile —
+    never borrows another session's source.  ``""`` is a bound-but-empty source and is returned
+    as-is: the consumer (the MCP stdio spawn env's ``${HERMES_SESSION_SOURCE}`` marker) decides
+    what an empty marker means; this reader never invents a value (t_d34b69b2)."""
+    value = _bound_session_value("HERMES_SESSION_SOURCE")
+    return None if value is _UNSET else value
 
 
 def source_route_metadata(source: Any, metadata: dict | None) -> dict | None:
