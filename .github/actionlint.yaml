@@ -3,17 +3,8 @@
 # the real findings, unless this file declares it.
 self-hosted-runner:
   labels:
-    - blacksmith-2vcpu-ubuntu-2404
-    - blacksmith-4vcpu-ubuntu-2404
-    - blacksmith-4vcpu-ubuntu-2404-arm
-    - blacksmith-2vcpu-windows-2025
-    - blacksmith-4vcpu-windows-2025
-    - blacksmith-6vcpu-macos-latest
-    - blacksmith-12vcpu-macos-latest
-    - blacksmith-6vcpu-macos-15
-    - blacksmith-12vcpu-macos-15
-    - blacksmith-32vcpu-ubuntu-2404
-    - blacksmith-32vcpu-ubuntu-2404-arm
-    - blacksmith-32vcpu-windows-2025
+    # ubuntu-24.04-arm is a newer hosted label; declared so older actionlint
+    # versions that predate it do not flag it as unknown.
+    - ubuntu-24.04-arm
     # GitHub larger runners still used by matrices not yet migrated.
     - windows-latest-32-arm-core

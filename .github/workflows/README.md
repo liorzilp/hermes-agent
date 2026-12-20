@@ -151,16 +151,18 @@ events made with the default `GITHUB_TOKEN`. `workflow_dispatch` and
 
 ### Runners
 
-`blacksmith-*` labels are Blacksmith runners (`4vcpu` for small jobs,
-`32vcpu` for test suites and builds, `-arm` for native arm64). `macos-15`,
-`windows-latest` (standard, free on a public repository), `windows-latest-32-core`
-and `windows-latest-32-arm-core` (larger, billed) are GitHub-hosted. The Windows
-install/update legs (`install-e2e-windows-run.yml`'s `e2e` job) use `windows-latest`.
-No workflow runs on Intel macOS. Jobs that only run `docker buildx imagetools`
-(manifest lists, alias promotion) set up buildx with `docker/setup-buildx-action`
-and `driver: docker`, never `useblacksmith/setup-docker-builder`: its no-`cache-key`
-fallback builder marks docker.io plain-HTTP, so the manifest PUT is redirected into a
-GET and the commit 404s.
+All jobs run on GitHub-hosted runners: `ubuntu-24.04` (small jobs and test
+suites alike; the `4vcpu`/`32vcpu` sizing labels of the former Blacksmith
+service are gone), `ubuntu-24.04-arm` (native arm64), `ubuntu-latest` (a few
+monitor and install-e2e jobs), `macos-15`,
+`macos-latest`, `windows-2025`, `windows-latest` (standard), and
+`windows-latest-32-core` / `windows-latest-32-arm-core` (larger, billed).
+The Windows install/update legs (`install-e2e-windows-run.yml`'s `e2e` job)
+use `windows-latest`. No workflow runs on Intel macOS. Jobs that only run
+`docker buildx imagetools` (manifest lists, alias promotion) set up buildx
+with `docker/setup-buildx-action` and `driver: docker`, never a Blacksmith-style
+setup variant: that service's no-`cache-key` fallback builder marked docker.io
+plain-HTTP, so the manifest PUT was redirected into a GET and the commit 404s.
 
 ---
 

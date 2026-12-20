@@ -33,9 +33,11 @@ UID = os.getuid()
 
 
 def _home_resetting_profile_scripts() -> tuple[Path, ...]:
-    """Host login scripts that export HOME (Blacksmith's /etc/profile.d/blacksmith.sh puts the
-    runner user's passwd home back on every login shell). A login-shell probe in a sandbox HOME
-    would read the runner's rc files instead of the ones the installer edited."""
+    """Host login scripts that export HOME (the former Blacksmith runners'
+    /etc/profile.d/blacksmith.sh put the runner user's passwd home back on every
+    login shell; any such script still gets masked). A login-shell probe in a
+    sandbox HOME would read the runner's rc files instead of the ones the
+    installer edited."""
     found = []
     for script in sorted(Path("/etc/profile.d").glob("*.sh")):
         try:
