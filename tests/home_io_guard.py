@@ -31,8 +31,12 @@ def _linked_worktree_git_dirs(checkout_root: Path) -> set[Path]:
     even when the worktree itself does not. The checkout's git state under it is
     the checkout's own machinery (the bootstrap's interrupted-update probe stats
     ``<gitdir>/hermes-update-pull`` at import), so callers exempt it like the
-    checkout root itself. The main checkout (``.git`` a directory) and a plain
-    export (no ``.git``) add nothing.
+    checkout root itself. Only a pointer that resolves inside a ``.git/worktrees/``
+    area is honored: a corrupt or hostile ``gitdir:`` line naming an arbitrary
+    tree must add nothing, or the exemption would hollow out the guard's roots
+    (self-inflicted config only, like the main-checkout-root treatment). The
+    main checkout (``.git`` a directory) and a plain export (no ``.git``) add
+    nothing.
     """
     dot_git = checkout_root / ".git"
     found: set[Path] = set()
@@ -40,10 +44,30 @@ def _linked_worktree_git_dirs(checkout_root: Path) -> set[Path]:
         if dot_git.is_file():
             text = dot_git.read_text(encoding="utf-8-sig").strip()
             if text.startswith("gitdir:"):
-                found.add((checkout_root / text[len("gitdir:"):].strip()).resolve())
+                resolved = (checkout_root / text[len("gitdir:"):].strip()).resolve()
+                if _is_worktree_git_dir(resolved):
+                    found.add(resolved)
     except OSError:
         pass
     return found
+
+
+def _is_worktree_git_dir(path: Path) -> bool:
+    """Whether *path* sits inside a main repo's ``.git/worktrees/`` area.
+
+    The adjacency check (a ``.git`` part immediately followed by ``worktrees``)
+    is what git itself writes into a linked worktree's pointer.
+    ``os.path.normcase`` folds case where the filesystem does not distinguish
+    it (Windows) and is the identity elsewhere - including macOS's default
+    case-insensitive APFS, where a pointer differing only in case is
+    therefore NOT contained. That is the fail-closed direction, and it is
+    immaterial in practice: git always writes ``.git/worktrees`` lowercase,
+    and what the check exists to reject is a pointer resolving outside any
+    ``.git/worktrees/`` area, which the exact adjacency test catches on
+    every platform.
+    """
+    parts = [os.path.normcase(part) for part in path.parts]
+    return any(parts[i] == ".git" and parts[i + 1] == "worktrees" for i in range(len(parts) - 1))
 
 
 _HOLDER_SCAN_MODULE = "persistence.sqlite._state.holders"
@@ -175,14 +199,19 @@ class HomeIOGuard:
             for prefix in _INTERPRETER_PREFIX_STRS:
                 if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
                     return
-            # The foreign-holder scan's system inspection (see _in_foreign_holder_scan):
-            # metadata-only, and only while that one production function is on the stack.
-            if metadata and _in_foreign_holder_scan():
-                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:
                 if _within(absolute, root):
+                    # The foreign-holder scan's system inspection (see
+                    # _in_foreign_holder_scan) exempts the refusal, not the checks
+                    # before it: metadata-only, only while that one production
+                    # function is on the stack, and only where a refusal would
+                    # happen. Allowed checks never pay the stack walk, and the
+                    # scan's own stat of a guarded db_path is exempted exactly at
+                    # the refusal point.
+                    if metadata and _in_foreign_holder_scan():
+                        return
                     self.refuse(value)
             if resolved is None:
                 resolved = _normcase(os.path.realpath(absolute))
@@ -194,6 +223,10 @@ class HomeIOGuard:
                     return
             for root in roots:
                 if _within(resolved, root):
+                    # The refusal-point scan exemption, resolved side (see the
+                    # lexical loop above for the contract).
+                    if metadata and _in_foreign_holder_scan():
+                        return
                     self.refuse(value)
         finally:
             self.checking.active = False

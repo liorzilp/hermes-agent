@@ -42,6 +42,32 @@ def _hold_write_lock(db_path, hold_s, started_evt):
         conn.close()
 
 
+class _LockedBeginConn:
+    """A stand-in writer connection whose ``BEGIN IMMEDIATE`` reports the store locked.
+
+    ``locked_begins`` is how many BEGIN IMMEDIATE attempts report the lock
+    before the wrapper starts delegating; ``None`` means every attempt does.
+    Everything else (the callback's statements, commit, rollback) runs on the
+    real connection, so the exhaustion path under test is exercised exactly as
+    a sibling's hold would surface it - deterministically, with no wall-clock
+    window to open.
+    """
+
+    def __init__(self, conn, locked_begins):
+        self._conn = conn
+        self._locked_begins = locked_begins
+
+    def execute(self, sql, *args, **kwargs):
+        if sql == "BEGIN IMMEDIATE" and (self._locked_begins is None or self._locked_begins > 0):
+            if self._locked_begins is not None:
+                self._locked_begins -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return self._conn.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 @pytest.fixture
 def db(tmp_path):
     d = StoreHolder(tmp_path / "state.db")
@@ -111,6 +137,25 @@ class TestTranscriptWritePatience:
         finally:
             holder.join(timeout=10.0)
         assert not holder.is_alive()
+        text = str(excinfo.value)
+        assert "another Hermes process" in text
+        assert "healthy" in text
+
+    @pytest.mark.platforms("macos")
+    def test_on_darwin_exhausted_patience_names_the_real_cause(self, db, monkeypatch):
+        """Darwin twin of test_exhausted_patience_names_the_real_cause: its
+        window (a 2.0s hold against 0.2s patience) cannot open on darwin (the
+        busy handler overruns the writer's busy timeout to ~2s, so the write
+        usually rides out the sibling instead of exhausting patience). The
+        exhaustion is forced here - every BEGIN IMMEDIATE reports the store
+        locked until the 0.2s patience runs out - and the error that raises
+        must still say another Hermes process held the lock and the database
+        is healthy, not read like disk damage.
+        """
+        monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 0.2)
+        monkeypatch.setattr(db, "_conn", _LockedBeginConn(db._conn, None))
+        with pytest.raises(sqlite3.OperationalError) as excinfo:
+            db.set_meta("k", "v")  # routine write, short patience
         text = str(excinfo.value)
         assert "another Hermes process" in text
         assert "healthy" in text

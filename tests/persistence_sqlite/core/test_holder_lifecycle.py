@@ -167,6 +167,32 @@ def _hold_write_lock(path, hold_s, started):
         conn.close()
 
 
+class _LockedBeginConn:
+    """A stand-in writer connection whose ``BEGIN IMMEDIATE`` reports the store locked.
+
+    ``locked_begins`` is how many BEGIN IMMEDIATE attempts report the lock
+    before the wrapper starts delegating; ``None`` means every attempt does.
+    Everything else (the callback's statements, commit, rollback) runs on the
+    real connection, so the retry loop under test is exercised exactly as a
+    sibling's hold would surface it - deterministically, with no wall-clock
+    window to open.
+    """
+
+    def __init__(self, conn, locked_begins):
+        self._conn = conn
+        self._locked_begins = locked_begins
+
+    def execute(self, sql, *args, **kwargs):
+        if sql == "BEGIN IMMEDIATE" and (self._locked_begins is None or self._locked_begins > 0):
+            if self._locked_begins is not None:
+                self._locked_begins -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return self._conn.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 class TestWriteLockReplay:
     @pytest.mark.platforms("linux")
     def test_write_replays_until_a_sibling_releases_the_lock(self, holder, db_path, monkeypatch):
@@ -237,6 +263,50 @@ class TestWriteLockReplay:
                 holder._write_sql("INSERT INTO state_meta (key, value) VALUES ('k', 'v')", patience_s=0.05)
         finally:
             sibling.join(10.0)
+        text = str(excinfo.value)
+        assert text.startswith("database is locked (another Hermes process held the state.db write lock")
+        assert "the database itself is healthy" in text
+        assert holder.get_meta("k") is None
+
+    @pytest.mark.platforms("macos")
+    def test_on_darwin_a_locked_begin_immediate_is_replayed_until_it_succeeds(self, holder, monkeypatch):
+        """Darwin twin of test_write_replays_until_a_sibling_releases_the_lock:
+        its engineered window (a 1.3s hold against the writer's 1s busy
+        timeout) cannot open on darwin, where SQLite's busy handler overruns
+        the timeout it is given (measured 2026-12 at ~2x), so the write rides
+        out the hold and the retries stay empty through no fault of the replay
+        loop. The contention is forced here instead - the first BEGIN
+        IMMEDIATE reports the store locked, deterministically - and the
+        mechanism it pins is the same one: the locked BEGIN is slept on and
+        replayed, and the write lands.
+        """
+        retries = []
+        original = holder._sleep_before_write_retry
+
+        def counting(deadline, patience_s):
+            retries.append(patience_s)
+            return original(deadline, patience_s)
+
+        monkeypatch.setattr(holder, "_sleep_before_write_retry", counting)
+        monkeypatch.setattr(holder, "_conn", _LockedBeginConn(holder._conn, 1))
+        holder.set_meta("k", "after-locked-begin")
+        assert retries, "the locked BEGIN IMMEDIATE was not retried"
+        assert holder.get_meta("k") == "after-locked-begin"
+
+    @pytest.mark.platforms("macos")
+    def test_on_darwin_exhausted_patience_raises_the_locked_error(self, holder, monkeypatch):
+        """Darwin twin of test_exhausted_patience_raises_the_locked_error: its
+        window (a 1.5s hold against 0.05s patience) cannot open on darwin (see
+        test_write_replays_until_a_sibling_releases_the_lock above: the busy
+        handler outlasts short holds, so the write succeeds instead of
+        exhausting patience). The exhaustion is forced here - every BEGIN
+        IMMEDIATE reports the store locked until the 0.05s patience runs out -
+        and the error that raises must name the held write lock, not read like
+        disk damage, with nothing applied.
+        """
+        monkeypatch.setattr(holder, "_conn", _LockedBeginConn(holder._conn, None))
+        with pytest.raises(sqlite3.OperationalError) as excinfo:
+            holder._write_sql("INSERT INTO state_meta (key, value) VALUES ('k', 'v')", patience_s=0.05)
         text = str(excinfo.value)
         assert text.startswith("database is locked (another Hermes process held the state.db write lock")
         assert "the database itself is healthy" in text

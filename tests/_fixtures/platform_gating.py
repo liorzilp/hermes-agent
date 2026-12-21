@@ -30,6 +30,14 @@ import pytest
 # those markers are actually exercised on their own host rather than
 # quietly skipped everywhere.
 #
+# Reach of one mark: ``platforms("linux")`` skips darwin AND Windows (the alias
+# maps to ``sys.platform.startswith("linux")``), so a Linux-marked test runs
+# nowhere else and the Windows lane never exercises it. A mark written for one
+# measured divergence (e.g. the 2026-12 SQLite busy-handler timing family)
+# leaves the remaining platforms unclassified by design; widening one to
+# ``platforms("not macos")`` needs a verdict from the platform's own lane,
+# not an assumption that the untested hosts behave like the measured one.
+#
 # This does NOT mean every mention of another platform must be gated. Two
 # things are legitimately host-independent and stay on the Linux runner:
 #

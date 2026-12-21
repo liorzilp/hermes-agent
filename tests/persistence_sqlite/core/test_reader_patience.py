@@ -103,6 +103,53 @@ def test_each_read_waits_the_patience_the_reader_is_given():
         assert reader.messages.has_any_message() is False
 
 
+@pytest.mark.platforms("macos")
+def test_on_darwin_the_open_raises_contention_at_its_patience():
+    """Darwin twin of test_the_open_waits_the_patience_the_reader_is_given:
+    its raw-SQLite comparison band cannot hold here (the busy handler
+    overruns the timeout it is given, measured 2026-12 at ~2x, so the raw
+    baseline waits ~2x the reader's patience). What is deterministic on
+    darwin and pinned here: with the store held, the handle's first use -
+    the read that lazily opens the backend - waits at least the patience it
+    is given and surfaces the wait as StoreContention, the contract error
+    family, not a raw sqlite error. The hold is the admin repair guard's,
+    taken until the with exits, so it outlasts the patience by construction;
+    the floor assertion depends on that unbounded hold, not on any timed
+    window.
+    """
+    path = _store("alpha")
+    with _held(path), open_persistence_reader(path, patience_s=0.5) as reader:
+        waited = _waited(reader.sessions.first_session_started_at)
+    # The hold stays until the with exits, so the open cannot ride it out; the
+    # busy handler never returns early, so the wait floors at the patience.
+    assert waited >= 0.5, (waited,)
+
+
+@pytest.mark.platforms("macos")
+def test_on_darwin_each_read_raises_contention_at_its_patience():
+    """Darwin twin of test_each_read_waits_the_patience_the_reader_is_given:
+    same divergence (the raw-SQLite baseline the band compares against
+    overruns its timeout on darwin). What is deterministic on darwin and
+    pinned here: under a hold, each read surfaces StoreContention after
+    waiting at least the patience, and once the hold releases the same
+    reader handle reads again - the contention is transient. The hold is
+    the admin repair guard's, taken until the with exits, so it outlasts
+    the patience by construction; the floor assertions depend on that
+    unbounded hold, not on any timed window.
+    """
+    path = _store("alpha")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+    with open_persistence_reader(path, patience_s=0.5) as reader:
+        assert reader.sessions.first_session_started_at() is not None
+        with _held(path):
+            message_waited = _waited(reader.messages.has_any_message)
+            session_waited = _waited(reader.sessions.first_session_started_at)
+        assert message_waited >= 0.5 and session_waited >= 0.5, (
+            message_waited, session_waited)
+        assert reader.messages.has_any_message() is False
+
+
 def test_without_a_patience_the_reader_waits_the_backend_read_wait(monkeypatch):
     monkeypatch.setattr(*read_busy_timeout_seam(), 1.0)
     path = _store("alpha")
