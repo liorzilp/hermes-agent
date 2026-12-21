@@ -583,9 +583,22 @@ def test_a_recorded_git_that_is_no_longer_git_falls_back_and_still_repairs(tmp_p
     assert er._git_executable(str(stub_path)) != str(stub_path)
 
 
+@pytest.mark.platforms("not macos")
 def test_an_empty_head_answer_keeps_the_marker(tmp_path, monkeypatch, capsys):
     """m5: whatever git answers, only a full object name counts as HEAD; an empty one keeps the
-    marker for the next launch instead of reading as "the update finished"."""
+    marker for the next launch instead of reading as "the update finished".
+
+    The empty-answer simulation rides a ``subprocess.run`` monkeypatch seam
+    that only exists on the non-darwin custody path: there ``run_git()`` IS
+    ``subprocess.run``, so the stub intercepts the call and answers empty. On
+    darwin there is no ``PR_SET_PDEATHSIG``, so the same call runs under the
+    owner watch (``subprocess.Popen`` + ``start_new_session``), the monkeypatch
+    never sees it, and the stub - a 0644 empty file - is really executed:
+    EACCES, caught by the check's own failure handler. The custody contract
+    itself holds on darwin (restore returns False, the marker is kept); only
+    the expected diagnostic message differs, so the message assertion runs on
+    the platforms whose path it pins.
+    """
     root, pre, target = _broken_release(tmp_path, 5)
     marker = _rollback_marker(root, pre, target)
     stub = tmp_path / "silent-git"

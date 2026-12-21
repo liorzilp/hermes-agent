@@ -23,6 +23,53 @@ def _pm_generation_dirs(prefixes) -> set[Path]:
     return found
 
 
+def _linked_worktree_git_dirs(checkout_root: Path) -> set[Path]:
+    """Where a linked git worktree's ``.git`` file points.
+
+    A worktree's ``.git`` is a file whose ``gitdir:`` line resolves into the main
+    repo's ``.git/worktrees/<name>/`` - which can sit under the real Hermes home
+    even when the worktree itself does not. The checkout's git state under it is
+    the checkout's own machinery (the bootstrap's interrupted-update probe stats
+    ``<gitdir>/hermes-update-pull`` at import), so callers exempt it like the
+    checkout root itself. The main checkout (``.git`` a directory) and a plain
+    export (no ``.git``) add nothing.
+    """
+    dot_git = checkout_root / ".git"
+    found: set[Path] = set()
+    try:
+        if dot_git.is_file():
+            text = dot_git.read_text(encoding="utf-8-sig").strip()
+            if text.startswith("gitdir:"):
+                found.add((checkout_root / text[len("gitdir:"):].strip()).resolve())
+    except OSError:
+        pass
+    return found
+
+
+_HOLDER_SCAN_MODULE = "persistence.sqlite._state.holders"
+_HOLDER_SCAN_FUNCTION = "foreign_state_db_holders"
+
+
+def _in_foreign_holder_scan() -> bool:
+    """Whether the current stack is inside the foreign-holder scan.
+
+    The scan enumerates other processes' open files, and psutil's open_files()
+    existence filter stats each kernel-reported path - whatever process holds
+    it, so on a machine whose real home has live open files (a developer box
+    running the gateway) those stats are exactly the guarded reads. Like the
+    /proc descriptor inspection, that is system inspection, not home-state I/O:
+    the scan reads no content and returns only watched-path matches, so its
+    metadata reads are exempt while that one function is on the stack.
+    """
+    frame = sys._getframe(1)
+    while frame is not None:
+        if (frame.f_code.co_name == _HOLDER_SCAN_FUNCTION
+                and frame.f_globals.get("__name__") == _HOLDER_SCAN_MODULE):
+            return True
+        frame = frame.f_back
+    return False
+
+
 _INTERPRETER_PREFIXES = tuple({
     Path(p).resolve() for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
 } | {
@@ -42,6 +89,14 @@ _INTERPRETER_PREFIXES = tuple({
     # checkout's own .venv is not Hermes state; without this every run from a default install
     # trips on its first traceback.
     Path(__file__).resolve().parent.parent,
+} | {
+    # A linked git worktree's .git is a FILE pointing into the main repo's
+    # .git/worktrees/<name>/ - which can sit under the real home even when the
+    # worktree itself does not. The checkout's git state under it (the bootstrap's
+    # interrupted-update probe stats <gitdir>/hermes-update-pull at import) is the
+    # checkout's own machinery, not Hermes state; without this every worktree run
+    # of the suite fails those imports (the main checkout is already covered above).
+    *_linked_worktree_git_dirs(Path(__file__).resolve().parent.parent),
 })
 # The same prefixes as plain strings for the check() fast path. PurePath comparison folds case on
 # Windows; ``os.path.normcase`` (identity on POSIX) reproduces that for string compares. Prefixes
@@ -120,6 +175,10 @@ class HomeIOGuard:
             for prefix in _INTERPRETER_PREFIX_STRS:
                 if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
                     return
+            # The foreign-holder scan's system inspection (see _in_foreign_holder_scan):
+            # metadata-only, and only while that one production function is on the stack.
+            if metadata and _in_foreign_holder_scan():
+                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:

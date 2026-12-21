@@ -29,6 +29,7 @@ SPACE_VIRTIOFS = "615 25 0:55 / /mnt/my\\040share rw,relatime - virtiofs share r
 
 
 class TestDetectCrossVmFs:
+    @pytest.mark.platforms("linux")
     @pytest.mark.parametrize("path,expected", [
         ("/data/agent", True),          # fuse.virtiofs bind mount
         ("/mnt/host/db", True),         # 9p bind mount
@@ -38,6 +39,8 @@ class TestDetectCrossVmFs:
         ("/datastore", False),          # sibling path sharing a prefix string, not a mount prefix
     ])
     def test_only_virtiofs_and_9p_mounts_are_flagged(self, tmp_path, path, expected):
+        """The mountinfo parser itself: Linux-only by design (``_detect_cross_vm_fs``
+        returns False off Linux - there is no /proc/self/mountinfo to parse there)."""
         mi = _mountinfo(tmp_path, [ROOT_EXT4, BIND_VIRTIOFS, BIND_9P, NESTED_EXT4, SPACE_VIRTIOFS])
         assert _detect_cross_vm_fs(path, mountinfo_path=mi) is expected
 

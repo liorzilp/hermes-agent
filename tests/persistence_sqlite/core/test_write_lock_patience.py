@@ -84,9 +84,19 @@ class TestTranscriptWritePatience:
         assert db._WRITE_PATIENCE_S >= 10.0
         assert db._TRANSCRIPT_WRITE_PATIENCE_S >= 30.0
 
+    @pytest.mark.platforms("linux")
     def test_exhausted_patience_names_the_real_cause(self, db, monkeypatch):
         """When patience genuinely runs out, the error must say the lock was
-        held by another process: not read like disk/permission damage."""
+        held by another process: not read like disk/permission damage.
+
+        Linux-budgeted window: a 2.0s hold against 0.2s patience. On darwin
+        SQLite's busy handler overruns the writer's 1s busy timeout to ~2s
+        (measured 2026-12), so the single BEGIN IMMEDIATE lands right at the
+        hold's edge and the write often rides out the sibling instead of
+        exhausting patience - the window this test needs only opens reliably
+        on Linux. Holds past the overrun still raise the same error on
+        darwin.
+        """
         monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 0.2)
 
         started = threading.Event()

@@ -61,6 +61,56 @@ def test_foreign_holder_uses_device_and_inode_not_path(
     )
 
 
+@pytest.mark.platforms("macos")
+def test_psutil_scan_never_stats_the_open_file_paths_it_inspects(
+    tmp_path, monkeypatch
+):
+    """The psutil holder scan must stay lexical: no stat of inspected paths.
+
+    libproc reports kernel-resolved vnode paths, so a realpath() there
+    resolves nothing and only stats every ancestor of every open file on
+    the system. On a developer machine those stats land on the REAL hermes
+    home (the live gateway's state.db, bridge browser profiles) - exactly
+    what the home-io guard refuses - and the scan collapses into
+    "open-file scan failed", deferring every structural maintenance: the
+    standing macOS persistence census failure (2026-12). The comparison
+    against `watched` must be lexical, so a stat of an inspected path must
+    never happen at all.
+    """
+    db_path = tmp_path / "state.db"
+    db_path.touch()
+    inspected = str(tmp_path / "foreign-open-file.pma")
+    # The sentinel is the property itself - independent of any guard: the
+    # scan may not stat (or lstat/readlink) a path it merely inspects.
+    def _sentinel(fn, name):
+        def wrapper(path, *args, **kwargs):
+            if os.fspath(path) == inspected:
+                raise AssertionError(
+                    f"holder scan stat'd an inspected open-file path via os.{name}"
+                )
+            return fn(path, *args, **kwargs)
+
+        wrapper.__name__ = name
+        return wrapper
+
+    monkeypatch.setattr(holders_module.os, "stat", _sentinel(os.stat, "stat"))
+    monkeypatch.setattr(holders_module.os, "lstat", _sentinel(os.lstat, "lstat"))
+    monkeypatch.setattr(holders_module.os, "readlink", _sentinel(os.readlink, "readlink"))
+    fake_process = SimpleNamespace(
+        info={
+            "pid": os.getpid() + 1,
+            "open_files": [SimpleNamespace(path=inspected)],
+        }
+    )
+    monkeypatch.setattr(
+        holders_module,
+        "psutil",
+        SimpleNamespace(process_iter=lambda fields: [fake_process]),
+    )
+
+    assert holders_module.foreign_state_db_holders(db_path) == []
+
+
 def test_windows_restart_manager_scan_sizes_then_excludes_self(monkeypatch, tmp_path):
     """The rstrtmgr lane sizes on ERROR_MORE_DATA, drops our own pid, and fails closed."""
     import ctypes

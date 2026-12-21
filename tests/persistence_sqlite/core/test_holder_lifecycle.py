@@ -168,7 +168,20 @@ def _hold_write_lock(path, hold_s, started):
 
 
 class TestWriteLockReplay:
+    @pytest.mark.platforms("linux")
     def test_write_replays_until_a_sibling_releases_the_lock(self, holder, db_path, monkeypatch):
+        """The retry mechanism, pinned by a contention window budgeted for
+        Linux: a 1.3s sibling hold against the writer's 1s busy timeout.
+
+        On darwin SQLite's POSIX busy handler overruns the timeout it is
+        given (measured 2026-12: timeout=1.0s -> lock reported at ~2.03s;
+        the default sleep schedule plus APFS fsync latency inside the
+        sibling's COMMIT), so a single BEGIN IMMEDIATE outlasts the hold and
+        succeeds - retries stays empty not because the replay loop is broken
+        but because the contention never surfaces. The write succeeding is
+        the contract outcome; the window this test engineers only
+        materializes on Linux, where the busy handler honors its deadline.
+        """
         retries = []
         original = holder._sleep_before_write_retry
 
@@ -202,7 +215,19 @@ class TestWriteLockReplay:
         assert holder._execute_write(write) == 2
         assert holder.get_meta("replayed") == "2"
 
+    @pytest.mark.platforms("linux")
     def test_exhausted_patience_raises_the_locked_error(self, holder, db_path):
+        """Exhausted patience raises the locked error - a Linux-budgeted
+        window: a 1.5s hold against 0.05s patience.
+
+        On darwin SQLite's busy handler outlasts short holds (see
+        test_write_replays_until_a_sibling_releases_the_lock above: measured
+        overrun of ~2x the given timeout), so the write rides out the sibling
+        and succeeds instead of raising - the preferred outcome, but not the
+        one this test pins. Holds longer than the overrun still raise the
+        locked error on darwin; the error's wording is asserted on Linux,
+        where the window reliably opens.
+        """
         started = threading.Event()
         sibling = threading.Thread(target=_hold_write_lock, args=(db_path, 1.5, started))
         sibling.start()

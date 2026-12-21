@@ -55,8 +55,19 @@ def _about(waited: float, patience_s: float) -> bool:
     return patience_s * 0.7 <= waited < patience_s * 1.3
 
 
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("patience_s", [1.0, 2.0])
 def test_the_open_waits_the_patience_the_reader_is_given(patience_s):
+    """The reader's open waits its patience, compared against a raw
+    read-only connection under the same hold, within a 0.7-1.3x band.
+
+    Same darwin divergence as test_each_read_waits_the_patience_the_reader_is_given
+    below: SQLite's POSIX busy handler overruns the timeout it is given
+    (measured 2026-12: timeout=1.0s -> lock reported at ~2.03s), so the raw
+    baseline can wait ~2x the reader's honored patience and the band has no
+    margin on darwin - the 1.0s parametrization fails under load and the
+    2.0s one sits on the same edge. Linux keeps the comparison meaningful.
+    """
     path = _store("alpha")
     with _held(path), open_persistence_reader(path, patience_s=patience_s) as reader, _raw(path, patience_s) as raw:
         waited = _waited(reader.sessions.first_session_started_at)
@@ -64,7 +75,18 @@ def test_the_open_waits_the_patience_the_reader_is_given(patience_s):
     assert _about(waited, raw_waited), (waited, raw_waited)
 
 
+@pytest.mark.platforms("linux")
 def test_each_read_waits_the_patience_the_reader_is_given():
+    """Each read waits the reader's patience, compared against a raw
+    read-only connection under the same hold, within a 0.7-1.3x band.
+
+    On darwin SQLite's POSIX busy handler overruns the timeout it is given
+    (measured 2026-12: timeout=1.0s -> lock reported at ~2.03s), so the raw
+    baseline the reader is compared against waits ~2x the reader's honored
+    patience and the band cannot hold. The reader itself still raises
+    StoreContention at its patience on darwin exactly as on Linux; only the
+    raw-SQLite baseline moves. Linux keeps the comparison meaningful.
+    """
     path = _store("alpha")
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("PRAGMA journal_mode=DELETE")

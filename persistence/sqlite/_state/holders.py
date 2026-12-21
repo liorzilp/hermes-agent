@@ -552,7 +552,16 @@ def foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
                 continue
             for opened in info.get("open_files") or ():
                 path = getattr(opened, "path", "")
-                if path and canonical_sqlite_path(os.path.realpath(path)) in watched:
+                # No realpath() here: libproc/psutil report the kernel-resolved vnode
+                # path (a file opened through a symlinked directory already arrives
+                # resolved), so resolving again cannot match anything new - it only
+                # stats every ancestor of every open file on the system. On a live
+                # machine those stats reach into the real hermes home (the gateway's
+                # state.db, bridge browser profiles), where test guards - and on
+                # shared hosts other users' permissions - refuse the whole scan and
+                # structural maintenance defers forever. canonical_sqlite_path() is
+                # lexical and matches the resolved `watched` forms directly.
+                if path and canonical_sqlite_path(path) in watched:
                     holders.append((pid, path))
     except Exception as exc:
         logger.warning(

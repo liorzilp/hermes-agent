@@ -76,6 +76,56 @@ def test_io_guard_denies_protected_roots_before_mutation(protected_home, operati
         _OPERATIONS[operation](protected_home / "file.txt")
 
 
+@pytest.mark.platforms("macos")
+def test_foreign_holder_scan_is_system_inspection_not_home_io(tmp_path, monkeypatch):
+    """The holder scan must complete even when a foreign process holds a guarded file.
+
+    psutil's open_files() existence filter stats every kernel-reported path of
+    every process, so a foreign process holding a file under the guarded home
+    makes the scan's own inspection the thing being refused - the macOS shape
+    of the /proc descriptor inspection the guard already exempts. Refusing it
+    defers every structural maintenance (repairs, FTS rebuilds, vacuum) on any
+    machine whose real home has live open files, which is the standing macOS
+    persistence census failure (2026-12).
+    """
+    import time
+
+    import psutil
+
+    from persistence.sqlite._state import holders as holders_module
+    from tests import conftest
+
+    root = tmp_path / "protected"
+    root.mkdir()
+    held = root / "held-open.pma"
+    held.write_bytes(b"probe")
+    holder = subprocess.Popen(
+        [sys.executable, "-c", f"import time; f = open({str(held)!r}, 'rb'); time.sleep(120)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                open_paths = {o.path for o in psutil.Process(holder.pid).open_files()}
+            except psutil.Error:
+                open_paths = set()
+            if str(held) in open_paths:
+                break
+            if time.monotonic() > deadline:
+                pytest.fail("probe subprocess never opened the held file")
+            time.sleep(0.05)
+        monkeypatch.setattr(conftest, "_REAL_HERMES_ROOT_CANDIDATES", [root])
+        db_path = tmp_path / "state.db"
+        db_path.touch()
+        holders = holders_module.foreign_state_db_holders(db_path)
+        assert not any(pid == -1 for pid, _ in holders)
+    finally:
+        holder.terminate()
+        holder.wait(timeout=30)
+
+
 def test_rename_cannot_overwrite_a_protected_destination(protected_home, tmp_path):
     source = tmp_path / "source.txt"
     source.write_text("external", encoding="utf-8")
