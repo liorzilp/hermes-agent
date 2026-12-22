@@ -37,6 +37,13 @@ LATEST = f"/repos/{S.REPOSITORY}/releases/latest"
 
 @pytest.fixture(scope="module")
 def inst(tmp_path_factory):
+    releases = I.release_tags(before=True)
+    # The stable channel seeds from the newest by-path release; a repo whose release
+    # lineage predates by-path (releases exist, none ships it) cannot seed this module.
+    # An empty release list is a different state: a broken checkout, which upgrade_base
+    # still raises on under CI.
+    if releases and not any(I.updater_generation(t) == "by-path" for t in releases):
+        pytest.skip("no release before HEAD ships the by-path updater")
     base = I.upgrade_base("by-path")
     if base is None:
         pytest.skip("no by-path release is reachable from HEAD (a tagless checkout)")
