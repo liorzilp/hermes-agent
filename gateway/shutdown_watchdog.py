@@ -523,9 +523,9 @@ def _write_loop_lag_dump(dump_dir: Path, header: dict[str, Any]) -> Path:
 
 
 def record_loop_lag_dump(
-    record_path: Union[str, Path, sqlite3.Connection], *, lag_ms: float,
-    lag_threshold_ms: float, named_thread: str, window_start: Union[str, datetime],
-    dump_payload: Union[str, dict[str, Any], list], dump_id: Optional[str] = None,
+    record_path: str | Path | sqlite3.Connection, *, lag_ms: float,
+    lag_threshold_ms: float, named_thread: str, window_start: str | datetime,
+    dump_payload: str | dict[str, Any] | list, dump_id: Optional[str] = None,
     process_exited: int = 0,
 ) -> str:
     """M4 op ``record_loop_lag_dump`` — write exactly one ``lag_dump_records`` row (spec DDL).
@@ -615,7 +615,7 @@ def start_loop_lag_watchdog(
     heartbeat_period_ms: float = DEFAULT_LOOP_LAG_HEARTBEAT_PERIOD_MS,
     lag_dump_threshold_ms: float = DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS,
     home: Optional[Path] = None, dump_dir: Optional[Path] = None,
-    record_path: Optional[Union[str, Path, sqlite3.Connection]] = None,
+    record_path: Optional[str | Path | sqlite3.Connection] = None,
     probe_poll_s: float = 0.05, name: str = "gateway-loop-lag-watchdog",
 ) -> Optional[_LoopLagWatchdogHandle]:
     """Start the M3 loop-lag diagnostic watcher on an OS thread beside the loop.
