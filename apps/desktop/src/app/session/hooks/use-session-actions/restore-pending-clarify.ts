@@ -38,9 +38,8 @@ function snapshotPendingClarify(response: ClarifyResumeSnapshot): { id: string |
 
   // `pending_clarify` is the canonical protocol's kind-projected prompt; the
   // raw `prompts` list is the un-projected fallback.
-  const canonical = response.pending_clarify
-    ?? (response.prompts ?? []).find(entry => entry?.kind === 'clarify')
-    ?? null
+  const canonical =
+    response.pending_clarify ?? (response.prompts ?? []).find(entry => entry?.kind === 'clarify') ?? null
 
   if (!canonical) {
     return null
