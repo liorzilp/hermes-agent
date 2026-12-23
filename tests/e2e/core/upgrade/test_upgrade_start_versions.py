@@ -38,6 +38,13 @@ def test_default_start_is_the_newest_release_before_head():
 
 @pytest.mark.parametrize("generation", [name for name, _ in I.UPDATER_GENERATIONS])
 def test_a_generation_name_starts_from_the_newest_release_that_ships_it(generation, monkeypatch):
+    releases = I.release_tags(before=True)
+    # A release lineage can predate a generation: releases exist and none ships this one
+    # (a fork that has not tagged a release of its own), so the cell has nothing to
+    # select. An empty release list is a different state: a broken checkout, which
+    # upgrade_base still raises on under CI.
+    if releases and not any(I.updater_generation(t) == generation for t in releases):
+        pytest.skip(f"no release before HEAD ships the {generation} updater")
     monkeypatch.setenv("HERMES_E2E_UPGRADE_BASE", generation)
     base = I.upgrade_base()
     assert I.updater_generation(base.ref) == generation
