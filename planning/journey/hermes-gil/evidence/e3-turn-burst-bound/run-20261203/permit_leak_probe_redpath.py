@@ -65,7 +65,7 @@ async def main() -> int:
     try:
         await asyncio.wait_for(sem.acquire(), timeout=0.3)
         wedged = True  # should NOT happen: the bound holds
-    except asyncio.TimeoutError:
+    except TimeoutError:
         wedged = False  # correct: at the bound, further admissions queue
     for _ in range(BOUND):
         sem.release_once() if hasattr(sem, "release_once") else sem.release()
@@ -89,9 +89,9 @@ async def main() -> int:
             try:
                 await asyncio.wait_for(sem2.acquire(), timeout=0.3)
                 ok2 = False  # over-release would let a (BOUND+1)-th permit through
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 ok2 = True
-        except asyncio.TimeoutError:
+        except TimeoutError:
             ok2 = False  # the double-release lost a slot
         results["handle_release_once"] = "idempotent" if ok2 else "BROKEN_over_release"
     else:
@@ -106,7 +106,7 @@ async def main() -> int:
         try:
             await asyncio.wait_for(sem3.acquire(), timeout=0.3)
             exhausted = False  # the bound did NOT hold — the handles are inert
-        except asyncio.TimeoutError:
+        except TimeoutError:
             exhausted = True
         handles.clear()  # ABANDON every binding (the r4 blocker's cure — NOT `for h: del h`)
         gc.collect()
@@ -119,9 +119,9 @@ async def main() -> int:
             try:
                 await asyncio.wait_for(sem3.acquire(), timeout=0.3)
                 ok3 = False  # over-reclamation would let an extra permit through
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 ok3 = True
-        except asyncio.TimeoutError:
+        except TimeoutError:
             ok3 = False  # the finalizers did not reclaim EVERY permit — partial leak
         results["handle_finalizer"] = ("reclaims" if (ok3 and exhausted)
                                        else ("VACUOUS_handles_inert" if not exhausted
@@ -204,7 +204,7 @@ async def main() -> int:
             try:
                 await asyncio.wait_for(_sem.acquire(), timeout=0.3)
                 drive_ok = False  # over-release would grant a (BOUND+1)-th permit
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 drive_ok = sentinel_propagated
         except Exception:
             drive_ok = False
@@ -227,9 +227,9 @@ async def main() -> int:
                 try:
                     await asyncio.wait_for(_sem2.acquire(), timeout=0.3)
                     hold_ok = False  # the full pool was free — no permit held
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     hold_ok = True   # exactly one short: the window holds it
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 hold_ok = False  # fewer than BOUND-1 free: over-acquisition upstream
         except Exception:
             hold_ok = False
