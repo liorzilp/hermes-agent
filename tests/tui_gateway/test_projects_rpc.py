@@ -52,22 +52,23 @@ def _fast_git_probe(monkeypatch):
 
 
 
-def test_repo_root_cache_does_not_freeze_a_not_yet_repo(monkeypatch):
+def test_repo_root_cache_does_not_freeze_a_not_yet_repo(monkeypatch, tmp_path):
     # We `git init` a new project's folder on first worktree; the cache must not
     # have frozen the pre-init "" result, or the main lane mislabels by basename.
     # Negative results are TTL-cached; TTL=0 here makes them expire immediately so
     # this verifies the "never permanently frozen" contract directly.
     from tui_gateway import git_probe
 
-    monkeypatch.setattr(git_probe, "_NEG_TTL", 0)
-    cwd = "/tmp/baby pics"
+    cwd = str(tmp_path / "baby pics")
+    os.makedirs(cwd)
     git_probe.invalidate()
     state = {"root": ""}  # flips once the folder becomes a repo
     monkeypatch.setattr(git_probe, "run_git", lambda c, *a: state["root"] if c == cwd else "")
 
-    assert git_probe.repo_root(cwd) == ""  # pre-init: not a repo (expires at once)
+    assert git_probe.repo_root(cwd) == ""  # pre-init: no .git marker, no spawn (no cache entry)
 
-    state["root"] = cwd  # `git init` happened
+    os.makedirs(os.path.join(cwd, ".git"))  # `git init` happened
+    state["root"] = cwd
     assert git_probe.repo_root(cwd) == cwd  # re-probed, not frozen
     assert git_probe.repo_root(cwd) == cwd  # now cached
 

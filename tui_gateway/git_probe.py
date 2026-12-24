@@ -1,8 +1,10 @@
 """Git working-tree probing for the gateway: run git, resolve repo roots, fold linked worktrees.
 Probing runs where the gateway runs (covers remote backends). Roots go through a thread-safe
 single-flight cache so concurrent identical probes share one ``git`` spawn: positives live for the
-process, negatives (not a repo / deleted dir) for ``_NEG_TTL`` — hundreds of non-git session cwds
-would otherwise re-spawn ``git`` on every sidebar open, while the TTL keeps ``git init`` re-probable."""
+process, negatives for ``_NEG_TTL``. A cwd with no ``.git`` entry in its ancestry (lexical or real)
+is decided by a stat walk and never spawns ``git`` at all — hundreds of non-git session cwds would
+otherwise re-spawn ``git`` on every sidebar open; the TTL still keeps a marker that git rejects yet
+(``git init`` in progress, deleted dir) re-probable."""
 
 from __future__ import annotations
 
@@ -35,6 +37,10 @@ def run_git(cwd: str, *args: str) -> str:
 
 
 def branch(cwd: str) -> str:
+    if not cwd or not _has_git_marker(cwd):
+        return ""  # uncached path, called per session row: a non-repo cwd must not cost two git spawns
+    # (a bare repo has no `.git` entry, so branch() answers "" there — accepted: bare repos are
+    # not session workspaces)
     return run_git(cwd, "branch", "--show-current") or run_git(cwd, "rev-parse", "--short", "HEAD")
 
 
@@ -93,9 +99,47 @@ def invalidate() -> None:
     _cache.invalidate()
 
 
+def _has_git_marker(cwd: str) -> bool:
+    """True when ``cwd`` or one of its parents holds a ``.git`` entry (dir or worktree file).
+
+    A cheap stat walk that spares thousands of non-repo session cwds a ``git`` subprocess per
+    warm pass and per negative-cache expiry (the ADP backfill leaves thousands of outdir cwds).
+    The walk is lexical first, then real (a cwd reached through a symlink can sit inside a repo
+    without a ``.git`` in its lexical ancestry); ``GIT_DIR``/``GIT_WORK_TREE`` also let git find
+    a repo with no marker, so those env overrides fall through to git."""
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        return True
+
+    def _walk(start: str) -> bool:
+        path = start
+        while True:
+            try:
+                os.lstat(os.path.join(path, ".git"))
+                return True
+            except (FileNotFoundError, NotADirectoryError):
+                pass  # no entry here / a parent component is a file — keep walking up
+            parent = os.path.dirname(path)
+            if parent == path:
+                return False
+            path = parent
+
+    try:
+        lexical = os.path.abspath(cwd)
+        if _walk(lexical):
+            return True
+        real = os.path.realpath(cwd)
+        return real != lexical and _walk(real)
+    except (OSError, ValueError):
+        return True  # let git decide on anything unusual
+
+
 def repo_root(cwd: str) -> str:
     """Top-level git repo root for ``cwd`` (``""`` when not a repo)."""
-    return _cache.resolve(cwd, lambda: run_git(cwd, "rev-parse", "--show-toplevel")) if cwd else ""
+    if not cwd:
+        return ""
+    if not _has_git_marker(cwd):
+        return ""
+    return _cache.resolve(cwd, lambda: run_git(cwd, "rev-parse", "--show-toplevel"))
 
 
 def common_repo_root(cwd: str) -> str:
