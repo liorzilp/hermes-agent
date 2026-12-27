@@ -3133,12 +3133,23 @@ def block_task(
     toward the loop breaker so a forever-flaky task escalates. True on any
     transition.
 
-    An already-``blocked`` card that the failure breaker parked UNTYPED
-    (``block_kind IS NULL``, no live run) is classified in place when *kind*
-    is supplied: ``block_kind``/``block_recurrences`` are set and a ``blocked``
-    audit event is appended, while status, failure evidence and the terminal
-    runs stay exactly as the breaker left them. A typed block, a card with a
-    live run, or a kind-less call on a blocked card are still refused.
+    An already-``blocked`` card that the failure breaker parked (its newest
+    policy event is ``gave_up``, or a ``blocked`` event carrying
+    ``classified_in_place`` of the SAME kind when the rescue's unblock half
+    never ran, no live run) is classified in place when *kind* is supplied:
+    ``block_kind``/
+    ``block_recurrences`` are set and a ``blocked`` audit event is appended,
+    while failure evidence and the terminal runs stay exactly as the breaker
+    left them. The breaker parks cards without clearing ``block_kind`` and
+    ``unblock_task`` keeps it on purpose, so a card parked a second time still
+    carries its old kind: the in-place path therefore counts a same-kind
+    recurrence instead of resetting it, and at ``BLOCK_RECURRENCE_LIMIT``
+    routes the card to ``triage`` (``block_loop_detected``). A repeated
+    same-kind classification on a card that was never unblocked still counts
+    as a recurrence -- deliberate: it escalates to triage, which is a person.
+    A typed block that did not come from the breaker, a different kind on an
+    in-place classified card, a card with a live run, or a kind-less call on a
+    blocked card are still refused.
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
@@ -3149,65 +3160,99 @@ def block_task(
         if cur_row is None:
             return False
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
-        # ``block_kind`` and no ``blocked`` event -- the policy is the
-        # supervisor's, not the kernel's -- but the transition guard below only
-        # matches running/ready, so that policy could never be attached later
-        # (#117363). Classify in place; never re-type or flap status. A caller
-        # asserting run ownership (``expected_run_id``) cannot own a parked
-        # card -- its run is over -- so it is refused like any stale worker.
+        # ``blocked`` event -- the policy is the supervisor's, not the kernel's
+        # -- but the transition guard below only matches running/ready, so that
+        # policy could never be attached later (#117363). Classify in place;
+        # never re-type or flap status. A caller asserting run ownership
+        # (``expected_run_id``) cannot own a parked card -- its run is over --
+        # so it is refused like any stale worker. The breaker does not clear
+        # ``block_kind`` and ``unblock_task`` keeps it on purpose, so a card
+        # parked a second time still carries its old kind: allow the in-place
+        # classification when the newest policy event is a fresh breaker park
+        # (``gave_up``, any kind) or this card's own in-place classification
+        # of the same kind (a recurrence, never a re-type), and count a
+        # same-kind recurrence instead of resetting it so
+        # BLOCK_RECURRENCE_LIMIT can route the card to triage.
         if cur_row["status"] == "blocked":
-            if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
+            if kind is None or expected_run_id is not None:
                 return False
+            prev_kind = _row_get(cur_row, "block_kind")
+            last = conn.execute(
+                "SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN "
+                "('blocked', 'block_loop_detected', 'unblocked', 'gave_up') "
+                "ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            # The newest policy event decides whether the card may be classified
+            # again. ``gave_up`` is a fresh breaker park: any kind (a new cause)
+            # is legitimate. A ``blocked`` event carrying ``classified_in_place``
+            # is a card still sitting on an earlier in-place classification (the
+            # rescue's unblock half never ran -- the exact live stuck shape):
+            # allowed only for the SAME kind, so it counts as a recurrence and
+            # can never re-type a person's classification. Anything else is a
+            # typed block that did not come from the breaker: refused.
+            fresh_park = last is not None and last["kind"] == "gave_up"
+            on_in_place = (last is not None and last["kind"] == "blocked"
+                           and bool(_json_dict(_row_get(last, "payload")).get("classified_in_place")))
+            if prev_kind is not None and not fresh_park and not (on_in_place and kind == prev_kind):
+                return False
+            recurrences = (int(_row_get(cur_row, "block_recurrences") or 0) + 1
+                           if prev_kind == kind else 1)
+            to_triage = recurrences >= BLOCK_RECURRENCE_LIMIT
             classified = conn.execute(
-                "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
-                "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
-                "AND current_run_id IS NULL",
-                (kind, task_id),
+                "UPDATE tasks SET status = ?, block_kind = ?, block_recurrences = ? "
+                "WHERE id = ? AND status = 'blocked' AND current_run_id IS NULL",
+                ("triage" if to_triage else "blocked", kind, recurrences, task_id),
             ).rowcount
             if classified != 1:
                 return False
-            _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
-            })
-            return True
-        source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
-        requested_kind = kind
-        rekind_reason = None
-        # ``dependency`` only waits on incomplete parents. A worker filing that
-        # kind with none open would park in ``todo`` and ``recompute_ready``
-        # would promote+respawn it context-free on the next tick. Re-kind to
-        # ``needs_input`` so it is sticky until a human unblocks.
-        if kind == "dependency" and _parents_satisfied(conn, task_id):
-            kind = "needs_input"
-            rekind_reason = "no_open_parent"
-        new_status, event_kind, set_sql, params, payload = _route_block(
-            kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
-            prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
-        )
-        if rekind_reason:
-            payload["requested_kind"] = requested_kind
-            payload["rekind_reason"] = rekind_reason
-        sql = f"""
-                UPDATE tasks
-                   SET status        = '{new_status}',
-                       claim_lock    = NULL,
-                       claim_expires = NULL,
-                       worker_pid    = NULL,
-                       {set_sql}
-                 WHERE id = ?
-                   AND status IN ('running', 'ready')
-                """
-        params = (*params, task_id)
-        if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
-            params = (*params, int(expected_run_id))
-        if conn.execute(sql, params).rowcount != 1:
-            return False
-        run_id = _end_or_synthesize_run(
-            conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
-        )
-        _append_event(conn, task_id, event_kind, payload, run_id=run_id)
-        blocked_task = get_task(conn, task_id)
+            payload = {"kind": kind, "reason": reason,
+                       "recurrences": recurrences, "classified_in_place": True}
+            if to_triage:
+                payload["limit"] = BLOCK_RECURRENCE_LIMIT
+            _append_event(conn, task_id,
+                          "block_loop_detected" if to_triage else "blocked", payload)
+            blocked_task = get_task(conn, task_id)
+            run_id = None
+        else:
+            source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
+            requested_kind = kind
+            rekind_reason = None
+            # ``dependency`` only waits on incomplete parents. A worker filing that
+            # kind with none open would park in ``todo`` and ``recompute_ready``
+            # would promote+respawn it context-free on the next tick. Re-kind to
+            # ``needs_input`` so it is sticky until a human unblocks.
+            if kind == "dependency" and _parents_satisfied(conn, task_id):
+                kind = "needs_input"
+                rekind_reason = "no_open_parent"
+            new_status, event_kind, set_sql, params, payload = _route_block(
+                kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
+                prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
+            )
+            if rekind_reason:
+                payload["requested_kind"] = requested_kind
+                payload["rekind_reason"] = rekind_reason
+            sql = f"""
+                    UPDATE tasks
+                       SET status        = '{new_status}',
+                           claim_lock    = NULL,
+                           claim_expires = NULL,
+                           worker_pid    = NULL,
+                           {set_sql}
+                     WHERE id = ?
+                       AND status IN ('running', 'ready')
+                    """
+            params = (*params, task_id)
+            if expected_run_id is not None:
+                sql += " AND current_run_id = ?"
+                params = (*params, int(expected_run_id))
+            if conn.execute(sql, params).rowcount != 1:
+                return False
+            run_id = _end_or_synthesize_run(
+                conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
+            )
+            _append_event(conn, task_id, event_kind, payload, run_id=run_id)
+            blocked_task = get_task(conn, task_id)
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
 

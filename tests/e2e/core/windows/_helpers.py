@@ -75,6 +75,14 @@ class WinHome:
             # The child's state.db lives under tmp_path; under a pytest ancestor the live-DB
             # guard would refuse it. Documented child-process escape hatch (tests/conftest.py).
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
+            # The suite-wide lazy-install kill-switch (tests/conftest.py sets it before any test
+            # module imports; the platforms/dashboard/upgrade/delivery e2e harnesses pass it to
+            # their children too). Without it every fresh home starts the detached default-plugins
+            # installer, which stages a PM runtime with uv, resolves the checkout lock (a GitHub
+            # fetch of the psutil pin) and clones catalog plugins - starving a cold gateway boot
+            # on the 4-vCPU CI runner past the 60 s ensure deadline and leaving owned descendants
+            # alive when trees are killed.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
         })
         env.update(self.extra_env)
         env.update(extra or {})
