@@ -293,3 +293,23 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 
 
+
+
+def test_refused_block_leaves_no_comment(kanban_home):
+    """A refused block posts no 'BLOCKED: reason' comment (posted only after success)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="typed", assignee="worker")
+        kb.claim_task(conn, tid)
+        assert kb.block_task(conn, tid, reason="decision", kind="needs_input") is True
+    kc.run_slash(f"block {tid} --kind capability again")
+    with kbc.connect() as conn:
+        bodies = [c.body for c in kb.list_comments(conn, tid) if c.body.startswith("BLOCKED:")]
+    assert bodies == []
+
+    with kbc.connect() as conn:
+        tid2 = kb.create_task(conn, title="fresh", assignee="worker")
+        kb.claim_task(conn, tid2)
+    kc.run_slash(f"block {tid2} --kind needs_input needs answer")
+    with kbc.connect() as conn:
+        bodies2 = [c.body for c in kb.list_comments(conn, tid2) if c.body.startswith("BLOCKED:")]
+    assert bodies2 == ["BLOCKED: needs answer"]
