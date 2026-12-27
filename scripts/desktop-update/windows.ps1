@@ -1578,8 +1578,12 @@ exit 3
     # rather than a timing coincidence: the pipe was demonstrably still open.
     $budget = $script:StepDrainGraceSeconds + 30
     # A sleep-per-chunk drain moves 16 KiB/150ms ~ 107 KB/s, so 8 MiB takes
-    # ~76s. Generous enough for a loaded CI runner, far under the trickle.
-    $floodBudget = 25
+    # 512 ticks = ~77s before any per-chunk work (measured: 4 MiB took 39.1s).
+    # A healthy drain still needs tens of seconds on a slow, shared 4-vCPU CI
+    # runner -- 25-50s measured there -- so 25s failed on load alone. 70s is
+    # 1.4x the slowest healthy run seen and stays under the tick floor, so the
+    # arm still catches a metered drain.
+    $floodBudget = 70
     $problems = @()
     if (-not $leakAlive) { $problems += "handle-holding grandchild was not alive on return (fixture did not reproduce the leak)" }
     if ($elapsed -ge $budget) { $problems += "leak arm returned in ${elapsed}s, over the ${budget}s budget" }
