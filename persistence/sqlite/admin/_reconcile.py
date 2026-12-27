@@ -109,9 +109,10 @@ def _reconcile_locked(path, backup, report):
 # `hermes sessions repair` (repair_declarative_schema: same additive catch-up, no time limit). The
 # scan is tied to the file's (size, mtime) signature: if the store changed by the time the lock is
 # held, the scan no longer vouches for it and nothing is written. Under the lock only the cheap drift
-# re-check and the DDL run, cut off by BROWSE_RECONCILE_BUDGET_S (a sqlite progress handler; the DDL
-# rolls back). Busy waiting does not run the progress handler, so each connection's busy timeout is
-# capped at the remaining budget. Gateway boot waits this budget out (gateway.run_bootstrap).
+# re-check and the DDL run (the write connection's durability PRAGMAs included), cut off by
+# BROWSE_RECONCILE_BUDGET_S (a sqlite progress handler; the DDL rolls back). Busy waiting does not
+# run the progress handler, so each connection's busy timeout is capped at the remaining budget.
+# Gateway boot waits this budget out (gateway.run_bootstrap).
 BROWSE_INTEGRITY_BUDGET_S = BROWSE_RECONCILE_BUDGET_S
 _BUDGET_PROGRESS_OPS = 1000
 
@@ -270,8 +271,14 @@ def _apply_additive_schema(path: Path, budget: _Budget | None = None) -> None:
     budget.check()
     with closing(_connect_tracked_db(path, tracking_path=path, timeout=budget.busy_timeout(),
                                      isolation_level=None)) as conn:
-        _reapply_durability_barriers(conn)
+        # Arm the budget BEFORE the durability barriers: they run on this same write connection
+        # and are part of the lock hold the budget bounds. Armed after them, their wall time
+        # escaped it outright (PRAGMA synchronous=FULL alone is ~600 SQLite VM steps, so a
+        # fine-grained progress handler loses the deadline inside it). The check below refuses
+        # before BEGIN IMMEDIATE when they consumed the budget: an expiry here writes nothing.
         budget.arm(conn)
+        _reapply_durability_barriers(conn)
+        budget.check()
         conn.execute('BEGIN IMMEDIATE')
         try:
             cursor = conn.cursor()
