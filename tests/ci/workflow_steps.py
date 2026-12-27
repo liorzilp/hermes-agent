@@ -31,9 +31,10 @@ sleep() { return 1; }
 '''
 
 
-# Workflows use Blacksmith's drop-in checkout (same inputs, cached on its runners;
-# it also works on the remaining GitHub-hosted jobs); a few still use actions/checkout.
-CHECKOUT_ACTIONS = ("actions/checkout@", "useblacksmith/checkout@")
+# All workflows use actions/checkout (the former Blacksmith drop-in checkout is
+# gone); the tuple stays a prefix match so any other checkout action would fail
+# the replay's checkout detection.
+CHECKOUT_ACTIONS = ("actions/checkout@",)
 
 
 def is_checkout(step: dict) -> bool:

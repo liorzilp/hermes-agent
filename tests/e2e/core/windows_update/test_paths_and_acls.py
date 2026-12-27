@@ -83,9 +83,9 @@ def standard_user_access(paths: list[Path]) -> dict[Path, str]:
     finally:
         advapi32.SaferCloseLevel(level)
     try:
-        # Some hosts (Blacksmith's Windows runners) hand back the SAFER token with Administrators
-        # still enabled. Mark it deny-only, as UAC's filtered token does, so the check never
-        # depends on the host's SAFER policy (a no-op where SAFER already did it).
+        # Some hosts (the former Blacksmith Windows runners did) hand back the SAFER token with
+        # Administrators still enabled. Mark it deny-only, as UAC's filtered token does, so the
+        # check never depends on the host's SAFER policy (a no-op where SAFER already did it).
         restricted = _without_administrators(advapi32, kernel32, primary, check)
         kernel32.CloseHandle(primary)
         primary = restricted

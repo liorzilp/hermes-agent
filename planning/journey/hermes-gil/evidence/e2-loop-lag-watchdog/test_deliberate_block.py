@@ -44,7 +44,7 @@ for _p in (REPO_ROOT, Path(__file__).resolve().parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from gateway.shutdown_watchdog import (  # noqa: E402
+from gateway.shutdown_watchdog import (
     DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS,
     DEFAULT_LOOP_LAG_HEARTBEAT_PERIOD_MS,
     LAG_DUMP_RECORDS_DDL,
@@ -158,7 +158,9 @@ def run_deliberate_block_scenario(
 
         async def _deliberate_block() -> None:
             block_started.set()
-            time.sleep(block_s)
+            # Deliberate sync sleep: blocking the loop IS the condition under test — noqa'd, not
+            # refactored to asyncio.sleep (t_b2d6b69f, 2026-12-22).
+            time.sleep(block_s)  # noqa: ASYNC251
 
         fut = asyncio.run_coroutine_threadsafe(_deliberate_block(), loop)
         assert block_started.wait(timeout=5.0), "block coroutine never started"

@@ -971,11 +971,17 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
 
 def _commented(conn, reason: Optional[str], author, prefix: str, op):
-    """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
+    """Wrap a per-task ``op`` so a ``reason`` is recorded as a ``PREFIX: reason`` comment once the op succeeds.
+
+    Posted only on success: a refused op (``op`` returns False) used to still
+    leave its comment behind, so a ``BLOCKED: ...`` note could sit on a card
+    whose block never happened.
+    """
     def run(tid):
-        if reason:
+        ok = op(tid)
+        if ok and reason:
             kb.add_comment(conn, tid, author, f"{prefix}: {reason}")
-        return op(tid)
+        return ok
     return run
 
 

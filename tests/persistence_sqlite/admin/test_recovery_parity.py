@@ -20,6 +20,11 @@ from tests.hermes_cli.test_session_recovery_lost_and_found import _make_schema_u
 
 _FREE_SPACE = ("work_dir_free_bytes", "output_dir_free_bytes")
 
+# Each recovery output is a freshly-bootstrapped store that mints its own
+# identity: these state_meta rows differ between two CORRECT recoveries of the
+# same source, so the database comparison reduces them to a presence marker.
+_PER_STORE_META_KEYS = ("store_instance_id", "store_created_at_utc", "db_file_generation")
+
 
 def _normalized(report, output: Path):
     """The report with ``output`` written as ``<output>`` and the free-space readings (which move) dropped."""
@@ -33,11 +38,23 @@ def _normalized(report, output: Path):
 
 
 def _database(path: Path) -> dict:
-    """Schema and every row of every table, in a stable order."""
+    """Schema and every row of every table, in a stable order.
+
+    state_meta's per-store identity stamps (see _PER_STORE_META_KEYS) are reduced
+    to a presence marker: each recovery output bootstraps itself a fresh store
+    identity, so those rows legitimately differ between two correct recoveries
+    of the same source. Every other row - all recovered content included - is
+    compared verbatim.
+    """
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
         schema = sorted(conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall(), key=repr)
         tables = [row[1] for row in schema if row[0] == "table" and not row[1].startswith("sqlite_")]
         rows = {table: sorted(conn.execute(f'SELECT * FROM "{table}"').fetchall(), key=repr) for table in tables}
+        if "state_meta" in rows:
+            rows["state_meta"] = sorted(
+                (key, "<per-store>" if key in _PER_STORE_META_KEYS else value)
+                for key, value in rows["state_meta"]
+            )
         return {"schema": schema, "rows": rows}
 
 

@@ -11,7 +11,7 @@ Two uses:
 The token is the runner's own token passed through ``CreateRestrictedToken`` with
 BUILTIN\\Administrators deny-only, every privilege but SeChangeNotify dropped (``LUA_TOKEN``) and
 Medium integrity: the shape of UAC's filtered token. It never depends on the host's SAFER policy
-(Blacksmith's image hands back a SAFER token with Administrators still enabled).
+(the former Blacksmith image handed back a SAFER token with Administrators still enabled).
 """
 
 from __future__ import annotations

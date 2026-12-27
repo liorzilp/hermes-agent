@@ -327,7 +327,7 @@ def p99_of(samples_ms: list[float]) -> int:
     """Nearest-rank p99 over the full accounted population."""
     ordered = sorted(samples_ms)
     rank = max(1, -(-len(ordered) * 99 // 100))  # ceil(N * 0.99), rank >= 1
-    return int(round(ordered[rank - 1]))
+    return round(ordered[rank - 1])
 
 
 def prove_refusals() -> list[str]:
@@ -419,7 +419,7 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
     os.environ['HERMES_HOME'] = home
     os.environ.pop('GATEWAY_HEALTH_URL', None)  # liveness stays local; no network probe
     sys.path.insert(0, str(REPO_ROOT))
-    events = open(events_path, 'w', buffering=1)
+    events = open(events_path, 'w', encoding='utf-8', buffering=1)
 
     def emit(kind: str, **fields):
         events.write(json.dumps({'kind': kind, **fields}) + '\n')
@@ -509,7 +509,7 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
                 emit('depth', seq=depth_seq, sampled_at=time.time(), depth=depth, phase=phase)
                 try:
                     await asyncio.wait_for(stop.wait(), 0.1)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
 
         async def lane(lane_id: int):
@@ -527,7 +527,6 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
                 turn_id = lane_turn.pop(lane_id, None)
                 if turn_id is not None:  # a refused admission never admitted: no terminal
                     emit('terminal', turn_id=turn_id, outcome=outcome, terminal_at=time.time())
-            return None
 
         stop = asyncio.Event()
         sampler_task = asyncio.create_task(sampler(stop))
@@ -658,7 +657,7 @@ def spawn_worker(run_kind: str, events_path: Path, worker_log: Path, window_s: i
     for knob in ('E3_STUB_CHUNK_KB', 'E3_STUB_DUTY_SLEEP_MS', 'E3_STUB_SEGMENTS'):
         if knob in os.environ:
             env[knob] = os.environ[knob]
-    log = open(worker_log, 'w')
+    log = open(worker_log, 'w', encoding='utf-8')
     return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--worker',
                               '--events', str(events_path), '--window-s', str(window_s),
                               '--admissions', str(admissions)],
@@ -672,10 +671,10 @@ def wait_for_ready(events_path: Path, process: subprocess.Popen, worker_log: Pat
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            tail = worker_log.read_text()[-4000:] if worker_log.exists() else ''
+            tail = worker_log.read_text(encoding='utf-8')[-4000:] if worker_log.exists() else ''
             raise RuntimeError(f'worker exited {process.returncode} before ready:\n{tail}')
         if events_path.exists():
-            for line in events_path.read_text().splitlines():
+            for line in events_path.read_text(encoding='utf-8').splitlines():
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
@@ -688,7 +687,7 @@ def wait_for_ready(events_path: Path, process: subprocess.Popen, worker_log: Pat
 
 def read_events(events_path: Path) -> list[dict]:
     events = []
-    for line in events_path.read_text().splitlines():
+    for line in events_path.read_text(encoding='utf-8').splitlines():
         try:
             events.append(json.loads(line))
         except json.JSONDecodeError:

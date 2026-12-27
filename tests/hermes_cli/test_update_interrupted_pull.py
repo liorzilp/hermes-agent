@@ -18,6 +18,7 @@ import pytest
 
 from hermes_cli import _early_recovery as er
 from hermes_cli import update_cmd
+from hermes_cli import update_custody
 
 
 def _git(root: Path, *args: str) -> str:
@@ -585,20 +586,32 @@ def test_a_recorded_git_that_is_no_longer_git_falls_back_and_still_repairs(tmp_p
 
 def test_an_empty_head_answer_keeps_the_marker(tmp_path, monkeypatch, capsys):
     """m5: whatever git answers, only a full object name counts as HEAD; an empty one keeps the
-    marker for the next launch instead of reading as "the update finished"."""
+    marker for the next launch instead of reading as "the update finished".
+
+    The empty-answer simulation rides the custody ``run_git`` seam, which
+    every restore-side git call goes through on every platform: on Linux
+    that call is ``subprocess.run`` shaped, on darwin the same call runs
+    under the owner watch (``subprocess.Popen`` + ``start_new_session``), so
+    the seam - not ``subprocess.run`` - is what both paths share. The test
+    previously marked itself ``not macos`` with a ``subprocess.run`` stub,
+    which darwin's Popen path bypasses; there the stub - a 0644 empty file -
+    was really executed (EACCES, caught by the check's own failure handler),
+    so what held on darwin was the EACCES failure path (restore returns
+    False, the marker is kept), not this empty-answer assertion.
+    """
     root, pre, target = _broken_release(tmp_path, 5)
     marker = _rollback_marker(root, pre, target)
     stub = tmp_path / "silent-git"
     stub.write_text("", encoding="utf-8")
     monkeypatch.setattr(er, "_git_executable", lambda recorded="": str(stub))
-    real_run = subprocess.run
+    real_run_git = update_custody.run_git
 
-    def silent(argv, *args, **kwargs):  # every git call "succeeds" with no output
-        if argv and argv[0] == str(stub):
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        return real_run(argv, *args, **kwargs)
+    def silent(git_cmd, args, **kwargs):  # every git call "succeeds" with no output
+        if git_cmd and git_cmd[0] == str(stub):
+            return subprocess.CompletedProcess([*git_cmd, *args], 0, "", "")
+        return real_run_git(git_cmd, args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", silent)
+    monkeypatch.setattr(update_custody, "run_git", silent)
     assert er.restore_interrupted_pull(root) is False
     assert marker.exists(), "an empty `rev-parse HEAD` deleted the marker over a torn tree"
     assert "Could not read HEAD" in capsys.readouterr().err

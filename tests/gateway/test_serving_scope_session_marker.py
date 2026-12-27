@@ -104,7 +104,7 @@ async def test_a_non_local_or_unreceipted_scope_binds_nothing(tmp_path, monkeypa
     home = _home(tmp_path)
     owner, connection = await _owner(home, monkeypatch)
     try:
-        ref = _create(owner, connection, home, request_id='serving-scope-2', source='cli')
+        _create(owner, connection, home, request_id='serving-scope-2', source='cli')
         from gateway.session_ingress import bind_served_source_marker
 
         # A Telegram-source turn: never the drain's marker business (its own rail binds).

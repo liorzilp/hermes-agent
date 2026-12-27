@@ -76,6 +76,56 @@ def test_io_guard_denies_protected_roots_before_mutation(protected_home, operati
         _OPERATIONS[operation](protected_home / "file.txt")
 
 
+@pytest.mark.platforms("macos")
+def test_foreign_holder_scan_is_system_inspection_not_home_io(tmp_path, monkeypatch):
+    """The holder scan must complete even when a foreign process holds a guarded file.
+
+    psutil's open_files() existence filter stats every kernel-reported path of
+    every process, so a foreign process holding a file under the guarded home
+    makes the scan's own inspection the thing being refused - the macOS shape
+    of the /proc descriptor inspection the guard already exempts. Refusing it
+    defers every structural maintenance (repairs, FTS rebuilds, vacuum) on any
+    machine whose real home has live open files, which is the standing macOS
+    persistence census failure (2026-12).
+    """
+    import time
+
+    import psutil
+
+    from persistence.sqlite._state import holders as holders_module
+    from tests import conftest
+
+    root = tmp_path / "protected"
+    root.mkdir()
+    held = root / "held-open.pma"
+    held.write_bytes(b"probe")
+    holder = subprocess.Popen(
+        [sys.executable, "-c", f"import time; f = open({str(held)!r}, 'rb'); time.sleep(120)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                open_paths = {o.path for o in psutil.Process(holder.pid).open_files()}
+            except psutil.Error:
+                open_paths = set()
+            if str(held) in open_paths:
+                break
+            if time.monotonic() > deadline:
+                pytest.fail("probe subprocess never opened the held file")
+            time.sleep(0.05)
+        monkeypatch.setattr(conftest, "_REAL_HERMES_ROOT_CANDIDATES", [root])
+        db_path = tmp_path / "state.db"
+        db_path.touch()
+        holders = holders_module.foreign_state_db_holders(db_path)
+        assert not any(pid == -1 for pid, _ in holders)
+    finally:
+        holder.terminate()
+        holder.wait(timeout=30)
+
+
 def test_rename_cannot_overwrite_a_protected_destination(protected_home, tmp_path):
     source = tmp_path / "source.txt"
     source.write_text("external", encoding="utf-8")
@@ -229,6 +279,80 @@ def test_pm_generation_dir_around_the_running_venv_is_the_interpreter(tmp_path, 
     assert _pm_generation_dirs([venv]) == {generation.resolve()}
     # Only a generation venv: a checkout's .venv or a venv elsewhere adds nothing new.
     assert _pm_generation_dirs([tmp_path / "checkout" / ".venv", tmp_path / "other" / "venv"]) == set()
+
+
+def test_linked_worktree_git_dirs_honor_only_worktrees_area_pointers(tmp_path):
+    """A linked worktree's ``gitdir:`` pointer is honored only when it resolves
+    inside a ``.git/worktrees/`` area: a corrupt or hostile pointer naming an
+    arbitrary tree must add nothing, or it would exempt that tree from the
+    guard's roots."""
+    from tests.home_io_guard import _linked_worktree_git_dirs
+
+    def checkout_with(line):
+        checkout = tmp_path / f"checkout-{len(list(tmp_path.iterdir()))}"
+        checkout.mkdir()
+        (checkout / ".git").write_text(line, encoding="utf-8")
+        return checkout
+
+    worktrees = tmp_path / "main-repo" / ".git" / "worktrees"
+    worktrees.mkdir(parents=True)
+    absolute_target = worktrees / "wt-1"
+    absolute_target.mkdir()
+    assert _linked_worktree_git_dirs(checkout_with(f"gitdir: {absolute_target}\n")) == {
+        absolute_target.resolve()}
+
+    nested_target = tmp_path / "nested-repo" / ".git" / "worktrees" / "wt-2"
+    nested_target.mkdir(parents=True)
+    relative = checkout_with("gitdir: ../nested-repo/.git/worktrees/wt-2\n")
+    assert _linked_worktree_git_dirs(relative) == {nested_target.resolve()}
+
+    hostile_tree = tmp_path / "innocent-tree"
+    hostile_tree.mkdir()
+    hostile = checkout_with(f"gitdir: {hostile_tree}\n")
+    assert _linked_worktree_git_dirs(hostile) == set(), \
+        "a gitdir: pointer outside a .git/worktrees area exempted an arbitrary tree"
+
+    main_checkout = tmp_path / "main-checkout"
+    main_checkout.mkdir()
+    (main_checkout / ".git").mkdir()
+    assert _linked_worktree_git_dirs(main_checkout) == set()
+
+    plain_export = tmp_path / "plain-export"
+    plain_export.mkdir()
+    assert _linked_worktree_git_dirs(plain_export) == set()
+
+
+def test_holder_scan_exemption_fires_only_at_a_refusal(protected_home, tmp_path, monkeypatch):
+    """The foreign-holder-scan exemption exempts the refusal, not every guarded
+    check made while a scan runs: a metadata check the guard would allow never
+    consults the stack walk, while the scan's own stat of a guarded path stays
+    exempt and a write against it stays refused."""
+    from tests import home_io_guard
+    from tests.home_io_guard import HomeIOGuard
+
+    target = protected_home / "file.txt"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("ok", encoding="utf-8")
+    guard = HomeIOGuard(lambda: [protected_home])
+
+    walks = []
+    real_walk = home_io_guard._in_foreign_holder_scan
+
+    def counting():
+        walks.append(True)
+        return real_walk()
+
+    monkeypatch.setattr(home_io_guard, "_in_foreign_holder_scan", counting)
+    guard.check(outside, metadata=True)  # an allowed check pays no stack walk
+    assert walks == [], "the stack walk ran for a check the guard would allow"
+
+    monkeypatch.setattr(home_io_guard, "_in_foreign_holder_scan", lambda: True)
+    guard.check(target, metadata=True)  # the scan's own stat of a guarded path: exempt
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(target, metadata=False)  # writes are never exempt, scan or not
+    monkeypatch.setattr(home_io_guard, "_in_foreign_holder_scan", lambda: False)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(target, metadata=True)  # control: the same stat outside a scan
 
 
 def test_hermes_exported_scratch_tmp_is_not_the_test_temp_root(tmp_path):

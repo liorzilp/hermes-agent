@@ -151,16 +151,18 @@ events made with the default `GITHUB_TOKEN`. `workflow_dispatch` and
 
 ### Runners
 
-`blacksmith-*` labels are Blacksmith runners (`4vcpu` for small jobs,
-`32vcpu` for test suites and builds, `-arm` for native arm64). `macos-15`,
-`windows-latest` (standard, free on a public repository), `windows-latest-32-core`
-and `windows-latest-32-arm-core` (larger, billed) are GitHub-hosted. The Windows
-install/update legs (`install-e2e-windows-run.yml`'s `e2e` job) use `windows-latest`.
-No workflow runs on Intel macOS. Jobs that only run `docker buildx imagetools`
-(manifest lists, alias promotion) set up buildx with `docker/setup-buildx-action`
-and `driver: docker`, never `useblacksmith/setup-docker-builder`: its no-`cache-key`
-fallback builder marks docker.io plain-HTTP, so the manifest PUT is redirected into a
-GET and the commit 404s.
+All jobs run on GitHub-hosted runners: `ubuntu-24.04` (small jobs and test
+suites alike; the `4vcpu`/`32vcpu` sizing labels of the former Blacksmith
+service are gone), `ubuntu-24.04-arm` (native arm64), `ubuntu-latest` (a few
+monitor and install-e2e jobs), `macos-15`,
+`macos-latest`, `windows-2025`, `windows-latest` (standard), and
+`windows-latest-32-core` / `windows-latest-32-arm-core` (larger, billed).
+The Windows install/update legs (`install-e2e-windows-run.yml`'s `e2e` job)
+use `windows-latest`. No workflow runs on Intel macOS. Jobs that only run
+`docker buildx imagetools` (manifest lists, alias promotion) set up buildx
+with `docker/setup-buildx-action` and `driver: docker`, never a Blacksmith-style
+setup variant: that service's no-`cache-key` fallback builder marked docker.io
+plain-HTTP, so the manifest PUT was redirected into a GET and the commit 404s.
 
 ---
 
@@ -229,7 +231,7 @@ of every suite that reads it.
 | ↳ `e2e` | | `e2e` lane (release or dispatch) | every PR and every push to `main` |
 | ↳ `e2e-upgrade-plan`, `e2e-upgrade (shard)` | | `e2e_upgrade` lane (release or dispatch) | every PR and every push |
 | OS-specific tests | `tests-os.yml` | `python` or `desktop_updater` or `e2e` or `e2e_upgrade` | none of those |
-| ↳ macOS (2 slices), Windows x64, Windows arm64 (2 slices) | | always inside `tests-os.yml`; the real Windows hand-off tests only with `desktop_updater` | |
+| ↳ macOS (2 slices), Windows x64 | | always inside `tests-os.yml`; the real Windows hand-off tests only with `desktop_updater` | |
 | ↳ Windows install + update E2E | `windows-install-update-e2e.yml` | `e2e_upgrade` (release or dispatch) | PRs and pushes |
 | ↳ Windows E2E (real processes) | | `e2e` (release or dispatch) | PRs and pushes |
 | Python lints | `lint.yml` (one job) | `python` or `frontend`; the job itself skips a frontend-only push | neither |
