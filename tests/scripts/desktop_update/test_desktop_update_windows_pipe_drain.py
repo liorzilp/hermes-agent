@@ -142,3 +142,23 @@ def test_update_step_survives_pipe_leak_flood_and_live_child_stall(
     diagnosis = result.stdout[-6000:] + result.stderr[-6000:]
     if "PIPE-DRAIN SELF-TEST: PASS" not in result.stdout or result.returncode != 0:
         pytest.fail(diagnosis, pytrace=False)
+
+    # The fixture's PASS line carries each arm's elapsed against its budget
+    # (the flood arm's margin is what proves the healthy drain stayed well
+    # under a metered one). The parallel runner discards a passing file's
+    # captured output, so echo that line to the GitHub Actions job summary
+    # when one is set, and to stdout for a direct ``pytest -rP`` / ``-s`` run.
+    # The pass condition above is unchanged.
+    pass_line = next(
+        line.strip()
+        for line in result.stdout.splitlines()
+        if "PIPE-DRAIN SELF-TEST: PASS" in line
+    )
+    print(pass_line)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as summary:
+                summary.write(f"`{pass_line}`\n")
+        except OSError:
+            pass  # visibility only: never fail a passing test on the summary file
