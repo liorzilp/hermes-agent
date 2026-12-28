@@ -540,6 +540,9 @@ class SessionAuthority:
         from gateway.session_retirement import restore_retired
         restore_retired(self, ref.session_id)  # input committed after its conversation retired
         snapshot = await asyncio.to_thread(self._pending_publication, ref, self._transfer_ids(ref.session_id))
+        # The snapshot gather awaits a worker: an idle retirement can drop the conversation while it
+        # runs, so re-assert it on the loop before the publication indexes the live session (#145999).
+        restore_retired(self, ref.session_id)
         self._publish_pending_publication(ref, *snapshot)
 
     def _schedule(self, ref):

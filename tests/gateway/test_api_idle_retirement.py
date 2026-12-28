@@ -64,6 +64,31 @@ async def test_api_admission_committed_after_its_session_retired_runs_with_its_o
 
 
 @pytest.mark.asyncio
+async def test_pending_publication_restores_a_session_retired_during_its_off_loop_read(api, owner, monkeypatch):
+    """The snapshot gather awaits a worker: an idle retirement that lands while it runs must not
+    leave the pending publication indexing an absent session."""
+    replies = []
+    _answer(owner, replies)
+    admitted = admit_api_turn(api, session_id='conv', user_message='one', conversation_history=[])
+    await asyncio.wait_for(observe_api_turn(admitted), 10)
+    await async_wait_until(lambda: 'conv' not in owner.sessions, timeout=10, what='the idle API session to retire')
+    from gateway.session_contract import SessionRef
+    original, dropped = owner._pending_publication, []
+
+    def retire_mid_read(ref, transfers=()):
+        snapshot = original(ref, transfers)
+        if ref.session_id in owner.sessions:
+            del owner.sessions[ref.session_id]  # an idle retirement racing the off-loop gather
+            dropped.append(True)
+        return snapshot
+
+    monkeypatch.setattr(owner, '_pending_publication', retire_mid_read)
+    await owner._publish_pending(SessionRef(owner.profile_id, 'conv'))
+    assert dropped == [True]
+    assert 'conv' in owner.sessions  # restored on the loop before the publication indexed it
+
+
+@pytest.mark.asyncio
 async def test_api_session_with_a_viewer_or_queued_input_stays(api, owner):
     """Retirement sheds only what nobody uses: a session a viewer subscribes to stays after idle."""
     replies = []
