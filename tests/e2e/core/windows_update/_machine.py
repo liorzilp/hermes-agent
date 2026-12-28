@@ -23,10 +23,12 @@ exactly like the real installer.
 Each machine is a fake user profile: ``USERPROFILE``/``HOME``/``LOCALAPPDATA``/``APPDATA``
 point inside it and ``HERMES_HOME`` is NOT set, so the installer and every ``hermes``
 command resolve the default ``%LOCALAPPDATA%\\hermes`` the way a real user's do. CI
-puts the profiles in ``C:\\Users`` itself (``HERMES_E2E_PROFILES_ROOT``): the checkout
-carries 159-character paths, so a profile any deeper than a real one would hit MAX_PATH
-where no user does. The installer also prepends its bin dir to the user PATH in HKCU;
-the machine restores that value on teardown.
+puts the profiles in ``D:\\Users`` itself (``HERMES_E2E_PROFILES_ROOT``): the same depth
+as ``C:\\Users`` (the checkout's longest path is 154 characters, so still no deeper than a
+user's profile and inside MAX_PATH), on the runner's large temp drive - windows-2025's C:
+has ~30 GB free and seven machine profiles alive at once filled it (run 52290271528,
+Errno 28). The installer also prepends its bin dir to the user PATH in HKCU; the machine
+restores that value on teardown.
 
 Machines run in parallel. Updates and gateway lifetimes take a job-wide lock
 (``gateway_phase``) so each journey's gateway hand-off is deterministic; installs, turns and
@@ -688,7 +690,7 @@ def new_machine(tmp_root: Path, base_url: str, *, label: str, person: str = "",
                 system_git: bool = False, base_ref: str = "") -> Machine:
     """A staged machine. Its work dir (serve.git, transcripts) lives under
     ``HERMES_E2E_MACHINE_ROOT`` (else ``tmp_root``); its user profile under
-    ``HERMES_E2E_PROFILES_ROOT`` (CI: ``C:\\Users``), named ``[<person> ]hermes-e2e-<id>``."""
+    ``HERMES_E2E_PROFILES_ROOT`` (CI: ``D:\\Users``), named ``[<person> ]hermes-e2e-<id>``."""
     sfx = uuid.uuid4().hex[:4]
     base = Path(os.environ.get("HERMES_E2E_MACHINE_ROOT") or tmp_root)
     profiles = os.environ.get("HERMES_E2E_PROFILES_ROOT")
