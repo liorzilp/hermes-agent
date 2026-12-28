@@ -24,6 +24,20 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 
 
+def _worker_argv() -> list[str]:
+    """The argv ``kbd._worker_argv`` builds: ``-P`` before ``-m`` where the interpreter knows it.
+
+    ``-P`` keeps the spawn cwd off ``sys.path`` (``-m`` alone makes the cwd
+    ``sys.path[0]``); it is a hard argv error below 3.11, where the safe spawn cwd
+    and the client's fail-closed guard hold the invariant instead — hence the gate.
+    """
+    argv = [sys.executable]
+    if sys.version_info >= (3, 11):  # noqa: UP036 - gated on the interpreter, not the floor
+        argv.append("-P")
+    argv += ["-m", "hermes_cli.kanban_worker_client"]
+    return argv
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -155,7 +169,7 @@ def test_spawn_resolves_claimed_task_policy(
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     kbd._default_spawn(task, str(workspace))
-    assert captured["cmd"] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    assert captured["cmd"] == _worker_argv()
     assert captured["env"]["HERMES_HOME"] == str(profile)
     actor = SessionActor("owner", str(profile), frozenset({"session:create"}), "transport")
     connection = SimpleNamespace(

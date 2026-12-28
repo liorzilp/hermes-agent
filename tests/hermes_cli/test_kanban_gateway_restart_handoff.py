@@ -14,6 +14,20 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 
 
+def _worker_argv() -> list[str]:
+    """The argv ``kanban_db_dispatch._worker_argv`` builds for the worker client.
+
+    ``-P`` keeps the spawn cwd off ``sys.path`` (``-m`` alone makes the cwd
+    ``sys.path[0]``); it is a hard argv error below 3.11, where the safe spawn cwd
+    and the client's fail-closed guard hold the invariant instead — hence the gate.
+    """
+    argv = [sys.executable]
+    if sys.version_info >= (3, 11):  # noqa: UP036 - gated on the interpreter, not the floor
+        argv.append("-P")
+    argv += ["-m", "hermes_cli.kanban_worker_client"]
+    return argv
+
+
 @pytest.fixture
 def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, kb.Task]:
     root = tmp_path / ".hermes"
@@ -83,11 +97,11 @@ def test_managed_gateway_worker_is_spawned_in_restart_safe_scope(
     assert captured_cmd[unit_index + 1] == "hermes-worker-kanban-t_candidate_restart-run-23"
     assert "MemoryMax=536870912" in captured_cmd
     separator = captured_cmd.index("--")
-    assert captured_cmd[separator + 1 :] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    assert captured_cmd[separator + 1 :] == _worker_argv()
     assert task.assignee is not None
     assert captured_env["HERMES_PROFILE"] == task.assignee
     assert captured_env["HERMES_HOME"] == str(workspace.parent / ".hermes" / "profiles" / task.assignee)
-    assert captured_cwd == str(workspace)
+    assert captured_cwd == str(Path(kbd.__file__).resolve().parent.parent)
     assert captured_env["HERMES_KANBAN_TASK"] == task.id
     assert captured_env["HERMES_KANBAN_RUN_ID"] == "23"
     assert "ANTHROPIC_API_KEY" not in captured_env
@@ -143,7 +157,7 @@ def test_standalone_dispatcher_keeps_direct_worker_spawn(
     )
 
     assert kbd._default_spawn(task, str(workspace)) == 4243
-    assert captured_cmd == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    assert captured_cmd == _worker_argv()
 
 
 @pytest.mark.platforms("linux")
@@ -182,7 +196,7 @@ def test_oneshot_unit_dispatcher_scope_wraps_or_warns_never_dooms_silently(
     with caplog.at_level("WARNING", logger=process_registry.logger.name):
         kbd._default_spawn(task, str(workspace))
     # Unwrapped: the bare worker argv (the profile owner executes; this client waits for its receipt).
-    assert spawned[-1] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    assert spawned[-1] == _worker_argv()
     warned = [r.getMessage() for r in caplog.records if "KILLED when the unit exits" in r.getMessage()]
     assert len(warned) == 1 and "KillMode=process" in warned[0]
 
@@ -244,7 +258,10 @@ def test_real_user_systemd_scope_preserves_worker_context(
         assert receipt.exists(), log_path.read_text(encoding="utf-8", errors="replace")
         payload = json.loads(receipt.read_text(encoding="utf-8"))
         assert payload["pid"] == pid
-        assert payload["cwd"] == str(workspace)
+        # The worker process launches from the dispatcher's checkout root, never the
+        # task workspace (with ``-m`` the spawn cwd is ``sys.path[0]``); the workspace
+        # is anchored by TERMINAL_CWD below.
+        assert payload["cwd"] == str(Path(kbd.__file__).resolve().parent.parent)
         assert payload["task"] == task.id
         assert payload["run"] == "23"
         assert payload["claim"] == task.claim_lock
