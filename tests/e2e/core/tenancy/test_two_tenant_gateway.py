@@ -61,7 +61,15 @@ class MultiplexGateway:
         for _ in range(3):
             offset = self.log_path.stat().st_size if self.log_path.exists() else 0
             self._spawn()
-            H.poll(lambda: self.healthy() or self._died(), 120, "multiplexed gateway /health")
+            # Boot readiness, not a turn bound: the multiplexed host imports the plugin set (62 found,
+            # 58 enabled) and opens three profile stores before `api_server listening`. Measured boot
+            # walls: 3 s solo; 16 s with three tenancy test files in flight on 4 CPUs; 150.4 s in a
+            # 4-CPU contention repro (3 pytest trees + 6 burners, loadavg 113). The fork's e2e lane
+            # timed out at this poll's 120 s in 3 of 3 samples, gateway alive and mid-boot (file wall
+            # 189-219 s). 300 s = 2x the worst measured boot wall: one full-deadline poll leaves the
+            # file near 400 s, both (the cold boot and the Phase 4 restart) near 700 s, of its 900 s
+            # per-file cap.
+            H.poll(lambda: self.healthy() or self._died(), 300, "multiplexed gateway /health")
             if self.proc.poll() is None or "already in use" not in self.tail(offset=offset):
                 break
             self._rebind(H.free_port())
