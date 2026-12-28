@@ -25,14 +25,24 @@ never contains any tenant's secret.
 
 from __future__ import annotations
 
+import glob
 import json
+import os
 import signal
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+# --- 110n CI diagnostic (throwaway branch; not a cure) ------------------------------------------
+_DIAG_DEADLINE = float(os.environ.get("HERMES_110N_DEADLINE", "300"))
+
+
+def _diag(msg: str) -> None:
+    print(f"[110n-diag {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 import pytest
 import hermes_yaml as yaml
@@ -58,21 +68,123 @@ class MultiplexGateway:
     def start(self) -> None:
         # free_port() only reserves the port until its probe socket closes; under a parallel run another
         # process can take it before the gateway binds (it then exits 78 "already in use"). Re-pick.
-        for _ in range(3):
+        for attempt in range(3):
             offset = self.log_path.stat().st_size if self.log_path.exists() else 0
             self._spawn()
-            H.poll(lambda: self.healthy() or self._died(), 120, "multiplexed gateway /health")
+            t0 = time.monotonic()
+            _diag(f"start() attempt={attempt} spawned pid={self.proc.pid} port={self.port} deadline={_DIAG_DEADLINE}")
+            try:
+                self._wait_healthy(t0, offset)
+            except AssertionError:
+                self._diag_timeout(t0, offset)
+                raise
+            _diag(f"start() ready in {time.monotonic() - t0:.1f}s attempt={attempt} "
+                  f"alive={self.proc.poll() is None} died={self._died()}")
             if self.proc.poll() is None or "already in use" not in self.tail(offset=offset):
                 break
+            _diag(f"start() port race rc={self.proc.returncode}: already in use; rebinding")
             self._rebind(H.free_port())
         assert self.proc.poll() is None, f"gateway exited rc={self.proc.returncode}: {self.tail()}"
+
+    def _wait_healthy(self, t0: float, offset: int) -> None:
+        """H.poll(...) equivalent with an every-30s progress line on stdout."""
+        deadline = time.monotonic() + _DIAG_DEADLINE
+        next_report = 30.0
+        while True:
+            if self.healthy() or self._died():
+                return
+            elapsed = time.monotonic() - t0
+            if elapsed >= next_report:
+                next_report += 30.0
+                alive = self.proc is not None and self.proc.poll() is None
+                size = self.log_path.stat().st_size if self.log_path.exists() else 0
+                last = [ln for ln in self.tail(400, offset=offset).splitlines() if ln.strip()][-1:]
+                _diag(f"wait {elapsed:.1f}s alive={alive} rc={self.proc.returncode if self.proc else None} "
+                      f"log_bytes={size} last={last[0][:200] if last else None!r}")
+            if time.monotonic() > deadline:
+                raise AssertionError(f"timed out after {_DIAG_DEADLINE}s waiting for multiplexed gateway /health")
+            time.sleep(0.1)
+
+    def _diag_timeout(self, t0: float, offset: int) -> None:
+        """Print everything that says WHERE the child is stuck (CI has no artifacts)."""
+        pid = self.proc.pid if self.proc is not None else -1
+        alive = self.proc is not None and self.proc.poll() is None
+        _diag(f"TIMEOUT after {time.monotonic() - t0:.1f}s alive={alive} rc="
+              f"{self.proc.returncode if self.proc else None} pid={pid} port={self.port}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=3) as r:
+                _diag(f"/health status={r.status} body={r.read()[:300]!r}")
+        except Exception as exc:
+            _diag(f"/health probe raised {type(exc).__name__}: {exc}")
+        for label, path in (("status", f"/proc/{pid}/status"), ("wchan", f"/proc/{pid}/wchan")):
+            try:
+                _diag(f"{label}: {Path(path).read_text()[:1200]!r}")
+            except OSError as exc:
+                _diag(f"{label}: {exc}")
+        tasks = []
+        for tdir in sorted(glob.glob(f"/proc/{pid}/task/*")):
+            try:
+                tid = tdir.rsplit("/", 1)[1]
+                comm = Path(f"{tdir}/comm").read_text().strip()
+                st = Path(f"{tdir}/stat").read_text().rsplit(")", 1)[1].split()
+                wchan = Path(f"{tdir}/wchan").read_text().strip()
+                tasks.append(f"  task {tid} {comm!r} state={st[0]} utime={st[11]} stime={st[12]} wchan={wchan}")
+            except OSError as exc:
+                tasks.append(f"  task ? {exc}")
+        _diag("threads:\n" + "\n".join(tasks))
+        procs = []
+        try:
+            for sp in sorted(glob.glob("/proc/[0-9]*/stat")):
+                try:
+                    body = Path(sp).read_text()
+                    comm = body.split("(", 1)[1].rsplit(")", 1)[0]
+                    ppid = int(body.rsplit(")", 1)[1].split()[1])
+                    if ppid == pid:
+                        procs.append(f"  child pid={sp.split('/')[2]} {comm!r}")
+                except (OSError, ValueError, IndexError):
+                    continue
+        except OSError as exc:
+            procs.append(f"  scan failed: {exc}")
+        _diag("children of gateway:\n" + ("\n".join(procs) or "  (none)"))
+        hermes_home = self.home / ".hermes"
+        try:
+            files = []
+            for f in sorted(hermes_home.rglob("*")):
+                if f.is_file() and "sessions" not in f.parts:
+                    files.append(f"{f.relative_to(hermes_home)} {f.stat().st_size}B")
+            _diag("hermes home files:\n  " + "\n  ".join(files[:80]))
+        except OSError as exc:
+            _diag(f"home listing failed: {exc}")
+        for name in ("gateway.pid", "gateway.lock"):
+            p = hermes_home / name
+            if p.exists():
+                try:
+                    _diag(f"{name}: {p.read_text(encoding='utf-8', errors='replace')[:400]!r}")
+                except OSError as exc:
+                    _diag(f"{name}: {exc}")
+        wdlog = hermes_home / "logs" / "gateway-startup-watchdog.log"
+        if wdlog.exists():
+            _diag("startup-watchdog log:\n" + wdlog.read_text(encoding="utf-8", errors="replace")[:8000])
+        _diag("gateway.log from this spawn:\n" + self.tail(30000, offset=offset))
+        if alive:
+            try:
+                self.proc.send_signal(signal.SIGABRT)  # PYTHONFAULTHANDLER=1 -> all-thread stack dump
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                time.sleep(0.5)
+                _diag(f"after SIGABRT rc={self.proc.returncode}; gateway.log tail:\n"
+                      + self.tail(30000, offset=offset))
+            except OSError as exc:
+                _diag(f"SIGABRT failed: {exc}")
 
     def _spawn(self) -> None:
         log = open(self.log_path, "a", encoding="utf-8")
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "hermes_cli.main", "gateway", "run"], cwd=str(self.home),
-            env=H.hermetic_env(self.home), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True,
+            env=H.hermetic_env(self.home, {"PYTHONFAULTHANDLER": "1"}), stdin=subprocess.DEVNULL,
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
         log.close()
         self.pids.append(self.proc.pid)
