@@ -73,7 +73,13 @@ OPT_IN_ENV = "HERMES_E2E_WINDOWS_INSTALL"
 # install step. An hour is the trial bound for one install on that runner.
 INSTALL_TIMEOUT = 3600.0
 UPDATE_TIMEOUT = 1200.0
-CMD_TIMEOUT = 300.0
+# A `hermes` launch that finishes an interrupted source update does the update's own sync (tree
+# move, dependency sync, launcher refresh). On the 4-vCPU runner that ran past 300 s: run
+# 52290271528 job 161733360977 machine crash-d756, tree-moved-next-launch was killed at 300.0 s
+# still printing progress at 250.5 s ("Configuration is up to date"); its sibling next-launch
+# took 244.1 s and the same cell's follow-up `hermes update` 400.1 s (UPDATE_TIMEOUT 1200 s).
+# 900 s is 3x the old cap and 2.2x the longest command-class step measured on that runner.
+CMD_TIMEOUT = 900.0
 # One gateway boot on the same runner: run 52290271528 job 161733360977 machine pd-b174 was
 # spawned at 13:53:13Z, still 'starting' at the 240.0 s cap (plugin discovery: 62 plugins), and
 # reported 'running' at 13:57:25Z, 253 s after spawn. 600 s is 2.4x that boot.
