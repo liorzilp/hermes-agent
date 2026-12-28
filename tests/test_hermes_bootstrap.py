@@ -321,7 +321,11 @@ sys.path.insert(0, fake_root)
 real_import = builtins.__import__
 class Boundary(BaseException): pass
 def guarded(name, globals=None, locals=None, fromlist=(), level=0):
-    if globals and globals.get('__file__') == entry and name not in ('__future__', 'hermes_bootstrap'):
+    # os/sys stay exempt: interpreter startup (site) loads them before ``-m`` puts the
+    # script directory on sys.path, so no entry file can shadow them — and an entry
+    # whose sys.path guard must run before anything else imports them first on purpose.
+    if globals and globals.get('__file__') == entry and name not in (
+            '__future__', 'hermes_bootstrap', 'os', 'sys'):
         raise Boundary()
     return real_import(name, globals, locals, fromlist, level)
 builtins.__import__ = guarded
