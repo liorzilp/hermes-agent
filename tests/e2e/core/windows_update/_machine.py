@@ -67,7 +67,11 @@ from tests.fakes.fake_llm_provider import write_hermes_home
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 OPT_IN_ENV = "HERMES_E2E_WINDOWS_INSTALL"
-INSTALL_TIMEOUT = 1500.0
+# Sized for the 4-vCPU windows-2025 CI runner (HERMES_TEST_WORKERS=6, run 52241320715 job
+# 161551330127): the six wave-1 install transcripts each last stood at "Preparing Node
+# dependencies" (1364-1371 s in) when the old 1500 s cap killed them, failing the journey's
+# install step. An hour is the trial bound for one install on that runner.
+INSTALL_TIMEOUT = 3600.0
 UPDATE_TIMEOUT = 1200.0
 CMD_TIMEOUT = 300.0
 GATEWAY_READY_TIMEOUT = 240.0
