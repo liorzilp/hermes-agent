@@ -74,7 +74,10 @@ OPT_IN_ENV = "HERMES_E2E_WINDOWS_INSTALL"
 INSTALL_TIMEOUT = 3600.0
 UPDATE_TIMEOUT = 1200.0
 CMD_TIMEOUT = 300.0
-GATEWAY_READY_TIMEOUT = 240.0
+# One gateway boot on the same runner: run 52290271528 job 161733360977 machine pd-b174 was
+# spawned at 13:53:13Z, still 'starting' at the 240.0 s cap (plugin discovery: 62 plugins), and
+# reported 'running' at 13:57:25Z, 253 s after spawn. 600 s is 2.4x that boot.
+GATEWAY_READY_TIMEOUT = 600.0
 # Wait for the job-wide gateway-phase lock (Machine.gateway_phase). On the 4-vCPU runner the
 # lock is held across every journey's update and gateway lifetime: run 52290271528 job
 # 161733360977 served waits of 0-1228.1 s (host-1cce), and damaged_checkout and
