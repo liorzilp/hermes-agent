@@ -143,6 +143,12 @@ class PtyHermes:
             HOME=str(self.home), HERMES_HOME=str(self.hermes_home), PYTHONPATH=str(REPO_ROOT),
             TMPDIR=str(root / "tmp"), TERM="xterm-256color", COLORTERM="truecolor",
             PYTHONUNBUFFERED="1", HERMES_STATE_DB_GUARD_BYPASS="1",
+            # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+            # deliberately detached installer that outlives the CLI; it starts a new session, but
+            # track_members() sees it as a CLI descendant while the CLI exits, so /exit's
+            # leftover scan would count it. The env is allowlisted here, so conftest's
+            # suite-wide setting cannot reach it.
+            HERMES_DISABLE_LAZY_INSTALLS="1",
         )
         if "--tui" in argv_tail:
             # The prebuilt-bundle launch, as tui_pty does. A checkout launch first asks whether

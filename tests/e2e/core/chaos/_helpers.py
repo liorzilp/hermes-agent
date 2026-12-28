@@ -130,6 +130,12 @@ def hermetic_env(home: Path, hermes_home: Path, tag: str) -> dict[str, str]:
         # HOME *is* the tmp root, so the live-DB guard (pytest ancestry) would read the
         # tmp state.db as "production"; the documented child opt-out is safe here.
         "HERMES_STATE_DB_GUARD_BYPASS": "1",
+        # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+        # deliberately detached installer (hermes_cli.default_plugins) that outlives the gateway
+        # and inherits CHAOS_TAG, so the after-exit orphan scan would count it. The child env is
+        # rebuilt above (HERMES_* stripped), so conftest's suite-wide setting cannot reach it;
+        # sibling e2e harnesses set the opt-out the same way.
+        "HERMES_DISABLE_LAZY_INSTALLS": "1",
         "TZ": "UTC",
         "NO_COLOR": "1",
     })

@@ -58,6 +58,11 @@ class FakeHome:
             TAG_VAR: self.tag,
             # The child's ~/.hermes/state.db IS the tmp home's db; see parity/_helpers.py.
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
+            # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+            # deliberately detached installer that outlives the exited CLI, inheriting
+            # OAUTH_E2E_TAG; kill_tagged then finds a reparented PID the live-system guard refuses
+            # to os.kill. The env is allowlisted here, so conftest's setting cannot reach it.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
         })
         env.update(extra or {})
         return env
