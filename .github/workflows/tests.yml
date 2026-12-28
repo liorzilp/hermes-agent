@@ -296,9 +296,18 @@ jobs:
           # corruption that passes on retry is still a corruption.
           HERMES_TEST_FILE_RETRIES: "0"
           HERMES_E2E_REQUIRE_TUI: "1"
+          # Probe (scratch branch): lift the per-child bound so the lane's own 79 catalog
+          # children record their healthy wall, and log one JSON line per child.
+          CATALOG_TURN_TIMEOUT: "300"
+          CATALOG_WALL_LOG: "catalog-walls-lane.jsonl"
+          CATALOG_WALL_DIR: "/tmp"
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+
+      - name: Dump catalog lane walls
+        if: always()
+        run: cat /tmp/catalog-walls-lane.jsonl || true
 
       - name: Check the checkout is clean
         # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
@@ -306,6 +315,107 @@ jobs:
         # every earlier step passed: a step that failed midway can leave its own temp files
         # (a half-extracted download, a worktree its later cleanup never removed).
         uses: ./.github/actions/check-clean-worktree
+
+  catalog-walls:
+    # Measurement-only probe (scratch branch ci/probe-catalog-walls): drives the 4
+    # provider-catalog e2e files at the lane's own concurrency (3 files at once,
+    # HERMES_TEST_WORKERS=3) with the per-child wall log on, at in-file pool 8, 4 and 2.
+    # Not part of the cure: the wall JSONL is the datum, the step failures are expected
+    # (the base TURN_TIMEOUT is 75 s unless the env override raises it).
+    if: inputs.e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+
+      - name: Set up locked Python, Node and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "messaging"]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Catalog pool=8 probe
+        continue-on-error: true
+        env:
+          CATALOG_POOL: "8"
+          CATALOG_TURN_TIMEOUT: "300"
+          CATALOG_WALL_LOG: "catalog-walls-pool8.jsonl"
+          CATALOG_WALL_DIR: "/tmp"
+          HERMES_E2E_STRICT_ACCEPTANCE: ""
+          HERMES_TEST_WORKERS: "3"
+          HERMES_TEST_FILE_TIMEOUT: "2400"
+          HERMES_TEST_FILE_RETRIES: "0"
+          HERMES_E2E_REQUIRE_TUI: ""
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+        run: |
+          scripts/run_tests.sh --include-integration \
+            tests/e2e/core/providers/test_catalog_matrix_0.py \
+            tests/e2e/core/providers/test_catalog_matrix_1.py \
+            tests/e2e/core/providers/test_catalog_matrix_2.py \
+            tests/e2e/core/providers/test_catalog_fallback.py
+
+      - name: Dump catalog pool=8 walls
+        if: always()
+        run: cat /tmp/catalog-walls-pool8.jsonl || true
+
+      - name: Catalog pool=4 probe
+        continue-on-error: true
+        env:
+          CATALOG_POOL: "4"
+          CATALOG_TURN_TIMEOUT: "300"
+          CATALOG_WALL_LOG: "catalog-walls-pool4.jsonl"
+          CATALOG_WALL_DIR: "/tmp"
+          HERMES_E2E_STRICT_ACCEPTANCE: ""
+          HERMES_TEST_WORKERS: "3"
+          HERMES_TEST_FILE_TIMEOUT: "2400"
+          HERMES_TEST_FILE_RETRIES: "0"
+          HERMES_E2E_REQUIRE_TUI: ""
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+        run: |
+          scripts/run_tests.sh --include-integration \
+            tests/e2e/core/providers/test_catalog_matrix_0.py \
+            tests/e2e/core/providers/test_catalog_matrix_1.py \
+            tests/e2e/core/providers/test_catalog_matrix_2.py \
+            tests/e2e/core/providers/test_catalog_fallback.py
+
+      - name: Dump catalog pool=4 walls
+        if: always()
+        run: cat /tmp/catalog-walls-pool4.jsonl || true
+
+      - name: Catalog pool=2 probe
+        continue-on-error: true
+        env:
+          CATALOG_POOL: "2"
+          CATALOG_TURN_TIMEOUT: "300"
+          CATALOG_WALL_LOG: "catalog-walls-pool2.jsonl"
+          CATALOG_WALL_DIR: "/tmp"
+          HERMES_E2E_STRICT_ACCEPTANCE: ""
+          HERMES_TEST_WORKERS: "3"
+          HERMES_TEST_FILE_TIMEOUT: "2400"
+          HERMES_TEST_FILE_RETRIES: "0"
+          HERMES_E2E_REQUIRE_TUI: ""
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+        run: |
+          scripts/run_tests.sh --include-integration \
+            tests/e2e/core/providers/test_catalog_matrix_0.py \
+            tests/e2e/core/providers/test_catalog_matrix_1.py \
+            tests/e2e/core/providers/test_catalog_matrix_2.py \
+            tests/e2e/core/providers/test_catalog_fallback.py
+
+      - name: Dump catalog pool=2 walls
+        if: always()
+        run: cat /tmp/catalog-walls-pool2.jsonl || true
 
   e2e-upgrade-plan:
     # One e2e-upgrade shard per suite directory: the files directly under
