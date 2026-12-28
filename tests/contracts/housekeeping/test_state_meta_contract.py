@@ -80,26 +80,26 @@ def test_scope_isolation(backend, scope_a, scope_b):
 # ── list_prefix ────────────────────────────
 
 
-def test_list_prefix_returns_the_prefix_matches_in_stored_order(backend, scope_a):
+def test_list_prefix_returns_the_prefix_matches_in_key_order(backend, scope_a):
     repo = backend.open(scope_a).state_meta
     for key, value in (("loop:s2", "b"), ("loop:s1", "a"), ("loops:x", "not-under-loop-colon"), ("goal:s1", "g"), ("loop:s10", "c")):
         repo.set(key, value)
-    # CONTRACT: exactly the keys under the prefix, as records, in the order the keys were first stored.
+    # CONTRACT: exactly the keys under the prefix, as records, in BINARY key order (not stored order).
     from persistence.housekeeping.state_meta import StateMetaEntry
 
     assert repo.list_prefix("loop:") == (
-        StateMetaEntry("loop:s2", "b"),
         StateMetaEntry("loop:s1", "a"),
         StateMetaEntry("loop:s10", "c"),
+        StateMetaEntry("loop:s2", "b"),
     )
-    # CONTRACT: the listing reflects the latest upsert, and the upserted key keeps its place.
+    # CONTRACT: the listing reflects the latest upsert, and the key keeps its key-order place.
     repo.set("loop:s1", "a2")
-    assert [e.value for e in repo.list_prefix("loop:")] == ["b", "a2", "c"]
+    assert [e.value for e in repo.list_prefix("loop:")] == ["a2", "c", "b"]
     # CONTRACT: an unmatched prefix reads empty, never an error.
     assert repo.list_prefix("nothing:") == ()
 
 
-def test_list_prefix_wildcards_are_literal_ascii_case_folds_and_empty_prefix_is_a_caller_error(backend, scope_a):
+def test_list_prefix_wildcards_are_literal_case_is_exact_and_empty_prefix_is_a_caller_error(backend, scope_a):
     repo = backend.open(scope_a).state_meta
     repo.set("a_b", "underscore")
     repo.set("axb", "x")
@@ -111,12 +111,12 @@ def test_list_prefix_wildcards_are_literal_ascii_case_folds_and_empty_prefix_is_
     repo.set("\u00e9t\u00e9:1", "lower accent")
     # CONTRACT: ``_`` and ``%`` in the prefix match only themselves.
     assert [e.key for e in repo.list_prefix("a_")] == ["a_b"]
-    assert [e.key for e in repo.list_prefix("A_")] == ["a_b"]
     assert [e.key for e in repo.list_prefix("50%")] == ["50%"]
-    # CONTRACT: ASCII letters match either case, in stored order; any other character matches only itself.
-    assert [e.key for e in repo.list_prefix("loop:")] == ["Loop:s1", "loop:s1"]
-    assert [e.key for e in repo.list_prefix("LOOP:")] == ["Loop:s1", "loop:s1"]
-    assert [e.key for e in repo.list_prefix("\u00e9T\u00e9:")] == ["\u00e9t\u00e9:1"]
+    # CONTRACT: the prefix match is exact ASCII case (BINARY, no LIKE fold); any other character matches only itself.
+    assert repo.list_prefix("A_") == ()
+    assert [e.key for e in repo.list_prefix("loop:")] == ["loop:s1"]
+    assert repo.list_prefix("LOOP:") == ()
+    assert repo.list_prefix("\u00e9T\u00e9:") == ()
     assert [e.key for e in repo.list_prefix("\u00c9t\u00e9:")] == ["\u00c9t\u00e9:1"]
     assert repo.list_prefix("\u00c9T\u00c9:") == ()
     # CONTRACT: no enumeration; the prefix is required.
