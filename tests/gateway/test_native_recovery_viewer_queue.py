@@ -59,7 +59,11 @@ async def test_submit_persists_viewer_provenance_and_restart_accepts_it(monkeypa
             _runner(), profile_id="default", instance_id="first", epoch=epoch,
             persistence=storage_handle(tmp_path))
         authority.sessions[sid] = LiveSession(source, route)
-        authority._publish_pending = lambda ref: None
+
+        async def _no_publish(ref):
+            return None
+
+        authority._publish_pending = _no_publish
         authority._schedule = lambda ref: None
 
         actor = SessionActor(

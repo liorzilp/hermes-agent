@@ -70,10 +70,13 @@ async def test_cancelling_the_head_of_a_paused_fifo_resumes_its_successor(tmp_pa
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.API_SERVER)
     executed = []
 
-    def check_api_turn(authority, ref, payload):
+    def check_api_turn_steps(authority, ref, payload):
+        # The drain drives the step generator with run_steps_in_workers (off-loop law); the
+        # refusal is raised before any step, as the sync door it replaced did.
         if payload['text'] == 'blocked':
             raise AuthorityRefusal('permission_denied')
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
+        yield lambda: None
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps', check_api_turn_steps)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])

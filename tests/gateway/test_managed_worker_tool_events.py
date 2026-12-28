@@ -5,6 +5,8 @@ failures; API observers get the real arguments and result. The worker forwards i
 and the owner builds the event with the ordinary turn's payload builder (real authority over SQLite)."""
 from types import SimpleNamespace
 
+import asyncio
+
 from agent.managed_worker import encode_frame, read_frame, tool_frame
 from gateway.session_authority import LiveSession, SessionAuthority, admission_row
 from persistence_assembly import open_persistence, profile_scope
@@ -29,7 +31,7 @@ def test_worker_tool_frames_publish_the_in_process_payload(tmp_path):
         live = authority.sessions['s'] = LiveSession(SimpleNamespace(platform=None, user_id='human'), 'route')
         db.admissions.admit(epoch=epoch, principal_id='human', session_id='s', request_id='r', payload={'text': 'go'})
         row = admission_row(db.admissions.claim(epoch=epoch, session_id='s'))
-        authority._stamp_claim(SimpleNamespace(session_id='s'), live, row)  # the drain's claim stamp
+        asyncio.run(authority._stamp_claim(SimpleNamespace(session_id='s'), live, row))  # the drain's claim stamp
         frames, observed = [], []
         live.event_stream.observers.add(frames.append)
         authority.api_observers = {row['admission_id']: [{

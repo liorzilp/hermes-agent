@@ -16,10 +16,13 @@ async def test_conflicted_head_settles_with_its_refusal_and_the_successor_runs(t
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.API_SERVER)
     executed = []
 
-    def check_api_turn(authority, ref, payload):
+    def check_api_turn_steps(authority, ref, payload):
+        # The drain drives the step generator with run_steps_in_workers (off-loop law); the
+        # refusal is raised before any step, as the sync door it replaced did.
         if payload['text'] == 'stale':
             raise AuthorityRefusal('admission_conflict')  # its route moved under it, on every drain
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
+        yield lambda: None
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps', check_api_turn_steps)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])
@@ -51,10 +54,11 @@ async def test_refusal_write_storage_error_retries_and_still_settles_that_head(t
     monkeypatch.setattr(session_authority, '_CLAIM_RETRY_MIN_S', 0.0)
     executed, cancels = [], []
 
-    def check_api_turn(authority, ref, payload):
+    def check_api_turn_steps(authority, ref, payload):
         if payload['text'] == 'stale':
             raise AuthorityRefusal('admission_conflict')
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
+        yield lambda: None
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps', check_api_turn_steps)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])
@@ -89,24 +93,25 @@ async def test_refusal_write_storage_error_retries_and_still_settles_that_head(t
 
 @pytest.mark.asyncio
 async def test_storage_error_after_the_refusal_commits_still_publishes_its_completion_once(tmp_path, monkeypatch):
-    from gateway import session_api_turn, session_authority, session_finite, session_queued_controls
+    from gateway import session_api_turn, session_authority, session_finite
     from gateway.config import Platform
 
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.API_SERVER)
     monkeypatch.setattr(session_authority, '_CLAIM_RETRY_MIN_S', 0.0)
     executed, frames, committed = [], [], []
 
-    def check_api_turn(authority, ref, payload):
+    def check_api_turn_steps(authority, ref, payload):
         if payload['text'] == 'stale':
             raise AuthorityRefusal('admission_conflict')
-    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
+        yield lambda: None
+    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps', check_api_turn_steps)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])
         return 'done'
     monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
 
-    cancel, rows = authority.persistence.admissions.cancel, session_queued_controls.pending_rows
+    cancel, snapshot = authority.persistence.admissions.cancel, authority._pending_publication
 
     def cancel_and_note(**kwargs):
         row = cancel(**kwargs)
@@ -117,9 +122,9 @@ async def test_storage_error_after_the_refusal_commits_still_publishes_its_compl
         if committed == ['terminal']:
             committed.append('locked')
             raise StoreContention('database is locked')  # inside the settlement's pending read
-        return rows(*args, **kwargs)
+        return snapshot(*args, **kwargs)
     monkeypatch.setattr(authority.persistence.admissions, 'cancel', cancel_and_note)
-    monkeypatch.setattr(session_queued_controls, 'pending_rows', locked_once_after_the_commit)
+    monkeypatch.setattr(authority, '_pending_publication', locked_once_after_the_commit)
 
     with db:
         authority._schedule = lambda ref: None
