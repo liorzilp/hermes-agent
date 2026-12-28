@@ -44,6 +44,7 @@ def complete_source_checkout(
     followups: list[tuple[str, str]] | None = None,
     after_dependencies=None,
     lock_wait: float = 0.0,
+    repair: bool = False,
 ) -> bool:
     """Publish commands, build the products, then run post-build maintenance.
 
@@ -53,6 +54,11 @@ def complete_source_checkout(
 
     ``lock_wait`` is how many seconds to wait for a live update holding the shared lock to
     finish before refusing; the default refuses at once.
+
+    ``repair`` is the launcher's finish of an interrupted update (``--finish-update``): the same
+    tail, but repair work only, so it installs no first-run catalog default plugin (a provisioning
+    step whose plugin is a new dependency generation; the boot bootstrap's own step still settles
+    it asynchronously, and a gateway start over the owed tail must not build a generation).
 
     Every step runs even when an earlier one failed; each failure is printed as ``⚠``,
     recorded on the open update receipt and appended to ``followups`` as ``(step, reason)``.
@@ -84,7 +90,7 @@ def complete_source_checkout(
             pre_update_snapshot_id=pre_update_snapshot_id,
             pre_update_version=pre_update_version,
             completion_message=completion_message, announce=announce, followups=followups,
-            after_dependencies=after_dependencies,
+            after_dependencies=after_dependencies, repair=repair,
         )
     finally:
         lock.release()
@@ -122,6 +128,7 @@ def _complete_locked(
     announce: str | None,
     followups: list[tuple[str, str]] | None = None,
     after_dependencies=None,
+    repair: bool = False,
 ) -> bool:
     """The completion body; callers hold the update lock already."""
     from hermes_cli.source_build import build_update_products
@@ -163,6 +170,7 @@ def _complete_locked(
         pre_update_version=pre_update_version,
         completion_message=completion_message,
         followups=owed,
+        install_default_plugins=not repair,
     )))
     tail_done = not owed
     if tail_done:
@@ -223,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
             complete_source_checkout(
                 root, desktop=args.desktop, assume_yes=True,
                 completion_message=None, announce="\n✓ Code updated!", followups=owed,
+                repair=True,
             )
             ok = not owed
         else:
