@@ -61,10 +61,31 @@ def ok(cp: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
 
 
 def configure(sb: I.Sandbox, provider: FakeLLMServer) -> None:
-    """Point the install at the fake provider with a current-version config."""
+    """Point the install at the fake provider by editing the config the installer wrote.
+
+    Replacing config.yaml wholesale drops what the installer's completion recorded there --
+    above all the default plugin selection it enabled and synced into the install's dependency
+    generation. The next launch then correctly sees a changed plugin set and re-syncs (and
+    prints the completion banner), on any home shape. A user changing the provider edits the
+    file and keeps the rest, so merge the provider keys in instead of replacing it.
+    """
     ver = ok(sb.run([sb.python, "-c", "from hermes_cli.config_defaults import DEFAULT_CONFIG as D; print(D['_config_version'])"]))
     version = int(ver.stdout.strip().splitlines()[-1])
-    (sb.hermes_home / "config.yaml").write_text(I.provider_config(provider.base_url, version), encoding="utf-8")
+    path = sb.hermes_home / "config.yaml"
+    from ruamel.yaml import YAML
+
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    current = yaml.load(path.read_text(encoding="utf-8")) if path.is_file() else None
+    if not isinstance(current, dict):
+        current = {}
+    for key, value in yaml.load(I.provider_config(provider.base_url, version)).items():
+        if isinstance(value, dict) and isinstance(current.get(key), dict):
+            current[key].update(value)
+        else:
+            current[key] = value
+    with path.open("w", encoding="utf-8") as fh:
+        yaml.dump(current, fh)
     (sb.hermes_home / ".env").write_text(f"OPENAI_API_KEY={I.FAKE_KEY}\n", encoding="utf-8")
 
 

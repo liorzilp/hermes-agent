@@ -1,7 +1,7 @@
 """Launches through a symlinked ``~/.hermes`` and a per-task home that links back to it.
 
 Failure class: path handling. Users keep ``~/.hermes`` on another disk behind a symlink, and
-orchestrators give each task its own HERMES_HOME whose ``tools``/``installs`` link back to the
+orchestrators give each task its own HERMES_HOME whose ``tools``/``installs``/``plugins`` link back to the
 main home. The PM runtime identity must not depend on which spelling of the path a launch used,
 or every launch re-runs the source-update completion.
 
@@ -56,7 +56,7 @@ def _pending_markers(sb: I.Sandbox) -> list[str]:
 
 
 def test_per_task_home_sharing_the_tools_store_by_symlink_is_current(linked_home, provider):
-    """An orchestrator's per-task HERMES_HOME whose ``tools``/``installs`` link back to the main home.
+    """An orchestrator's per-task HERMES_HOME whose ``tools``/``installs``/``plugins`` link back to the main home.
 
     Precondition: the main home is itself a symlink, and plain launches through it are current; the
     per-task home's launch must then be current too (#123798).
@@ -68,7 +68,11 @@ def test_per_task_home_sharing_the_tools_store_by_symlink_is_current(linked_home
     X.configure(sb, provider)
     alt = linked_home["root"] / "per-task home ü"
     alt.mkdir()
-    for name in ("tools", "installs"):
+    # The shared dependency generation was built for the main home's plugin selection (the
+    # installer's completion enables a default catalog plugin and syncs its dependencies into it),
+    # and the config below carries that selection; a task home sharing the store shares the plugin
+    # trees too, or its selection would legitimately name a member the shared generation lacks.
+    for name in ("tools", "installs", "plugins"):
         os.symlink(sb.hermes_home / name, alt / name)
     for name in ("config.yaml", ".env"):
         shutil.copy(sb.hermes_home / name, alt / name)
