@@ -144,7 +144,10 @@ def test_managed_turn_falls_back_like_the_in_process_turn(tmp_path):
         result = await settle(ws, sid, name + '-refused', 'NEED_FALLBACK')
         return {'result': {k: result.get(k) for k in ('final_response', 'failed', 'completed', 'model')},
                 'backup_models': {r.get('model') for r in servers.backup.requests[start:]}}
-    results = run_pair(tmp_path, lambda home: {}, turn)
+    # The session is created with an explicit route (a pin). Keep the pin's chain walk on
+    # (fallback.pinned_model_policy=inherit): the test proves both turn paths carry the
+    # configured chain, not the default pinned fail-fast policy.
+    results = run_pair(tmp_path, lambda home: {'fallback': {'pinned_model_policy': 'inherit'}}, turn)
     expected = {'final_response': 'BACKUP_OK', 'failed': False, 'completed': True, 'model': 'backup-model'}
     for name in ('inproc', 'managed'):
         assert results[name]['result'] == expected, (name, results)
