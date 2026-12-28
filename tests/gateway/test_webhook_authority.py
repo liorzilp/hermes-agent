@@ -54,7 +54,9 @@ async def probe(peer):
             accepted = await client.post(url, data=body, headers=headers)
             assert accepted.status == 202, (accepted.status, await accepted.text())
             assert len(rows()) == 1 and rows()[0].request_id == 'stable-provider-id'
-            assert await asyncio.to_thread(peer.blocked.wait, 10)
+            # 10 s expired on the 4-vCPU Linux runner under load (51.6 s file; 3/3 main-head
+            # samples); the loopback turn reached the model within ~9 s on an idle Linux host.
+            assert await asyncio.to_thread(peer.blocked.wait, 30)
             duplicate = await client.post(url, data=body, headers=headers)
             assert duplicate.status in (200, 202), await duplicate.text()
             assert len(rows()) == 1
