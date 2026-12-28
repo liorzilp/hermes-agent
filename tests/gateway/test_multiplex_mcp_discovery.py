@@ -311,11 +311,13 @@ def test_shared_server_tools_are_callable_and_removed_on_non_owner_reload(
         assert callable(registry.get_entry(tool_names[0]).handler)
 
         # Changing the worker route removes only the worker overlay; the shared
-        # live connection and launch owner remain intact.
+        # live connection and launch owner remain intact. The worker's replacement
+        # route cannot connect here, so its parked-but-enabled entry surfaces only
+        # the reconnect affordance (never the shared connection's tool).
         assert _mcp_discovery.register_mcp_servers(
             {"shared": {"url": "https://worker.example/mcp"}}
-        ) == []
-        assert registry.get_tool_names_for_toolset("mcp-shared") == []
+        ) == ["mcp__shared__reconnect"]
+        assert registry.get_tool_names_for_toolset("mcp-shared") == ["mcp__shared__reconnect"]
         with mcp_tool._lock:
             assert mcp_tool._server_scope_keys["shared"] == launch_scope
             assert mcp_tool._server_tool_scopes["shared"] == {launch_scope}
