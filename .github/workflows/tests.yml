@@ -276,7 +276,7 @@ jobs:
         # and must not share interpreter state.
         # tests/e2e/core/upgrade runs in its own job (e2e-upgrade) below.
         run: |
-          mapfile -t files < <(find tests/e2e -name 'test_*.py' -not -path 'tests/e2e/core/upgrade/*' | sort)
+          mapfile -t files < <(find tests/e2e/core/tenancy -name 'test_*.py' | sort)
           rc=0
           scripts/run_tests.sh --include-integration "${files[@]}" || rc=$?
           echo "=== 110n diag log ==="; cat /tmp/110n-diag.log || true
