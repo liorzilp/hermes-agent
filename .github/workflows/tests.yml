@@ -172,9 +172,21 @@ jobs:
     # The core suites spawn real serve / gateway / tui_gateway / MCP / SQLite
     # writer processes per test; small runners serialise them into timeouts
     # (measured on the former 4-vCPU sizing).
+    # One 4-vCPU box runs the whole lane: 137 test files (the runner's
+    # discovery estimate is ~404 test functions; the run collects 927 cases)
+    # at HERMES_TEST_WORKERS "3". All four sampled dispatches were cancelled
+    # at the 30-min cap (52155700996, 52171116550, 52241320715, 52260278762)
+    # with 66, 66, 73 and 79 of the 137 files done. The completing dispatch
+    # 52275972354 (job 161664322891, same worker settings) ran all 137 files
+    # in 3194.3 s = 53.2 min at 3 workers (863 passed, 50 failed, 14 skipped;
+    # 56.8 min job wall; slowest file 353.1 s of the 900 s per-file cap). 90
+    # minutes leaves 33 min (58%) over that measured job wall, and the capped
+    # samples' 66-79 files per 30 min (20% instance spread) project at most
+    # ~68 min. The cap, not the worker count (3 is the starvation bound
+    # below) or the 900 s per-file timeout, is what cuts it.
     if: inputs.e2e
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
