@@ -10,13 +10,15 @@ be called with ITS OWN key only, and the primary's key must never reach the fall
 from __future__ import annotations
 
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from tests.e2e.core.providers._catalog_helpers import (
-    AUTH_HEADER_OF_DIALECT, FINAL, Known, Row, decoy_keys, discover_catalog, gate, known_gate, run_hermes, write_home,
+    AUTH_HEADER_OF_DIALECT, CATALOG_POOL, FINAL, Known, Row, decoy_keys, discover_catalog, gate, known_gate,
+    probe_child_wall, run_hermes, write_home,
 )
 from tests.fakes.providers.catalog_fake import CatalogFake
 
@@ -50,7 +52,11 @@ def _drive(primary: Row, fallback: Row, root: Path) -> dict:
         home = write_home(root, {"provider": primary.name, "base_url": dead.origin + primary.base_path}, {
             "fallback_providers": [{"provider": fallback.name, "model": "catalog-model-a",
                                     "base_url": alive.origin + fallback.base_path}]})
+        child_t0 = time.time()
+        child_m0 = time.monotonic()
         proc = run_hermes(home, project, {**keys, **dead.proxy_env()}, "-z", "Read canary.txt and report.")
+        probe_child_wall("fallback", f"{primary.name}->{fallback.name}", child_t0,
+                         round(time.monotonic() - child_m0, 1), proc.returncode)
         dead_reqs, alive_reqs = dead.inference(), alive.inference()
         egress = dead.egress_hosts()
     pk, fk = keys[primary.key_env or ""], keys[fallback.key_env or ""]
@@ -75,7 +81,7 @@ def _drive(primary: Row, fallback: Row, root: Path) -> dict:
 @pytest.fixture(scope="module")
 def results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict]:
     pairs = {r.name: (r, ROWS[(i + 1) % len(ROWS)]) for i, r in enumerate(ROWS)}
-    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="fallback") as pool:
+    with ThreadPoolExecutor(max_workers=CATALOG_POOL, thread_name_prefix="fallback") as pool:
         futs = {n: pool.submit(_drive, p, f, Path(tmp_path_factory.mktemp(f"fb-{n}"))) for n, (p, f) in pairs.items()}
         out = {n: f.result() for n, f in futs.items()}
     for n, (_p, f) in pairs.items():

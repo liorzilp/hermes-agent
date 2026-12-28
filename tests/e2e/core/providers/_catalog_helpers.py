@@ -41,7 +41,11 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 # "vendor CONNECT then silence" kill: healthy rows CONNECT their own vendor host during startup
 # (deepinfra's catalog fetch) and then do seconds of CPU-bound init before the first inference,
 # which a loaded CI runner stretches past any fixed grace (it killed a healthy deepinfra turn).
-TURN_TIMEOUT = 75.0
+TURN_TIMEOUT = float(os.environ.get("CATALOG_TURN_TIMEOUT", "75"))
+# Measurement-only knobs: pool width and the per-child wall log are env-overridable so one
+# harness can measure the lane's own 8-child pool and narrower pools back to back.
+CATALOG_POOL = int(os.environ.get("CATALOG_POOL", "8"))
+CATALOG_WALL_LOG = os.environ.get("CATALOG_WALL_LOG", "catalog-walls.jsonl")
 SHARDS = 3
 FINAL = "CATALOG-TURN-COMPLETE"
 
@@ -238,6 +242,18 @@ def run_hermes(home: Path, cwd: Path, env_extra: dict[str, str], *args: str,
         return subprocess.CompletedProcess(proc.args, rc, out.read(), err.read() + why)
 
 
+def probe_child_wall(kind: str, row: str, started_epoch: float, wall_s: float, rc: int) -> None:
+    """Measurement-only probe: append one JSON line per driven child to $CATALOG_WALL_DIR."""
+    path = Path(os.environ.get("CATALOG_WALL_DIR", "/tmp")) / CATALOG_WALL_LOG
+    line = json.dumps({"kind": kind, "row": row, "t0": round(started_epoch, 3),
+                       "t1": round(time.time(), 3), "wall_s": wall_s, "rc": rc}) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
+
+
 def session_usage(home: Path) -> dict[str, Any] | None:
     db = home / ".hermes" / "state.db"
     if not db.exists():
@@ -293,7 +309,10 @@ def drive_turn(row: Row, root: Path, catalog: list[Row]) -> TurnResult:
     started = time.monotonic()
     with CatalogFake(tool_args={"path": str(project / "canary.txt")}, final_text=FINAL, routes=row.routes()) as fake:
         home = write_home(root, {"provider": row.name, "base_url": fake.origin + row.base_path})
+        child_t0 = time.time()
+        child_m0 = time.monotonic()
         proc = run_hermes(home, project, {**keys, **fake.proxy_env()}, "-z", "Read canary.txt and report.")
+        probe_child_wall("matrix", row.name, child_t0, round(time.monotonic() - child_m0, 1), proc.returncode)
         requests = list(fake.requests)
         egress = fake.egress_hosts()
     return TurnResult(row=row, rc=proc.returncode, stdout=proc.stdout, stderr=proc.stderr, requests=requests,
@@ -366,7 +385,7 @@ def drive_shard(shard: int, tmp_path_factory: pytest.TempPathFactory) -> dict[st
     catalog = discover_catalog()
     runnable = [r for r in shard_rows(shard) if r.skip_reason() is None and r.dialect]
     roots = {r.name: Path(tmp_path_factory.mktemp(f"cat-{r.name}")) for r in runnable}
-    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="catalog") as pool:
+    with ThreadPoolExecutor(max_workers=CATALOG_POOL, thread_name_prefix="catalog") as pool:
         futs = {r.name: pool.submit(drive_turn, r, roots[r.name], catalog) for r in runnable}
         return {name: f.result() for name, f in futs.items()}
 
