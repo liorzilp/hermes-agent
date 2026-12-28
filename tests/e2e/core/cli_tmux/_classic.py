@@ -178,6 +178,12 @@ class ClassicHome:
             "HOME": str(self.home), "HERMES_HOME": str(self.hermes_home), "PYTHONPATH": str(REPO_ROOT),
             # The child's state.db IS this tmp home's db; the live-DB guard would refuse it under pytest.
             "HERMES_STATE_DB_GUARD_BYPASS": "1", "PYTHONFAULTHANDLER": "1", "NO_GCE_CHECK": "True",
+            # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+            # deliberately detached installer (hermes_cli.default_plugins) that outlives the CLI and
+            # carries this fake HERMES_HOME, so home_pids()/reap() scans and signals a process the
+            # scenario never started. The env is allowlisted here, so conftest's suite-wide setting
+            # cannot reach it; sibling e2e harnesses already opt out the same way.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
         })
         env.update(self.extra_env)
         return env

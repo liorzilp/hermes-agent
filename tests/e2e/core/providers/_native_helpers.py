@@ -77,6 +77,12 @@ class NativeHome:
             "AWS_CONFIG_FILE": str(self.home / ".aws" / "config"),
             "AWS_SHARED_CREDENTIALS_FILE": str(self.home / ".aws" / "credentials"),
             "NO_GCE_CHECK": "True",
+            # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+            # deliberately detached installer (hermes_cli.default_plugins) that outlives the exited
+            # CLI and carries this fake HOME/HERMES_HOME. No oracle counts it today, but the env is
+            # allowlisted here, so conftest's suite-wide setting cannot reach it and any leftover
+            # scan would see a process the turn never asked for.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
         })
         env.update(extra or {})
         return env

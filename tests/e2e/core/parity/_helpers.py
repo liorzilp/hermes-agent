@@ -111,6 +111,12 @@ class ParityHome:
             # (hermes_state_guard) would refuse it. This is the guard's documented
             # child-process escape hatch; the path is tmp_path by construction.
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
+            # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+            # deliberately detached installer (hermes_cli.default_plugins) that outlives the exited
+            # CLI and inherits PARITY_TREE_TAG, so tagged_pids()/kill_tagged() and the report-only
+            # wait_no_orphans(mcp_only=False) sweep see a process the entrypoint never started. The
+            # env is allowlisted here, so conftest's suite-wide setting cannot reach it.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
         })
         env.update(extra or {})
         return env

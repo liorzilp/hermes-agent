@@ -105,6 +105,11 @@ class Board:
             # HOME's own state.db; the whole tree is under ``root`` (asserted below), so let workers
             # open their real session store.
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
+            # No default-plugin fetch: every board command and worker boots hermes_cli.main, whose
+            # boot bootstrap spawns a deliberately detached installer (hermes_cli.default_plugins)
+            # carrying this board's HERMES_HOME; it is not in spawned_pids, so no cleanup or scan
+            # owns it. The env strips HERMES_* here, so conftest's suite-wide setting cannot reach it.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
             **FAST_ENV, **self.env_extra,
         })
         assert env["HERMES_HOME"].startswith(str(self.root))

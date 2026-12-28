@@ -132,6 +132,12 @@ class Home:
             "PYTHONUNBUFFERED": "1", "NO_COLOR": "1", "TERM": "dumb",
             # The child's state.db lives under tmp_path; the live-DB guard's documented child escape hatch.
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
+            # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+            # deliberately detached installer (hermes_cli.default_plugins) that outlives the exited
+            # CLI and carries this fake HOME/HERMES_HOME. No oracle counts it today, but the env is
+            # allowlisted here, so conftest's suite-wide setting cannot reach it and any leftover
+            # scan would see a process the turn never asked for.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
         })
         env.update(extra or {})
         return env
