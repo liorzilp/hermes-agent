@@ -26,13 +26,29 @@ never contains any tenant's secret.
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+# --- 110n diag (throwaway branch, not part of any cure) -----------------------------------------
+_DIAG_PATH = os.environ.get("HERMES_110N_DIAG", "/tmp/110n-diag.log")
+_DIAG_DEADLINE = float(os.environ.get("HERMES_110N_DEADLINE", "120"))
+
+
+def _diag(msg: str) -> None:
+    line = f"[110n-diag {time.strftime('%H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    try:
+        with open(_DIAG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
 
 import pytest
 import hermes_yaml as yaml
@@ -58,12 +74,22 @@ class MultiplexGateway:
     def start(self) -> None:
         # free_port() only reserves the port until its probe socket closes; under a parallel run another
         # process can take it before the gateway binds (it then exits 78 "already in use"). Re-pick.
-        for _ in range(3):
+        for attempt in range(3):
             offset = self.log_path.stat().st_size if self.log_path.exists() else 0
             self._spawn()
-            H.poll(lambda: self.healthy() or self._died(), 120, "multiplexed gateway /health")
+            t0 = time.monotonic()
+            _diag(f"start() attempt={attempt} spawned pid={self.proc.pid} port={self.port} deadline={_DIAG_DEADLINE}")
+            try:
+                H.poll(lambda: self.healthy() or self._died(), _DIAG_DEADLINE, "multiplexed gateway /health")
+            except AssertionError:
+                alive = self.proc.poll() is None
+                _diag(f"start() poll TIMED OUT after {time.monotonic() - t0:.1f}s alive={alive} rc={self.proc.returncode}")
+                _diag("gateway tail on timeout:\n" + self.tail(20000, offset=offset))
+                raise
+            _diag(f"start() ready in {time.monotonic() - t0:.1f}s alive={self.proc.poll() is None} died={self._died()}")
             if self.proc.poll() is None or "already in use" not in self.tail(offset=offset):
                 break
+            _diag(f"start() port race rc={self.proc.returncode}: already in use; rebinding")
             self._rebind(H.free_port())
         assert self.proc.poll() is None, f"gateway exited rc={self.proc.returncode}: {self.tail()}"
 
@@ -107,6 +133,7 @@ class MultiplexGateway:
     def stop(self) -> None:
         if self.proc is None:
             return
+        t0 = time.monotonic()
         H.kill_group(self.proc, signal.SIGTERM)
         try:
             self.proc.wait(timeout=90)
@@ -114,6 +141,7 @@ class MultiplexGateway:
             H.kill_group(self.proc)
             self.proc.wait(timeout=10)
         H.kill_group(self.proc)
+        _diag(f"stop() took {time.monotonic() - t0:.1f}s rc={self.proc.returncode}")
 
     def tail(self, n: int = 3000, offset: int = 0) -> str:
         if not self.log_path.exists():
@@ -129,6 +157,7 @@ def prefix(name: str) -> str:
 
 @pytest.fixture(scope="module")
 def fleet(tmp_path_factory: pytest.TempPathFactory):
+    t0 = time.monotonic()
     root = tmp_path_factory.mktemp("c7-gateway")
     home = root / "home"
     tenants = H.make_tenants(root, NAMES)
@@ -145,6 +174,7 @@ def fleet(tmp_path_factory: pytest.TempPathFactory):
             "platforms": {"api_server": {"enabled": True, "extra": {"host": "127.0.0.1", "port": port}}},
         }
         H.write_tenant_home(t, extra)
+    _diag(f"fixture: homes written in {time.monotonic() - t0:.1f}s")
     gw = MultiplexGateway(root, port, tenants["default"].home / "config.yaml")
     try:
         yield root, tenants, gw
@@ -179,8 +209,10 @@ def test_multiplexed_gateway_never_crosses_tenants(fleet, request: pytest.Fixtur
     home = root / "home"
 
     # Phase 1: boot with one due cron job per profile; interleave turns across all three.
+    t0 = time.monotonic()
     for t in tenants.values():
         H.seed_due_cron_job(t, home)
+    _diag(f"phase1: 3 cron seeds in {time.monotonic() - t0:.1f}s")
     gw.start()
     host_pid = gw.proc.pid  # type: ignore[union-attr]
     _turns(gw, tenants, ["alpha", "default", "beta", "alpha", "beta", "default"])

@@ -277,7 +277,10 @@ jobs:
         # tests/e2e/core/upgrade runs in its own job (e2e-upgrade) below.
         run: |
           mapfile -t files < <(find tests/e2e -name 'test_*.py' -not -path 'tests/e2e/core/upgrade/*' | sort)
-          scripts/run_tests.sh --include-integration "${files[@]}"
+          rc=0
+          scripts/run_tests.sh --include-integration "${files[@]}" || rc=$?
+          echo "=== 110n diag log ==="; cat /tmp/110n-diag.log || true
+          exit "$rc"
         env:
           HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
           # An e2e file is a process tree, not one CPU-bound pytest worker. With
@@ -296,6 +299,7 @@ jobs:
           # corruption that passes on retry is still a corruption.
           HERMES_TEST_FILE_RETRIES: "0"
           HERMES_E2E_REQUIRE_TUI: "1"
+          HERMES_110N_DEADLINE: "600"
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
