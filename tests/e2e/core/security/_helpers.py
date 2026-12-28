@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import pwd
 import secrets
+import shutil
 import signal
 import socket
 import sqlite3
@@ -23,6 +24,10 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+# Imported at module level (before the per-test home-I/O guard is armed) like _catalog_helpers: the
+# module verifies and copies the runner's PM store on import.
+from tests.e2e.core._pm_dependencies import sandbox_has_test_tool, select_test_dependencies
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -72,8 +77,22 @@ def hermetic_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, s
         # this HOME is the test's own tmp dir (asserted above).
         HERMES_STATE_DB_GUARD_BYPASS="1",
         HERMES_ACCEPT_HOOKS="1",
+        # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+        # deliberately detached installer (hermes_cli.default_plugins) that outlives the exited
+        # CLI/gateway and carries this fake HERMES_HOME. The env strips HERMES_* here, so
+        # conftest's suite-wide setting cannot reach it; sibling e2e harnesses opt out the same way.
+        HERMES_DISABLE_LAZY_INSTALLS="1",
     )
     env.update(extra or {})
+    # Non-PM runners (Nix/system Python: no prepared venv/store, so select_test_dependencies() in
+    # write_home() provisions nothing) have only a node on PATH: hand it to the launcher as
+    # HERMES_NODE, which _tui_node_bin() takes before asking PM (the switch would otherwise refuse
+    # the lazy install). Checked against the HERMES_HOME this env actually carries; a prepared
+    # store's node wins when present.
+    node = shutil.which("node")
+    if (node and "HERMES_NODE" not in (extra or {})
+            and not sandbox_has_test_tool(Path(env["HERMES_HOME"]), "node")):
+        env["HERMES_NODE"] = node
     return env
 
 
@@ -101,6 +120,12 @@ def write_home(hermes_home: Path, base_url: str, *, api_key: str, config: str = 
     )
     lines = {"OPENAI_API_KEY": api_key, **(env or {})}
     (hermes_home / ".env").write_text("".join(f"{k}={v}\n" for k, v in lines.items()), encoding="utf-8")
+    # `hermes --tui` resolves node through PM, and hermetic_env() forbids lazy installs: hand the
+    # sandbox the prepared test store (node/python/uv symlinks) instead of an empty one that could
+    # only satisfy PM by fetching a toolchain. Sibling sandboxes (dashboard, mcp_plugins, catalog)
+    # select it the same way; node is the only tool the suite's TUI launch (test_attach_handshake)
+    # needs.
+    select_test_dependencies(hermes_home, REPO_ROOT)
     return hermes_home
 
 

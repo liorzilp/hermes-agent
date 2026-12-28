@@ -36,7 +36,8 @@ from typing import Callable, Iterable
 import pytest
 
 from tests.e2e.core._pending_fixes import known_failure
-from tests.e2e.core.terminal._pty import cmdline, poll, session_members
+from tests.e2e.core._pm_dependencies import sandbox_has_test_tool, select_test_dependencies  # selects the runner's PM store at module load, before the per-test home guard
+from tests.e2e.core.terminal._pty import cmdline, poll, private_tui_dir, session_members
 from tests.e2e.core.terminal._vt import Screen
 from tests.fakes.fake_llm_provider import write_hermes_home
 
@@ -75,26 +76,6 @@ def require_tui() -> None:
     if os.environ.get("HERMES_E2E_REQUIRE_TUI") == "1" and missing != ["tmux"]:
         pytest.fail(f"{missing} missing but HERMES_E2E_REQUIRE_TUI=1")
     pytest.skip(f"needs {missing}")
-
-
-def private_tui_dir(root: Path) -> Path:
-    """A private copy of the prebuilt bundle for ``HERMES_TUI_DIR``.
-
-    A checkout launch of ``hermes --tui`` re-runs esbuild on ``ui-tui/dist/entry.js`` every
-    time, non-atomically, so a TUI started by another worker (or another e2e suite) while it
-    rebuilds dies with a Node ``SyntaxError`` on a half-written bundle. The prebuilt-bundle path
-    runs the same file without rebuilding; a copy that ``node --check`` accepts is immune to
-    concurrent rebuilds of the shared one.
-    """
-    src = REPO_ROOT / "ui-tui" / "dist" / "entry.js"
-    dest = root / "tui" / "dist" / "entry.js"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(20):
-        shutil.copyfile(src, dest)
-        if subprocess.run(["node", "--check", str(dest)], capture_output=True, timeout=60, check=False).returncode == 0:
-            return dest.parent.parent
-        time.sleep(0.5)  # caught a rebuild mid-write; take another copy
-    raise AssertionError(f"{src} never parsed (a rebuild kept rewriting it?)")
 
 
 def words(tag: str, n: int, start: int = 0) -> list[str]:
@@ -239,6 +220,10 @@ class TmuxTui:
         self.sock = str(sock)
         if write_home:
             write_hermes_home(self.hermes_home, base_url, extra_config=BASE_CONFIG + extra_config)
+            # `--tui` resolves node through PM, and the switch below forbids a lazy install: hand the
+            # sandbox the prepared test store (node/python/uv symlinks) like the dashboard, mcp_plugins
+            # and catalog sandboxes do, instead of an empty store that would have to fetch a toolchain.
+            select_test_dependencies(self.hermes_home, REPO_ROOT)
         for sub in ("tmp", "work"):
             (root / sub).mkdir(parents=True, exist_ok=True)
         conf = root / "tmux.conf"
@@ -251,8 +236,22 @@ class TmuxTui:
         env.update(HOME=str(self.home), HERMES_HOME=str(self.hermes_home), PYTHONPATH=str(REPO_ROOT),
                    TMPDIR=str(root / "tmp"), LANG="C.UTF-8", LC_ALL="C.UTF-8", PYTHONUNBUFFERED="1",
                    HERMES_STATE_DB_GUARD_BYPASS="1", HERMES_TUI_INLINE="1" if inline else "0",
-                   HERMES_TUI_DIR=str(tui_dir or private_tui_dir(root)))
+                   HERMES_TUI_DIR=str(tui_dir or private_tui_dir(root)),
+                   # No default-plugin fetch: the boot bootstrap's install_default_plugins under
+                   # --tui spawns a deliberately detached installer (hermes_cli.default_plugins) that
+                   # outlives the pane's CLI and carries this fake HERMES_HOME. The env strips HERMES_*
+                   # here, so conftest's suite-wide setting cannot reach it.
+                   HERMES_DISABLE_LAZY_INSTALLS="1")
         env.update(env_extra or {})
+        # Non-PM runners (Nix/system Python: no prepared venv/store, so select_test_dependencies()
+        # above provisions nothing) have only a node on PATH: hand it to the launcher as
+        # HERMES_NODE, which _tui_node_bin() takes before asking PM (the switch would otherwise
+        # refuse the lazy install). Checked against the home this env actually uses (env_extra may
+        # point several TUIs at one provisioned home); a prepared store's node wins when present.
+        node = shutil.which("node")
+        if (node and "HERMES_NODE" not in (env_extra or {})
+                and not sandbox_has_test_tool(Path(env["HERMES_HOME"]), "node")):
+            env["HERMES_NODE"] = node
         self._gateway_home = env["HERMES_HOME"]  # env_extra may point several TUIs at one home
         argv = [sys.executable, "-m", "hermes_cli.main", "--tui", *args]
         subprocess.run(["tmux", "-S", self.sock, "-f", str(conf), "new-session", "-d", "-s", "p",

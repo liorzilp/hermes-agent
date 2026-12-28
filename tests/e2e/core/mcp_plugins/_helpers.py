@@ -117,6 +117,12 @@ class E2EHome:
             "PYTHONUNBUFFERED": "1", "NO_COLOR": "1", "TERM": "dumb",
             "PARITY_TREE_TAG": self.tag,  # orphan-scan tag inherited by the whole tree
             "HERMES_STATE_DB_GUARD_BYPASS": "1",  # child HOME is tmp_path by construction
+            # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+            # deliberately detached installer (hermes_cli.default_plugins) that outlives the exited
+            # CLI and inherits PARITY_TREE_TAG, so reap_tagged() (via tagged_pids()) sees a process
+            # the host never started. The env is allowlisted here, so conftest's suite-wide setting
+            # cannot reach it; sibling e2e harnesses opt out the same way.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
         })
         env.update(self.extra_env)
         env.update(extra or {})

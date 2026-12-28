@@ -82,6 +82,11 @@ def _minimal_env(home: Path, hermes_home: Path, token: str, extra: dict[str, str
         # home and the pytest-ancestry live-DB guard would refuse every open. The guard exists to keep
         # tests off the operator's state.db; Backend.start() asserts the sandbox is outside it.
         HERMES_STATE_DB_GUARD_BYPASS="1",
+        # No default-plugin fetch: `hermes serve`'s boot bootstrap install_default_plugins spawns a
+        # deliberately detached installer (hermes_cli.default_plugins) that outlives the serve child
+        # and carries this sandbox HOME. The env is a minimal allowlist here, so conftest's
+        # suite-wide setting cannot reach it; sibling e2e harnesses opt out the same way.
+        HERMES_DISABLE_LAZY_INSTALLS="1",
     )
     env.update(extra or {})
     return env

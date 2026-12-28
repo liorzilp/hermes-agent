@@ -175,7 +175,10 @@ def discover_catalog() -> list[Row]:
     if _CATALOG is None:
         with tempfile.TemporaryDirectory(prefix="catalog-discover-") as d:
             env = {k: v for k, v in os.environ.items() if k in _PASSTHROUGH}
-            env.update(HOME=d, HERMES_HOME=str(Path(d) / ".hermes"), PYTHONPATH=str(REPO_ROOT))
+            # Same allowlist drop as hermetic_env(): keep conftest's lazy-install opt-out alive in
+            # this fresh home too (no default-plugin fetch if this probe ever reaches a boot).
+            env.update(HOME=d, HERMES_HOME=str(Path(d) / ".hermes"), PYTHONPATH=str(REPO_ROOT),
+                       HERMES_DISABLE_LAZY_INSTALLS="1")
             proc = subprocess.run([sys.executable, "-c", _DISCOVER], env=env, capture_output=True,
                                   text=True, timeout=120, cwd=str(REPO_ROOT), check=False)
         line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("CATALOG=")), None)
@@ -202,6 +205,12 @@ def hermetic_env(home: Path, extra: dict[str, str]) -> dict[str, str]:
         "PYTHONUNBUFFERED": "1", "NO_COLOR": "1", "TERM": "dumb",
         # The child's HOME is tmp_path; this is the state-db guard's documented child escape hatch.
         "HERMES_STATE_DB_GUARD_BYPASS": "1",
+        # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+        # deliberately detached installer (hermes_cli.default_plugins) that outlives the child (and
+        # its TURN_TIMEOUT kill) carrying this fake HOME/HERMES_HOME, so a leftover scan sees a
+        # process the row never asked for. The env is allowlisted here, so conftest's suite-wide
+        # setting cannot reach it; sibling e2e harnesses opt out the same way.
+        "HERMES_DISABLE_LAZY_INSTALLS": "1",
     })
     env.update(extra)
     return env

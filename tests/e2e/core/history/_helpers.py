@@ -326,6 +326,11 @@ def child_env(home: Path, hermes_home: Path, workdir: Path) -> dict[str, str]:
         # The child's state.db IS this test's sandbox db; the live-DB guard would refuse it
         # because a pytest ancestor is present.
         HERMES_STATE_DB_GUARD_BYPASS="1",
+        # No default-plugin fetch: every child runs hermes_cli.main (chat -q / gateway stop), whose
+        # boot bootstrap spawns a deliberately detached installer (hermes_cli.default_plugins) that
+        # outlives the exited CLI carrying this sandbox HOME. The env is allowlisted here, so
+        # conftest's suite-wide setting cannot reach it; sibling e2e harnesses opt out the same way.
+        HERMES_DISABLE_LAZY_INSTALLS="1",
         PYTHONPATH=str(REPO_ROOT), PYTHONUNBUFFERED="1", NO_COLOR="1", TMPDIR=str(home),
         TZ="UTC", LANG="C.UTF-8", PYTHONHASHSEED="0",
     )

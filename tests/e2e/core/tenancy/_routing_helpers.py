@@ -67,6 +67,11 @@ def hermetic_env(home: Path, hermes_home: Path | None = None, proxy: str | None 
         TERM="dumb",
         # A pytest-descendant child treats $HOME/.hermes/state.db as production; that HOME is ours.
         HERMES_STATE_DB_GUARD_BYPASS="1",
+        # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+        # deliberately detached installer (hermes_cli.default_plugins) that outlives the exited
+        # CLI and carries this fake HERMES_HOME. The env strips HERMES_* here, so conftest's
+        # suite-wide setting cannot reach it; sibling e2e harnesses opt out the same way.
+        HERMES_DISABLE_LAZY_INSTALLS="1",
     )
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
         env.pop(var, None)

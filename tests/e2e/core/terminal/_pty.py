@@ -93,6 +93,30 @@ def session_members(sid: int) -> list[int]:
     return out
 
 
+def private_tui_dir(root: Path) -> Path:
+    """A private copy of the prebuilt bundle for ``HERMES_TUI_DIR``.
+
+    A checkout launch of ``hermes --tui`` re-runs esbuild on ``ui-tui/dist/entry.js`` every
+    time, non-atomically, so a TUI started by another worker (or another e2e suite) while it
+    rebuilds dies with a Node ``SyntaxError`` on a half-written bundle. The prebuilt-bundle path
+    runs the same file without rebuilding; a copy that ``node --check`` accepts is immune to
+    concurrent rebuilds of the shared one.
+
+    Lives here, not in ``tui_pty._helpers``: this module is imported at runtime by ``PtyHermes``
+    after the per-test home-I/O guard is armed, and ``tui_pty._helpers`` imports the PM helper
+    ``_pm_dependencies`` at module load (which reads the runner's real PM store).
+    """
+    src = REPO_ROOT / "ui-tui" / "dist" / "entry.js"
+    dest = root / "tui" / "dist" / "entry.js"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(20):
+        shutil.copyfile(src, dest)
+        if subprocess.run(["node", "--check", str(dest)], capture_output=True, timeout=60, check=False).returncode == 0:
+            return dest.parent.parent
+        time.sleep(0.5)  # caught a rebuild mid-write; take another copy
+    raise AssertionError(f"{src} never parsed (a rebuild kept rewriting it?)")
+
+
 def _argv(pid: int) -> list[str]:
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
@@ -155,7 +179,6 @@ class PtyHermes:
             # ui-tui/dist is current, which only PM's node may answer; the sandbox home has no PM
             # store, so it rebuilds from source and lazily downloads python/node/pnpm before the UI
             # can take the terminal (on CI that download stalled past wait_ready's 120s).
-            from tests.e2e.core.tui_pty._helpers import private_tui_dir
             env["HERMES_TUI_DIR"] = str(private_tui_dir(root))
             node = shutil.which("node")
             if node:  # the runner's node, so the launcher never lazily installs one into the sandbox

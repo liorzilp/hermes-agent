@@ -67,6 +67,12 @@ class Rig:
             "NO_PROXY": loopback, "no_proxy": loopback, "SSL_CERT_FILE": str(self.ca_pem),
             # The child's ~/.hermes/state.db IS the tmp home's db (see parity/_helpers.py).
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
+            # No default-plugin fetch: the boot bootstrap's install_default_plugins spawns a
+            # deliberately detached installer (hermes_cli.default_plugins) that outlives the exited
+            # CLI and inherits ANTHROPIC_E2E_TAG, so Rig.stop()'s kill_tagged()/reap_adopted() sees
+            # a process the turn never started. The env is allowlisted here, so conftest's
+            # suite-wide setting cannot reach it; sibling e2e harnesses opt out the same way.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
         })
         env.update(extra or {})
         return env

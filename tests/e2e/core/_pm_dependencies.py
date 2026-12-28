@@ -66,6 +66,20 @@ def _prepare_test_tools() -> tuple[Path, dict] | None:
 _PREPARED_TOOLS = _prepare_test_tools()
 
 
+def sandbox_has_test_tool(hermes_home: Path, name: str) -> bool:
+    """True when :func:`select_test_dependencies` gave the sandbox's PM store an entry for ``name``.
+
+    Harnesses that set ``HERMES_DISABLE_LAZY_INSTALLS=1`` can consult this to fall back to a
+    runner-provided tool (e.g. ``HERMES_NODE``) on non-PM runners (Nix/system Python with no
+    prepared venv or store), where ``select_test_dependencies`` provisions nothing.
+    """
+    try:
+        facts = json.loads((hermes_home / "tools" / "facts.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return name in (facts.get("packages") or {})
+
+
 def select_test_dependencies(hermes_home: Path, checkout: Path) -> None:
     """Point sandbox PM facts at the real test venv instead of bootstrapping a second one."""
     test_venv = Path(sys.prefix)
