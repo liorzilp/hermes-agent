@@ -39,9 +39,11 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 # the sentinel refuses the CONNECT at once and ``auto_recovery_cycles: 0`` (see ``write_home``)
 # stops the retry ladder (xai: 7 refused CONNECTs, rc 2 after ~18 s). No earlier wall-clock
 # "vendor CONNECT then silence" kill: healthy rows CONNECT their own vendor host during startup
-# (deepinfra's catalog fetch) and then do seconds of CPU-bound init before the first inference,
-# which a loaded CI runner stretches past any fixed grace (it killed a healthy deepinfra turn).
-TURN_TIMEOUT = 75.0
+# (deepinfra's catalog fetch) and then do seconds of CPU-bound init before the first inference.
+# Measured datum: at this lane's 3-files x 8-workers concurrency on a 4-vCPU ubuntu-24.04
+# runner the slowest healthy child (79/79 rc=0) walls 142.5 s (112.8 s in the real 137-file
+# lane), so 300 s sits 2.11x over the worst runner's slowest child (2.66x over the lane's own).
+TURN_TIMEOUT = 300.0
 SHARDS = 3
 FINAL = "CATALOG-TURN-COMPLETE"
 
