@@ -75,6 +75,14 @@ INSTALL_TIMEOUT = 3600.0
 UPDATE_TIMEOUT = 1200.0
 CMD_TIMEOUT = 300.0
 GATEWAY_READY_TIMEOUT = 240.0
+# Wait for the job-wide gateway-phase lock (Machine.gateway_phase). On the 4-vCPU runner the
+# lock is held across every journey's update and gateway lifetime: run 52290271528 job
+# 161733360977 served waits of 0-1228.1 s (host-1cce), and damaged_checkout and
+# gateway_across_update, waiting since 13:13:33Z, gave up at the old 1800 s cap. 3600 s is 2x
+# that cap and keeps a sequential two-install file (1932 s install + 3600 s wait + its journey
+# and teardown) inside HERMES_TEST_FILE_TIMEOUT (10800 s).
+GATEWAY_PHASE_WAIT = 3600.0
+GATEWAY_WAIT_GLOB = "gateway-phase.wait.*"
 CANONICAL_URLS = (
     "https://github.com/NousResearch/hermes-agent.git",
     "https://github.com/NousResearch/hermes-agent",
@@ -139,6 +147,36 @@ def _restore_hkcu_path(saved: tuple[str, int] | None) -> None:
                 pass
         else:
             winreg.SetValueEx(key, "Path", 0, saved[1], saved[0])
+
+
+def _gateway_ticket_pid(ticket: Path) -> int | None:
+    """The pid named at the end of a gateway-phase ticket file's name."""
+    try:
+        return int(ticket.name.rsplit(".", 1)[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def _gateway_waiter_next(lock_dir: Path, ticket: Path) -> bool:
+    """True when ``ticket`` is the first live gateway-phase arrival ticket in ``lock_dir``.
+
+    Tickets are named by arrival time (``time.time_ns()``, then the pid), so waiters are served
+    in arrival order. A ticket whose process has exited (a killed pytest worker) is removed, so a
+    dead waiter cannot block the ones behind it."""
+    import psutil
+
+    mine = ticket.name
+    others = []
+    for other in lock_dir.glob(GATEWAY_WAIT_GLOB):
+        if other.name == mine:
+            continue
+        pid = _gateway_ticket_pid(other)
+        if pid is not None and pid != os.getpid() and not psutil.pid_exists(pid):
+            with contextlib.suppress(OSError):
+                other.unlink()
+            continue
+        others.append(other.name)
+    return all(mine < name for name in others)
 
 
 @dataclass
@@ -432,7 +470,13 @@ class Machine:
     @contextlib.contextmanager
     def gateway_phase(self):
         """Job-wide mutex for updates and gateway lifetimes (reentrant within a machine), so no
-        journey's gateway hand-off races another machine's update."""
+        journey's gateway hand-off races another machine's update.
+
+        Waiters queue in arrival order: each writes a ticket named by its arrival time, and only
+        the first live ticket tries the lock. A bare msvcrt poll is a race - on run 52290271528
+        job 161733360977, damaged_checkout and gateway_across_update waited from 13:13:33Z and
+        lost every release to machines that arrived later (interpreter 13:13:38Z,
+        fresh_install_update 13:14:00Z) until the 1800 s cap ended them."""
         if self._lock_depth:
             self._lock_depth += 1
             try:
@@ -445,24 +489,33 @@ class Machine:
         lock_dir = Path(os.environ.get("HERMES_E2E_MACHINE_ROOT") or tempfile.gettempdir())
         lock_dir.mkdir(parents=True, exist_ok=True)
         waited = time.monotonic()
-        with (lock_dir / "gateway-phase.lock").open("a+b") as fh:
-            while True:
+        ticket = lock_dir / f"gateway-phase.wait.{time.time_ns():020d}.{os.getpid()}"
+        ticket.touch()
+        try:
+            with (lock_dir / "gateway-phase.lock").open("a+b") as fh:
+                while True:
+                    if _gateway_waiter_next(lock_dir, ticket):
+                        try:
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            pass
+                    if time.monotonic() - waited > GATEWAY_PHASE_WAIT:
+                        raise RuntimeError(
+                            f"harness: gateway-phase lock not acquired within {GATEWAY_PHASE_WAIT:.0f} s"
+                        ) from None
+                    time.sleep(0.25)
+                self.timings.append(("(waited for gateway phase)", round(time.monotonic() - waited, 1)))
+                self._lock_depth = 1
                 try:
+                    yield
+                finally:
+                    self._lock_depth = 0
                     fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if time.monotonic() - waited > 1800:
-                        raise RuntimeError("harness: gateway-phase lock not acquired within 30 min") from None
-                    time.sleep(0.5)
-            self.timings.append(("(waited for gateway phase)", round(time.monotonic() - waited, 1)))
-            self._lock_depth = 1
-            try:
-                yield
-            finally:
-                self._lock_depth = 0
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            ticket.unlink(missing_ok=True)
 
     def installed_head(self) -> str:
         try:
