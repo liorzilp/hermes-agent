@@ -867,13 +867,29 @@ def limit_reset_epoch(agent: Any, api_error: Exception) -> Optional[float]:
 # Responses for other failures can still carry rate-limit headers; a reset time only explains a limit.
 _LIMIT_REASONS = frozenset({FailoverReason.rate_limit, FailoverReason.upstream_rate_limit, FailoverReason.billing})
 
+_RESET_AT_UNSET = object()
 
-def _stamp_limit_reset(result: dict[str, Any], agent: Any, api_error: Exception, classified: Any) -> None:
+
+def _one_reset_epoch(agent: Any, api_error: Exception, classified: Any) -> Optional[float]:
+    """The one reset source the exhausted copy and the limit stamp share: the surface parser's epoch
+    when it has one, else the classifier's ``error_context['reset_at']``. Only a limit reason
+    eager-parses — a 503/529 with Retry-After is not a usage limit (#140737) — and any other reason
+    keeps the classifier's reset_at."""
+    if classified.reason in _LIMIT_REASONS:
+        return limit_reset_epoch(agent, api_error) or classified.error_context.get("reset_at")
+    return classified.error_context.get("reset_at")
+
+
+def _stamp_limit_reset(
+    result: dict[str, Any], agent: Any, api_error: Exception, classified: Any, *, resets_at: Any = _RESET_AT_UNSET,
+) -> None:
     """``failure_resets_at`` for structured clients (Desktop card: "Limit resets at HH:mm") and the
-    same sentence appended to the chat text every plain surface (CLI/TUI/gateway) renders (#98852)."""
+    same sentence appended to the chat text every plain surface (CLI/TUI/gateway) renders (#98852).
+    A caller that already resolved the reset may pass it so copy and stamp use exactly one source."""
     if classified.reason not in _LIMIT_REASONS:
         return
-    resets_at = limit_reset_epoch(agent, api_error)
+    if resets_at is _RESET_AT_UNSET:
+        resets_at = limit_reset_epoch(agent, api_error)
     if resets_at is None:
         return
     result["failure_resets_at"] = resets_at
@@ -1286,7 +1302,9 @@ def max_retries_exhausted_result(
     _billing_block = None
     _billing_unverified = False
     _free_tier_kind = ""
+    _reset_at: Optional[float] = None
     if _is_billing:
+        _reset_at = _one_reset_epoch(agent, api_error, classified)
         _billing_unverified = classified.billing_unverified
         _final_response = _billing_terminal_label(_final_summary, _billing_unverified)
         if _billing_guidance:
@@ -1296,18 +1314,21 @@ def max_retries_exhausted_result(
             provider, base_url, model, _billing_guidance, unverified=_billing_unverified
         )
     else:
-        # Every surface reads final_response (the 💡 lines above are CLI-only), so the chat
-        # text carries the plain what-happened + next step itself.
-        _reset_at = classified.error_context.get("reset_at")
-        _final_response = exhausted_copy(
-            classified.reason.value, label=provider_label_for(provider), attempts=attempts, error=api_error,
-            summary=_final_summary, reset_seconds=_reset_at - time.time() if _reset_at else None,
-        )
         if _welcome_hint:
             _final_response = _welcome_tier_guidance(classified, model=model, in_chat=True)
             _free_tier_kind = _welcome_surface_kind(classified)
         elif _outage := _welcome_outage_copy(agent, base_url, classified):
             _final_response, _free_tier_kind = _outage, "outage"
+        else:
+            # Every surface reads final_response (the 💡 lines above are CLI-only), so the chat
+            # text carries the plain what-happened + next step itself. Resolve the reset here, only
+            # where the copy consumes it: the free-tier guidance replaces the copy and keeps its
+            # own lazy stamp, so it never pays for a resolution it would discard.
+            _reset_at = _one_reset_epoch(agent, api_error, classified)
+            _final_response = exhausted_copy(
+                classified.reason.value, label=provider_label_for(provider), attempts=attempts, error=api_error,
+                summary=_final_summary, reset_seconds=_reset_at - time.time() if _reset_at else None,
+            )
     if _is_thinking_timeout:
         # Thinking-timeout guidance overrides stream-drop guidance, which would wrongly
         # suggest splitting large file writes.
@@ -1339,7 +1360,13 @@ def max_retries_exhausted_result(
     if _keep_partial:
         result["final_response"] = _final_response
         result["partial"] = True
-    _stamp_limit_reset(result, agent, api_error, classified)
+    # Free-tier guidance carries its own refresh phrasing; keep the lazy stamp there (the
+    # classifier's reset feeds the guidance, not the appended sentence). Everywhere else, the
+    # one value the copy used (or the billing path resolved) is the stamp's value.
+    if _free_tier_kind:
+        _stamp_limit_reset(result, agent, api_error, classified)
+    else:
+        _stamp_limit_reset(result, agent, api_error, classified, resets_at=_reset_at)
     if _free_tier_kind:
         _stamp_free_tier(result, _free_tier_kind, (
             _welcome_tier_guidance(classified, model=model, in_chat=True, door=False)
