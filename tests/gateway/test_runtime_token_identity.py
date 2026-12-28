@@ -112,8 +112,11 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
         root = Path(__file__).resolve().parents[2]
         token = secrets.token_urlsafe(32)
         env = {key: os.environ[key] for key in ('PATH', 'LANG', 'TZ') if key in os.environ}
+        # Keep the harness's lazy-install kill-switch in the child: without it the boot spawns the
+        # detached default-plugin installer, which writes into this TemporaryDirectory after exit.
         env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
-                   PYTHONPATH=str(root), PYTHONUNBUFFERED='1', HERMES_DASHBOARD_SESSION_TOKEN=token)
+                   PYTHONPATH=str(root), PYTHONUNBUFFERED='1', HERMES_DASHBOARD_SESSION_TOKEN=token,
+                   HERMES_DISABLE_LAZY_INSTALLS='1')
         if layout == 'long-temp':
             temp = tmp_path / ('t' * 120)
             temp.mkdir()
