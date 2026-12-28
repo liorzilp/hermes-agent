@@ -41,7 +41,11 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 # "vendor CONNECT then silence" kill: healthy rows CONNECT their own vendor host during startup
 # (deepinfra's catalog fetch) and then do seconds of CPU-bound init before the first inference,
 # which a loaded CI runner stretches past any fixed grace (it killed a healthy deepinfra turn).
-TURN_TIMEOUT = 75.0
+# 300 s: measured on the dispatch-only e2e lane (137 files, 3 workers, one 4-vCPU ubuntu-24.04
+# runner) with this bound lifted — 79 catalog children, all rc=0, P50 56.6 s, P90 99.8 s, max
+# 112.8 s, and 24 of the 79 past the old 75 s. 300 s is 2.7x the worst healthy child and still
+# inside the lane's 900 s per-file cap, so a hung child stays bounded here instead.
+TURN_TIMEOUT = 300.0
 SHARDS = 3
 FINAL = "CATALOG-TURN-COMPLETE"
 
@@ -214,6 +218,10 @@ def write_home(root: Path, model: dict[str, Any], extra_cfg: dict[str, Any] | No
            # auto_recovery_cycles: 0 — the documented post-exhaustion ladder (15/30/60/60/60 s) would
            # otherwise park a transport-failed turn for minutes; one bounded attempt is the contract here.
            "agent": {"api_max_retries": 1, "auto_recovery_cycles": 0}, "updates": {"check": False},
+           # The background model-catalog refresh fetches the catalog, OpenRouter and Nous hosts on
+           # its own clock; a slow turn overlapping it reads as foreign-provider egress (upstream
+           # commit 30e23fec066, which this branch lost in a merge).
+           "model_catalog": {"enabled": False},
            **(extra_cfg or {})}
     (home / ".hermes" / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     select_test_dependencies(home / ".hermes", REPO_ROOT)
