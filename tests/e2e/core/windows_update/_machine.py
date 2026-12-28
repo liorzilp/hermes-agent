@@ -74,7 +74,10 @@ OPT_IN_ENV = "HERMES_E2E_WINDOWS_INSTALL"
 INSTALL_TIMEOUT = 3600.0
 UPDATE_TIMEOUT = 1200.0
 CMD_TIMEOUT = 300.0
-GATEWAY_READY_TIMEOUT = 240.0
+# One gateway boot on the same runner: run 52290271528 job 161733360977 machine pd-b174 was
+# spawned at 13:53:13Z, still 'starting' at the 240.0 s cap (plugin discovery: 62 plugins), and
+# reported 'running' at 13:57:25Z, 253 s after spawn. 600 s is 2.4x that boot.
+GATEWAY_READY_TIMEOUT = 600.0
 CANONICAL_URLS = (
     "https://github.com/NousResearch/hermes-agent.git",
     "https://github.com/NousResearch/hermes-agent",
