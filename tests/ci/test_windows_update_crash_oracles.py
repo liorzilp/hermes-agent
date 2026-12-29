@@ -348,3 +348,34 @@ def test_a_machine_the_harness_cannot_restore_fails_the_next_cell_naming_the_cul
     with pytest.raises(RuntimeError, match=r"not run: b left the shared machine unsound \(the checkout is not its "
                                            r"target t.*index file corrupt"):
         j["c"]
+
+
+# Review t_94bc5266 (gateway-phase lock, run 52290271528 job 161733360977): two machines that arrived
+# with wave 1 lost every lock release to later arrivals and timed out at 1800 s, so the wait is a
+# queue in arrival order now - the lowest live ticket tries the lock, a dead waiter's ticket never
+# blocks the queue.
+def _gateway_ticket(lock_dir, ns: int, pid: int):
+    ticket = lock_dir / f"gateway-phase.wait.{ns:020d}.{pid}"
+    ticket.touch()
+    return ticket
+
+
+def test_gateway_phase_serves_waiters_in_arrival_order(tmp_path):
+    from tests.e2e.core.windows_update import _machine
+
+    first, second = _gateway_ticket(tmp_path, 1_000, os.getpid()), _gateway_ticket(tmp_path, 2_000, os.getpid())
+    assert _machine._gateway_waiter_next(tmp_path, first)
+    assert not _machine._gateway_waiter_next(tmp_path, second)
+    first.unlink()
+    assert _machine._gateway_waiter_next(tmp_path, second)
+
+
+def test_gateway_phase_drops_a_dead_waiters_ticket(tmp_path):
+    from tests.e2e.core.windows_update import _machine
+
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait(timeout=60)
+    stale = _gateway_ticket(tmp_path, 500, dead.pid)  # arrived first, then its worker was killed
+    mine = _gateway_ticket(tmp_path, 1_000, os.getpid())
+    assert _machine._gateway_waiter_next(tmp_path, mine)
+    assert not stale.exists()

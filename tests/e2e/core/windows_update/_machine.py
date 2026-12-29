@@ -23,10 +23,12 @@ exactly like the real installer.
 Each machine is a fake user profile: ``USERPROFILE``/``HOME``/``LOCALAPPDATA``/``APPDATA``
 point inside it and ``HERMES_HOME`` is NOT set, so the installer and every ``hermes``
 command resolve the default ``%LOCALAPPDATA%\\hermes`` the way a real user's do. CI
-puts the profiles in ``C:\\Users`` itself (``HERMES_E2E_PROFILES_ROOT``): the checkout
-carries 159-character paths, so a profile any deeper than a real one would hit MAX_PATH
-where no user does. The installer also prepends its bin dir to the user PATH in HKCU;
-the machine restores that value on teardown.
+puts the profiles in ``D:\\Users`` itself (``HERMES_E2E_PROFILES_ROOT``): the same depth
+as ``C:\\Users`` (the checkout's longest path is 154 characters, so still no deeper than a
+user's profile and inside MAX_PATH), on the runner's large temp drive - windows-2025's C:
+has ~30 GB free and seven machine profiles alive at once filled it (run 52290271528,
+Errno 28). The installer also prepends its bin dir to the user PATH in HKCU; the machine
+restores that value on teardown.
 
 Machines run in parallel. Updates and gateway lifetimes take a job-wide lock
 (``gateway_phase``) so each journey's gateway hand-off is deterministic; installs, turns and
@@ -73,8 +75,25 @@ OPT_IN_ENV = "HERMES_E2E_WINDOWS_INSTALL"
 # install step. An hour is the trial bound for one install on that runner.
 INSTALL_TIMEOUT = 3600.0
 UPDATE_TIMEOUT = 1200.0
-CMD_TIMEOUT = 300.0
-GATEWAY_READY_TIMEOUT = 240.0
+# A `hermes` launch that finishes an interrupted source update does the update's own sync (tree
+# move, dependency sync, launcher refresh). On the 4-vCPU runner that ran past 300 s: run
+# 52290271528 job 161733360977 machine crash-d756, tree-moved-next-launch was killed at 300.0 s
+# still printing progress at 250.5 s ("Configuration is up to date"); its sibling next-launch
+# took 244.1 s and the same cell's follow-up `hermes update` 400.1 s (UPDATE_TIMEOUT 1200 s).
+# 900 s is 3x the old cap and 2.2x the longest command-class step measured on that runner.
+CMD_TIMEOUT = 900.0
+# One gateway boot on the same runner: run 52290271528 job 161733360977 machine pd-b174 was
+# spawned at 13:53:13Z, still 'starting' at the 240.0 s cap (plugin discovery: 62 plugins), and
+# reported 'running' at 13:57:25Z, 253 s after spawn. 600 s is 2.4x that boot.
+GATEWAY_READY_TIMEOUT = 600.0
+# Wait for the job-wide gateway-phase lock (Machine.gateway_phase). On the 4-vCPU runner the
+# lock is held across every journey's update and gateway lifetime: run 52290271528 job
+# 161733360977 served waits of 0-1228.1 s (host-1cce), and damaged_checkout and
+# gateway_across_update, waiting since 13:13:33Z, gave up at the old 1800 s cap. 3600 s is 2x
+# that cap and keeps a sequential two-install file (1932 s install + 3600 s wait + its journey
+# and teardown) inside HERMES_TEST_FILE_TIMEOUT (10800 s).
+GATEWAY_PHASE_WAIT = 3600.0
+GATEWAY_WAIT_GLOB = "gateway-phase.wait.*"
 CANONICAL_URLS = (
     "https://github.com/NousResearch/hermes-agent.git",
     "https://github.com/NousResearch/hermes-agent",
@@ -139,6 +158,36 @@ def _restore_hkcu_path(saved: tuple[str, int] | None) -> None:
                 pass
         else:
             winreg.SetValueEx(key, "Path", 0, saved[1], saved[0])
+
+
+def _gateway_ticket_pid(ticket: Path) -> int | None:
+    """The pid named at the end of a gateway-phase ticket file's name."""
+    try:
+        return int(ticket.name.rsplit(".", 1)[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def _gateway_waiter_next(lock_dir: Path, ticket: Path) -> bool:
+    """True when ``ticket`` is the first live gateway-phase arrival ticket in ``lock_dir``.
+
+    Tickets are named by arrival time (``time.time_ns()``, then the pid), so waiters are served
+    in arrival order. A ticket whose process has exited (a killed pytest worker) is removed, so a
+    dead waiter cannot block the ones behind it."""
+    import psutil
+
+    mine = ticket.name
+    others = []
+    for other in lock_dir.glob(GATEWAY_WAIT_GLOB):
+        if other.name == mine:
+            continue
+        pid = _gateway_ticket_pid(other)
+        if pid is not None and pid != os.getpid() and not psutil.pid_exists(pid):
+            with contextlib.suppress(OSError):
+                other.unlink()
+            continue
+        others.append(other.name)
+    return all(mine < name for name in others)
 
 
 @dataclass
@@ -432,7 +481,13 @@ class Machine:
     @contextlib.contextmanager
     def gateway_phase(self):
         """Job-wide mutex for updates and gateway lifetimes (reentrant within a machine), so no
-        journey's gateway hand-off races another machine's update."""
+        journey's gateway hand-off races another machine's update.
+
+        Waiters queue in arrival order: each writes a ticket named by its arrival time, and only
+        the first live ticket tries the lock. A bare msvcrt poll is a race - on run 52290271528
+        job 161733360977, damaged_checkout and gateway_across_update waited from 13:13:33Z and
+        lost every release to machines that arrived later (interpreter 13:13:38Z,
+        fresh_install_update 13:14:00Z) until the 1800 s cap ended them."""
         if self._lock_depth:
             self._lock_depth += 1
             try:
@@ -445,24 +500,33 @@ class Machine:
         lock_dir = Path(os.environ.get("HERMES_E2E_MACHINE_ROOT") or tempfile.gettempdir())
         lock_dir.mkdir(parents=True, exist_ok=True)
         waited = time.monotonic()
-        with (lock_dir / "gateway-phase.lock").open("a+b") as fh:
-            while True:
+        ticket = lock_dir / f"gateway-phase.wait.{time.time_ns():020d}.{os.getpid()}"
+        ticket.touch()
+        try:
+            with (lock_dir / "gateway-phase.lock").open("a+b") as fh:
+                while True:
+                    if _gateway_waiter_next(lock_dir, ticket):
+                        try:
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            pass
+                    if time.monotonic() - waited > GATEWAY_PHASE_WAIT:
+                        raise RuntimeError(
+                            f"harness: gateway-phase lock not acquired within {GATEWAY_PHASE_WAIT:.0f} s"
+                        ) from None
+                    time.sleep(0.25)
+                self.timings.append(("(waited for gateway phase)", round(time.monotonic() - waited, 1)))
+                self._lock_depth = 1
                 try:
+                    yield
+                finally:
+                    self._lock_depth = 0
                     fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if time.monotonic() - waited > 1800:
-                        raise RuntimeError("harness: gateway-phase lock not acquired within 30 min") from None
-                    time.sleep(0.5)
-            self.timings.append(("(waited for gateway phase)", round(time.monotonic() - waited, 1)))
-            self._lock_depth = 1
-            try:
-                yield
-            finally:
-                self._lock_depth = 0
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            ticket.unlink(missing_ok=True)
 
     def installed_head(self) -> str:
         try:
@@ -626,7 +690,7 @@ def new_machine(tmp_root: Path, base_url: str, *, label: str, person: str = "",
                 system_git: bool = False, base_ref: str = "") -> Machine:
     """A staged machine. Its work dir (serve.git, transcripts) lives under
     ``HERMES_E2E_MACHINE_ROOT`` (else ``tmp_root``); its user profile under
-    ``HERMES_E2E_PROFILES_ROOT`` (CI: ``C:\\Users``), named ``[<person> ]hermes-e2e-<id>``."""
+    ``HERMES_E2E_PROFILES_ROOT`` (CI: ``D:\\Users``), named ``[<person> ]hermes-e2e-<id>``."""
     sfx = uuid.uuid4().hex[:4]
     base = Path(os.environ.get("HERMES_E2E_MACHINE_ROOT") or tmp_root)
     profiles = os.environ.get("HERMES_E2E_PROFILES_ROOT")
