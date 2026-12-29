@@ -153,22 +153,15 @@ describe('normalizeChoices', () => {
     expect(normalizeChoices(['a', 'b\nc', 'd'])).toEqual(['a', 'b\nc', 'd'])
   })
 
-  it('keeps long strings and only drops them past the abuse cap', () => {
+  it('keeps long strings whole: the clarify tool owns the length cap at the source', () => {
     const long = 'x'.repeat(1500)
-    const atCap = 'y'.repeat(8000)
     const over = 'z'.repeat(8001)
-    expect(normalizeChoices(['a', long, atCap, over])).toEqual(['a', long, atCap])
+    expect(normalizeChoices(['a', long, over])).toEqual(['a', long, over])
   })
 
-  it('measures the cap in code points, as the clarify tool does, so emoji options are kept', () => {
-    const emojiAtCap = '😀'.repeat(8000)
-    const emojiOver = '😀'.repeat(8001)
-    expect(normalizeChoices([emojiAtCap, emojiOver])).toEqual([emojiAtCap])
-  })
-
-  it('measures the cap on the bare text, discounting the (Recommended) label', () => {
-    const atCap = 'x'.repeat(8000) + ' (Recommended)'
-    expect(normalizeChoices([atCap])).toEqual([atCap])
+  it('keeps long emoji options whole', () => {
+    const emoji = '😀'.repeat(8001)
+    expect(normalizeChoices([emoji])).toEqual([emoji])
   })
 })
 

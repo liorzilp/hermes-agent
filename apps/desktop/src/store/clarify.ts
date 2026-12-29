@@ -50,22 +50,19 @@ export const MAX_CHOICE_CHARS = 8000
 /**
  * Validate and normalize a choices array.
  *
- * Keeps non-blank strings (newlines allowed) whose bare text is within
- * MAX_CHOICE_CHARS code points — the unit the clarify tool counts at the source
- * (JS .length counts UTF-16 units and would drop valid emoji options); drops
- * everything else and returns an empty array when
- * nothing usable survives — the caller then falls back to a free-text
- * answer instead of dead buttons.
+ * Keeps non-blank strings (newlines allowed) and drops everything else, returning an
+ * empty array when nothing usable survives — the caller then falls back to a free-text
+ * answer instead of dead buttons. Length is the clarify tool's own job at the source
+ * (``tools/clarify_tool.py::MAX_CHOICE_CHARS``): a client-side cap measured a different
+ * unit than the tool and could drop a valid option, or bring one back after the gateway
+ * shortened it.
  */
 export function normalizeChoices(choices: unknown): string[] {
   if (!Array.isArray(choices)) {
     return []
   }
 
-  return choices.filter(
-    (c): c is string =>
-      typeof c === 'string' && c.trim().length > 0 && [...bareChoice(c)].length <= MAX_CHOICE_CHARS
-  )
+  return choices.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
 }
 
 /**

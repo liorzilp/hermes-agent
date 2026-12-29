@@ -96,10 +96,10 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     """Result JSON from a callback reply ``{"answers": {qid: raw | None}, "outcome", "notice"?}``:
     every response carries ``status`` and ``user_response`` (null unless answered); ``outcome``
     says how the wait ended and ``notice`` (surface-supplied) says why. A picked display-copy
-    choice (from ``shown``) maps back to the raw choice by position. ``choices_shown`` is the
-    display copy the card showed (prose copy with the recommendation label) so settled
-    surfaces can list the options as they were offered without echoing secrets or control
-    bytes the model never saw."""
+    choice (from ``shown``) maps back to the raw choice by position. Each response's
+    ``choices_offered`` is the display copy the card showed (prose copy: masked secrets,
+    escaped control bytes, the first option of two or more labelled), echoed once, and
+    ``choices_display`` marks that meaning for surfaces reading a stored result."""
     answers = reply.get("answers") or {}
     responses = []
     for entry, seen in zip(normalized, shown or normalized):
@@ -107,10 +107,9 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
         back = dict(zip(seen["choices_offered"] or [], entry["choices_offered"] or []))
         if back and value:
             value = [back.get(v, v) for v in value] if isinstance(value, list) else back.get(value, value)
-        responses.append({"question": entry["question"], "choices_offered": entry["choices_offered"],
-                          "choices_shown": seen["choices"],
+        responses.append({"question": entry["question"], "choices_offered": seen.get("choices"),
                           "status": status, "user_response": value})
-    result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
+    result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"], "choices_display": True}
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])
     return json.dumps(result, ensure_ascii=False)

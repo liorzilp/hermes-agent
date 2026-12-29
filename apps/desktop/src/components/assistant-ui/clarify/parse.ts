@@ -51,13 +51,13 @@ export interface ClarifyResponse {
 }
 
 /**
- * The card's display copy travels in `choices_shown` (prose copy: masked secrets,
- * escaped control bytes, the recommended option labelled). A result stored
- * without it lists no options rather than echo raw text the live card hid.
- * Only the first offered option is the recommendation (`mark_recommended`, first
- * of two or more): canonicalize its label however the model spelled it so
- * `ChoiceLabel` emphasizes it, leave every other option's text as shown, and add
- * no emphasis when the filtered-out first option was the recommended one.
+ * The result's `choices_offered` is the display copy the card showed (masked
+ * secrets, escaped control bytes, the first option of two or more labelled), and
+ * the top-level `choices_display` flag marks that meaning. A result stored
+ * without the flag lists no options rather than echo raw text the live card hid.
+ * Only the first offered option is the recommendation: canonicalize its label
+ * however the model spelled it so `ChoiceLabel` emphasizes it; every other
+ * option keeps its shown text.
  */
 function canonicalLabel(choice: string): string {
   const trimmed = choice.trimEnd()
@@ -73,17 +73,15 @@ function canonicalLabel(choice: string): string {
  * A gateway batch card stops at the first unanswered question, so rows after it
  * were never presented; their display copy still describes what was offered.
  */
-function shownChoices(item: Record<string, unknown>): string[] {
-  if (!Array.isArray(item.choices_shown)) {
+function shownChoices(item: Record<string, unknown>, display: boolean): string[] {
+  if (!display || !Array.isArray(item.choices_offered)) {
     return []
   }
 
-  const offered = item.choices_shown.filter(
-    (choice): choice is string => typeof choice === 'string' && choice.trim().length > 0
-  )
-
+  const raw = item.choices_offered
+  const offered = raw.filter((choice): choice is string => typeof choice === 'string' && choice.trim().length > 0)
   const kept = normalizeChoices(offered)
-  const recommended = offered.length >= 2 && typeof item.choices_shown[0] === 'string' && kept[0] === item.choices_shown[0]
+  const recommended = offered.length >= 2 && typeof raw[0] === 'string' && kept[0] === raw[0]
 
   return kept.map((choice, index) => (recommended && index === 0 ? canonicalLabel(choice) : choice))
 }
@@ -101,6 +99,7 @@ export function readClarifyResult(result: unknown): {
   }
 
   const outcome = typeof row.outcome === 'string' ? row.outcome : undefined
+  const display = row.choices_display === true
 
   const responses = row.responses.map((entry): ClarifyResponse => {
     const item = parseMaybeObject(entry)
@@ -108,7 +107,7 @@ export function readClarifyResult(result: unknown): {
 
     return {
       answer: Array.isArray(answer) ? answer.map(String) : typeof answer === 'string' ? answer : undefined,
-      choices: shownChoices(item),
+      choices: shownChoices(item, display),
       question: stringField(item, 'question'),
       unanswered: item.status === 'unanswered'
     }

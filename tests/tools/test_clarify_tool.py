@@ -152,16 +152,16 @@ class TestClarifyRecommendedLabel:
         result = _ask(cb, [{"question": "Pick", "choices": ["Rebase", "Merge"]}])
         response = result["responses"][0]
         assert response["user_response"] == "Rebase"
-        assert response["choices_offered"] == ["Rebase", "Merge"]
+        assert response["choices_offered"] == ["Rebase (Recommended)", "Merge"]
 
-    def test_result_echoes_the_display_copy_the_card_showed(self):
-        """``choices_shown`` keeps what the card rendered: masked secrets, labelled first."""
+    def test_result_carries_the_display_copy_the_card_showed(self):
+        """``choices_offered`` is the display copy: masked secrets, labelled first."""
         result = _ask(lambda questions: _reply({}, outcome="timed_out"), [
             {"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]},
         ])
+        assert result["choices_display"] is True
         response = result["responses"][0]
-        assert response["choices_offered"] == ["password: hunter2hunter2", "Keep it"]
-        assert response["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
+        assert response["choices_offered"] == ["password: *** (Recommended)", "Keep it"]
 
     def test_multi_select_answers_strip_the_label(self):
         def cb(questions):

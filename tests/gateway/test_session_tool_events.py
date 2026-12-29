@@ -1,6 +1,6 @@
-"""Viewer tool-event budget: a clarify result over the 64 KiB event cap keeps its
-structure — dropping the duplicate raw ``choices_offered`` echo first and shortening
-only the longest display options — instead of losing every field to the wrapper."""
+"""Viewer tool-event budget and clarify result size: the clarify result carries one copy of
+its options (the display copy the card showed), and an oversized clarify event trims only
+the longest display options instead of losing every field to the generic wrapper."""
 import json
 
 from gateway.session_tool_events import MAX_TOOL_EVENT_CHARS, _shrink_text, bounded_result
@@ -29,40 +29,37 @@ def test_shrink_keeps_a_trailing_recommendation_label_in_any_spelling():
     assert _shrink_text("Ship(recommended)").endswith("(recommended)")
 
 
-def _large_clarify_result():
+def _clarify(questions, callback):
     from tools.clarify_tool import clarify_tool
-    questions = [
-        {"question": "Q1?", "choices": ["a" * 6000, "b" * 6000, "c" * 6000]},
-        {"question": "Q2?", "choices": ["d" * 6000, "e" * 6000, "f" * 6000]},
-    ]
-    return clarify_tool(questions, callback=lambda qs: {"answers": {"q0": "a"}, "outcome": "timed_out"})
+    return clarify_tool(questions, callback=callback)
 
 
-def _maximal_batch(answer, outcome):
-    from tools.clarify_tool import clarify_tool
+def _maximal_batch(answer, outcome=None):
     batch = [{"question": f"Q{i}?", "choices": ["x" * 8000, "y" * 8000, "z" * 8000, "w" * 8000]} for i in range(5)]
-    return clarify_tool(batch, callback=lambda qs: {"answers": {"q0": answer} if answer else {}, "outcome": outcome})
+    return _clarify(batch, lambda qs: {"answers": {"q0": answer} if answer else {}, "outcome": outcome}
+                    if outcome else {"answers": {"q0": answer}, "outcome": "submitted"})
 
 
-def test_oversized_clarify_result_drops_the_raw_echo_and_keeps_options_whole():
-    result = _large_clarify_result()
-    assert len(result) > MAX_TOOL_EVENT_CHARS
-    bounded = bounded_result(result, False, tool_name="clarify")
-    assert len(bounded) <= MAX_TOOL_EVENT_CHARS
+def test_result_carries_the_display_copy_once():
+    result = json.loads(_clarify([{"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]}],
+                                 lambda qs: {"answers": {}, "outcome": "timed_out"}))
+    assert result["choices_display"] is True
+    row = result["responses"][0]
+    assert "choices_shown" not in row
+    assert row["choices_offered"] == ["password: *** (Recommended)", "Keep it"]
 
-    event = json.loads(bounded)
-    assert "truncated" not in event and event["outcome"] == "timed_out"
-    responses = event["responses"]
-    assert [row["status"] for row in responses] == ["answered", "unanswered"]
-    assert responses[0]["user_response"] == "a"
-    assert all("choices_offered" not in row for row in responses)
-    shown = responses[1]["choices_shown"]
-    assert len(shown) == 3 and shown[0].endswith(" (Recommended)") and "…" not in shown[0]
+
+def test_big_submitted_batch_stays_under_the_persistence_threshold():
+    from tools.tool_result_storage import maybe_persist_tool_result
+    batch = [{"question": f"Q{i}?", "choices": ["x" * 7000, "y" * 7000, "z" * 7000, "w" * 7000]} for i in range(2)]
+    result = _clarify(batch, lambda qs: {"answers": {"q0": "x" * 7000}, "outcome": "submitted"})
+    assert len(result) < 100_000
+    assert maybe_persist_tool_result(content=result, tool_name="clarify", tool_use_id="call-1") == result
 
 
 def test_big_submitted_batch_keeps_the_answer_whole_and_shortens_options_only():
     answer = "a" * 7800
-    result = _maximal_batch(answer, "submitted")
+    result = _maximal_batch(answer)
     assert len(result) > MAX_TOOL_EVENT_CHARS
     bounded = bounded_result(result, False, tool_name="clarify")
     assert len(bounded) <= MAX_TOOL_EVENT_CHARS
@@ -70,8 +67,19 @@ def test_big_submitted_batch_keeps_the_answer_whole_and_shortens_options_only():
     event = json.loads(bounded)
     assert event["truncated"] is True
     assert event["responses"][0]["user_response"] == answer
-    assert event["responses"][0]["choices_shown"][0].endswith(" (Recommended)")
-    assert any("…" in choice for row in event["responses"] for choice in row["choices_shown"])
+    assert event["responses"][0]["choices_offered"][0].endswith(" (Recommended)")
+    assert any("…" in choice for row in event["responses"] for choice in row["choices_offered"])
+
+
+def test_emoji_answer_is_kept_whole_when_the_event_is_trimmed():
+    emoji = "😀" * 6000
+    batch = [{"question": f"Q{i}?", "choices": ["x" * 3000, "y" * 3000, "z" * 3000, "w" * 3000]} for i in range(5)]
+    result = _clarify(batch, lambda qs: {"answers": {"q0": emoji}, "outcome": "submitted"})
+    assert len(result) > MAX_TOOL_EVENT_CHARS
+    bounded = bounded_result(result, False, tool_name="clarify")
+    assert len(bounded) <= MAX_TOOL_EVENT_CHARS
+    event = json.loads(bounded)
+    assert event["responses"][0]["user_response"] == emoji
 
 
 def test_cancelled_batch_keeps_responses_within_the_budget():
@@ -83,34 +91,19 @@ def test_cancelled_batch_keeps_responses_within_the_budget():
 
 def test_no_space_label_survives_shrinking_through_the_completion_path():
     from gateway.run_turn_progress import _tool_complete_payload
-    from tools.clarify_tool import clarify_tool
     choice = "x" * 7900 + "(recommended)"
     batch = [{"question": f"Q{i}?", "choices": [choice, "y" * 7000]} for i in range(5)]
-    result = clarify_tool(batch, callback=lambda qs: {"answers": {}, "outcome": "timed_out"})
+    result = _clarify(batch, lambda qs: {"answers": {}, "outcome": "timed_out"})
     payload = _tool_complete_payload("call-1", "clarify", {"questions": []}, result)
     event = json.loads(payload["result"])
     assert event["truncated"] is True
-    assert all(row["choices_shown"][0].endswith("(recommended)") for row in event["responses"])
-
-
-def test_display_options_are_left_whole_when_dropping_the_raw_echo_fits():
-    from tools.clarify_tool import clarify_tool
-    emoji = "😀" * 100
-    batch = [{"question": f"Q{i}?", "choices": [emoji, "b" * 5000, "c" * 5000, "d" * 5000]} for i in range(3)]
-    result = clarify_tool(batch, callback=lambda qs: {"answers": {}, "outcome": "timed_out"})
-    assert len(result) > MAX_TOOL_EVENT_CHARS
-    bounded = bounded_result(result, False, tool_name="clarify")
-    event = json.loads(bounded)
-    assert "truncated" not in event
-    assert all("choices_offered" not in row for row in event["responses"])
-    assert event["responses"][0]["choices_shown"][0] == emoji + " (Recommended)"
-    assert all(len(choice) <= 5002 for row in event["responses"] for choice in row["choices_shown"])
+    assert all(row["choices_offered"][0].endswith("(recommended)") for row in event["responses"])
 
 
 def test_clarify_tool_complete_event_keeps_responses():
     from gateway.run_turn_progress import _tool_complete_payload
-    payload = _tool_complete_payload("call-1", "clarify", {"questions": []}, _large_clarify_result())
+    payload = _tool_complete_payload("call-1", "clarify", {"questions": []}, _maximal_batch("a"))
     assert len(payload["result"]) <= MAX_TOOL_EVENT_CHARS
     event = json.loads(payload["result"])
     assert event["responses"][1]["status"] == "unanswered"
-    assert event["responses"][1]["choices_shown"][0].endswith(" (Recommended)")
+    assert event["responses"][1]["choices_offered"][0].endswith(" (Recommended)")
