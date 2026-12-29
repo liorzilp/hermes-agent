@@ -78,9 +78,10 @@ UPDATE_TIMEOUT = 1200.0
 # A `hermes` launch that finishes an interrupted source update does the update's own sync (tree
 # move, dependency sync, launcher refresh). On the 4-vCPU runner that ran past 300 s: run
 # 52290271528 job 161733360977 machine crash-d756, tree-moved-next-launch was killed at 300.0 s
-# still printing progress at 250.5 s ("Configuration is up to date"); its sibling next-launch
-# took 244.1 s and the same cell's follow-up `hermes update` 400.1 s (UPDATE_TIMEOUT 1200 s).
-# 900 s is 3x the old cap and 2.2x the longest command-class step measured on that runner.
+# still printing progress at 250.5 s ("Configuration is up to date"); on the same machine the
+# mid_fetch cell's follow-up `hermes update` (mid-fetch-follow-up-update) took 400.1 s
+# (UPDATE_TIMEOUT 1200 s) and handoff-next-launch 244.1 s. 900 s is 3x the old cap and 2.2x the
+# longest command-class step measured on that runner.
 CMD_TIMEOUT = 900.0
 # One gateway boot on the same runner: run 52290271528 job 161733360977 machine pd-b174 was
 # spawned at 13:53:13Z, still 'starting' at the 240.0 s cap (plugin discovery: 62 plugins), and
