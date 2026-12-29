@@ -1305,7 +1305,7 @@ describe('ClarifyTool batch card', () => {
     expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
 
-  it('adds no shortened notice when no options are listed', () => {
+  it('shows the shortened notice even when no options are listed', () => {
     const renderSettled = (outcome: string, status: string, user_response: null | string) =>
       renderClarify(
         <ClarifyTool
@@ -1331,16 +1331,16 @@ describe('ClarifyTool batch card', () => {
         />
       )
     renderSettled('submitted', 'answered', 'Close it')
-    expect(document.querySelector('[data-clarify-truncated]')).toBeNull()
+    expect(document.querySelector('[data-clarify-truncated]')).not.toBeNull()
     cleanup()
 
     renderSettled('cancelled', 'unanswered', null)
-    expect(document.querySelector('[data-clarify-truncated]')).toBeNull()
+    expect(document.querySelector('[data-clarify-truncated]')).not.toBeNull()
   })
 
   it('says the options were shortened when the gateway cut the result', () => {
     renderUnanswered('timed_out', ['Close it… (Recommended)', 'Keep it…'], undefined, { truncated: true })
-    expect(screen.getByText('Options shortened — the full text is in the session history.')).toBeTruthy()
+    expect(screen.getByText('Text shortened — the full text is in the session history.')).toBeTruthy()
     cleanup()
 
     renderUnanswered('timed_out', ['Close it', 'Keep it'])

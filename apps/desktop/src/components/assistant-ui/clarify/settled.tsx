@@ -81,7 +81,7 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
           </div>
         )
       })}
-      {truncated && showsOptions ? (
+      {truncated ? (
         <p className="text-(--ui-text-tertiary)" data-clarify-truncated="">
           {copy.shortened}
         </p>
