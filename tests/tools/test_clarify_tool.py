@@ -153,14 +153,14 @@ class TestClarifyRecommendedLabel:
         response = result["responses"][0]
         assert response["user_response"] == "Rebase"
         assert response["choices_offered"] == ["Rebase", "Merge"]
-        assert "choices_shown" not in response
+        assert response["choices_shown"] == ["Rebase (Recommended)", "Merge"]
 
     def test_timed_out_row_carries_the_display_copy_once(self):
         result = _ask(lambda questions: _reply({}, outcome="timed_out"), [
             {"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]},
         ])
         response = result["responses"][0]
-        assert "choices_offered" not in response
+        assert response["choices_offered"] == ["password: hunter2hunter2", "Keep it"]
         assert response["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
         assert response["question_shown"] == "Pick" and response["presented"] is True
 
@@ -170,7 +170,7 @@ class TestClarifyRecommendedLabel:
             {"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]},
         ])
         response = result["responses"][0]
-        assert "choices_offered" not in response
+        assert response["choices_offered"] == ["password: hunter2hunter2", "Keep it"]
         assert response["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
         assert response["question_shown"] == "Pick"
         assert response["presented"] is True

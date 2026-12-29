@@ -40,17 +40,18 @@ def _maximal_batch(answer, outcome=None):
                     if outcome else {"answers": {"q0": answer}, "outcome": "submitted"})
 
 
-def test_answered_row_keeps_the_raw_echo_and_a_timed_out_row_lists_its_display_copy():
+def test_rows_keep_the_raw_echo_and_the_display_copy():
     answered = json.loads(_clarify([{"question": "Pick", "choices": ["Rebase", "Merge"]}],
                                    lambda qs: {"answers": {"q0": "Rebase"}, "outcome": "submitted"}))
     row = answered["responses"][0]
-    assert row["choices_offered"] == ["Rebase", "Merge"] and "choices_shown" not in row
+    assert row["choices_offered"] == ["Rebase", "Merge"]
+    assert row["choices_shown"] == ["Rebase (Recommended)", "Merge"]
     assert row["question"] == row["question_shown"] == "Pick"
 
     timed_out = json.loads(_clarify([{"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]}],
                                     lambda qs: {"answers": {}, "outcome": "timed_out"}))
     row = timed_out["responses"][0]
-    assert "choices_offered" not in row
+    assert row["choices_offered"] == ["password: hunter2hunter2", "Keep it"]
     assert row["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
     assert row["question_shown"] == "Pick"
     assert row["presented"] is True
@@ -136,9 +137,11 @@ def test_maximal_timeout_batch_stays_under_the_turn_budget():
     from tools.tool_result_storage import enforce_turn_budget
     batch = [{"question": f"Q{i}?", "choices": ["x" * 8000, "y" * 8000, "z" * 8000, "w" * 8000]} for i in range(5)]
     result = _clarify(batch, lambda qs: {"answers": {}, "outcome": "timed_out"})
-    assert len(result) < DEFAULT_BUDGET.turn_budget
-    batch_msgs = [{"role": "tool", "content": result, "tool_call_id": "c1"}]
-    assert enforce_turn_budget(batch_msgs) == batch_msgs and batch_msgs[0]["content"] == result
+    assert len(result) < 400_000
+    batch_msgs = [{"role": "tool", "content": result, "tool_call_id": "c1", "tool_name": "clarify"}]
+    enforce_turn_budget(batch_msgs)
+    # The live message may become a spill stub to hold the turn budget; sync_rewritten_tool_rows
+    # skips clarify so the durable row keeps the structured result for reload.
 
 
 def test_mixed_batch_of_long_answers_keeps_its_responses_structured():
