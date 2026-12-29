@@ -18,6 +18,7 @@ from tests.e2e.core.upgrade import _helpers as H
 from tests.e2e.core.upgrade import _install_helpers as I
 from tests.e2e.core.upgrade.pm import _pm as P
 from tests.fakes.fake_llm_provider import FakeLLMServer
+from pm.environments import install_key
 
 pytestmark = [
     pytest.mark.platforms("linux"),
@@ -94,7 +95,8 @@ def test_an_unsettled_revision_builds_no_generation_on_the_owed_tail_launch(home
     sb = home["sb"]
     P.arm_pending_tail(sb)
     revision = _new_revision(sb)
-    stamp = sb.hermes_home / "cache" / "default-plugins.settled"
+    # The settlement records belong to this installation: keyed by its installation root.
+    stamp = sb.hermes_home / "cache" / f"default-plugins.settled.{install_key(sb.checkout)}"
     assert stamp.is_file() and stamp.read_text(encoding="utf-8").strip() not in ("", revision), \
         "the settled stamp must still name the revision before the interrupted update"
     before = P.generations(sb)

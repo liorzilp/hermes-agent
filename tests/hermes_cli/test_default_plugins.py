@@ -115,7 +115,7 @@ def test_an_owed_boot_step_stays_owed_until_it_succeeds(tmp_path, monkeypatch):
     from hermes_cli import boot_bootstrap, post_update
     monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "a" * 40)
     # The stub step carries no provisioning state of its own: this cell is about the record alone.
-    monkeypatch.setattr(default_plugins, "provisioning_owed", lambda identity=None: False, raising=False)
+    monkeypatch.setattr(default_plugins, "provisioning_owed", lambda identity=None: False)
     script = iter([{"ok": True, "owed": True}, OSError("profiles dir unreadable"), {"ok": True}])
 
     def step():
@@ -289,6 +289,7 @@ def test_the_repair_tail_settles_an_unsettled_revision_before_the_boot_step_can_
 
     import hermes_cli.plugin_catalog
     import pm.environments
+    import pm.paths
     import pm.plugins_state
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)  # fetch allowed
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
@@ -299,6 +300,9 @@ def test_the_repair_tail_settles_an_unsettled_revision_before_the_boot_step_can_
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(pm.plugins_state, "dependency_homes", lambda: [home])
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    monkeypatch.setattr(pm.paths, "install_root", lambda: checkout)  # no host pending marker or state
     installs: list[str] = []
 
     def install_into(h, consent=None):
@@ -341,13 +345,19 @@ def test_the_repair_tail_settles_an_unsettled_revision_before_the_boot_step_can_
 
 def _repair_settlement_env(tmp_path, monkeypatch):
     """A fetch-allowed, unsettled home with a previous revision's settled stamp and the installer
-    recorded instead of run. Returns (children, installs, stamp, marker)."""
+    recorded instead of run. The installation root is a temp checkout, so the pending-completion
+    marker and the settlement records' key never read the host checkout. Returns (children,
+    installs, stamp, marker)."""
     import subprocess
 
     import hermes_cli.plugin_catalog
     import pm.environments
+    import pm.paths
     import pm.plugins_state
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)  # fetch allowed
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    monkeypatch.setattr(pm.paths, "install_root", lambda: checkout)
     entries = [_entry("accent-picker")]
     monkeypatch.setattr(default_plugins, "default_entries", lambda: list(entries))
     monkeypatch.setattr(hermes_cli.plugin_catalog, "fetch_live_catalog",
@@ -561,13 +571,10 @@ def test_a_launch_that_skips_the_owed_repair_still_spawns_no_installer(tmp_path,
     import os
     import shutil
 
-    import pm.paths
     from hermes_cli import venv_sync
     children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
-    checkout = tmp_path / "checkout"
-    checkout.mkdir()
-    monkeypatch.setattr(pm.paths, "install_root", lambda: checkout)
+    checkout = tmp_path / "checkout"  # the helper's installation root
     blockers = [path.with_name(f"{path.name}.{os.getpid()}.tmp") for path in (marker, stamp)]
     for blocker in blockers:
         blocker.mkdir()  # both writes fail; the cache dir itself stays writable
@@ -644,6 +651,119 @@ def test_a_failed_foreground_pass_rearms_the_boot_bootstrap_retry(tmp_path, monk
     assert installs == ["accent-picker"]
     assert stamp.read_text(encoding="utf-8").strip() == "rev-2" and not marker.exists()
     # Once the child has settled the revision the record settles too, and later starts skip.
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    assert boot() == "skipped"
+
+
+def test_another_installations_repair_settlement_does_not_rearm_this_installations_provisioning(
+        tmp_path, monkeypatch):
+    """Two installations sharing one dependency home each keep their own repair settlement: the
+    settlement records are keyed by installation root, like the boot record and the launcher's
+    pending-completion marker. A repairs and bootstraps its revision, B repairs and bootstraps its
+    own; B's settlement must neither delete nor overwrite A's, so A's next boot is still settled and
+    spawns no installer for a provisioning obligation that was never reopened for it."""
+    import pm.environments
+    import pm.paths
+    import pm.plugins_state
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, _stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
+    root_a = tmp_path / "installationA"
+    root_b = tmp_path / "installationB"
+    root_a.mkdir()
+    root_b.mkdir()
+    identities = {root_a: "A" * 40, root_b: "B" * 40}
+    current = {"root": root_a}
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: identities[Path(root)])
+    monkeypatch.setattr(default_plugins, "_identity", lambda: identities[current["root"]])
+    monkeypatch.setattr(pm.paths, "install_root", lambda: current["root"])
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+
+    def settlement(name):
+        return default_plugins._state(Path(pm.environments.dependency_home_root()), name)
+
+    def boot(root):
+        current["root"] = root
+        return boot_bootstrap.run_boot_bootstrap(root)["home"]
+
+    current["root"] = root_a
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert settlement("settled").read_text(encoding="utf-8").strip() == "A" * 40
+    assert boot(root_a) == {"install_default_plugins": {"ok": True}}
+    assert children == [] and installs == [], "a repair-settled revision spawned an installer"
+
+    current["root"] = root_b
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert settlement("settled").read_text(encoding="utf-8").strip() == "B" * 40
+    assert boot(root_b) == {"install_default_plugins": {"ok": True}}
+    assert children == [] and installs == [], "B's own repair-settled revision spawned an installer"
+
+    # B's settlement is B's alone: it neither deleted nor overwrote A's records.
+    current["root"] = root_a
+    assert settlement("settled").read_text(encoding="utf-8").strip() == "A" * 40, \
+        "another installation's repair settlement overwrote this installation's settled stamp"
+    assert settlement("repair-settled").read_text(encoding="utf-8").strip() == "A" * 40, \
+        "another installation's repair settlement overwrote this installation's repair-settled marker"
+    assert default_plugins.provisioning_owed("A" * 40) is False, \
+        "another installation's settlement reopened this installation's provisioning"
+    assert boot(root_a) == "skipped", "a foreign settlement re-armed provisioning on this installation"
+    assert children == [] and installs == [], "the boot step spawned an installer for a foreign settlement"
+
+
+def test_a_raising_foreground_pass_ends_the_repair_deferral_so_a_later_bootstrap_retries(
+        tmp_path, monkeypatch):
+    """A foreground pass that raises -- the real ``dependency_homes()`` refusing a profiles path that
+    is a regular file -- must not leave the completed repair stamp in place. The raising pass records
+    one failure backoff and invalidates this installation's settled stamp, so ``provisioning_owed()``
+    is True again and the boot bootstrap retries the step: inside the backoff it answers owed and
+    spawns nothing, after it expires it spawns one installer, and the child's success settles the
+    revision again."""
+    import hermes_cli.memory_provider_migration
+    import hermes_cli.plugin_catalog
+    import pm.environments
+    import pm.plugins_state
+    from hermes_cli import boot_bootstrap, post_update
+    real_dependency_homes = pm.plugins_state.dependency_homes
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    monkeypatch.setattr(pm.plugins_state, "dependency_homes", real_dependency_homes)
+    root = tmp_path / "install"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(root)["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    assert children == []
+
+    # The real dependency_homes() raises: the profiles path is a regular file.
+    data_root = pm.environments.dependency_home_root()
+    profiles = data_root / "profiles"
+    profiles.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ValueError, match="could not enumerate profiles"):
+        default_plugins.install_and_record(wait=1.0)
+    assert not stamp.exists(), "the raising foreground pass left the previous repair stamp in place"
+    assert not marker.exists()
+    assert (data_root / "cache" / "left-core-default-plugins.failed").read_text(encoding="utf-8") == "1", \
+        "the raising foreground pass did not record one failure backoff"
+    assert default_plugins.provisioning_owed("rev-2") is True, \
+        "the raising foreground pass left provisioning settled"
+
+    # The backoff holds the installer, but the owed step is retried instead of skipped.
+    profiles.unlink()
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": False, "owed": True}}
+    assert children == [] and installs == [], "the boot step spawned an installer inside the backoff"
+    monkeypatch.setattr(hermes_cli.memory_provider_migration, "_failed_recently",
+                        lambda *args, **kwargs: False)
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": True, "owed": True}}
+    assert len(children) == 1 and installs == [], "the boot step installed in the foreground"
+
+    assert default_plugins._run_child() == 0
+    assert installs == ["accent-picker"]
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-2" and not marker.exists()
     assert boot() == {"install_default_plugins": {"ok": True}}
     assert boot() == "skipped"
 

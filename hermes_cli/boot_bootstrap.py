@@ -254,7 +254,7 @@ def _owed_steps(known: dict, identity: str) -> list[str]:
     """Steps of this revision still owed: a config migration that stopped at a failing step, any
     step whose result says ``owed`` (default plugins a failed fetch left uninstalled), and the
     default-plugin step while its own provisioning state says the obligation is outstanding -- a
-    foreground pass that came back owed clears that state, while this record's earlier
+    foreground pass that came back owed or raised clears that state, while this record's earlier
     ``{"ok": True}`` would otherwise keep every later start from retrying the step."""
     results = known.get("results") or {}
     owed = [name for name, result in results.items() if isinstance(result, dict) and result.get("owed")]
@@ -266,7 +266,9 @@ def _owed_steps(known: dict, identity: str) -> list[str]:
 
 def _default_plugins_owed(identity: str) -> bool:
     """The default-plugin step's own settlement state for this revision
-    (:func:`hermes_cli.default_plugins.provisioning_owed`), not this record's cached verdict."""
+    (:func:`hermes_cli.default_plugins.provisioning_owed`), not this record's cached verdict. The
+    step and this check both resolve the settlement against the running installation root
+    (:func:`pm.paths.install_root`), the tree a boot bootstraps."""
     from hermes_cli import default_plugins
 
     return default_plugins.provisioning_owed(identity)
