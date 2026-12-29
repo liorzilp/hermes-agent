@@ -1199,6 +1199,11 @@ describe('ClarifyTool batch card', () => {
     renderUnanswered('timed_out', ['', 'Later (recommended)'])
     expect(offered()).toEqual(['A.Later (recommended)'])
     expect(document.querySelector('[data-clarify-offered] li')?.className).not.toContain('text-(--ui-text-primary)')
+    cleanup()
+
+    renderUnanswered('timed_out', ['', 'One', 'Two (recommended)'])
+    expect(offered()).toEqual(['A.One', 'B.Two (recommended)'])
+    expect(document.querySelector('[data-clarify-offered] li')?.className).not.toContain('text-(--ui-text-primary)')
   })
 
   it('adds no shortened notice when no options are listed', () => {

@@ -29,8 +29,7 @@ export interface ClarifyRequest {
 /**
  * The backend labels the agent's recommended option by appending this to the
  * first choice (`tools/clarify_tool.py::mark_recommended`). The renderer never
- * writes it — it only styles it, and discounts it when measuring a choice so a
- * long option isn't dropped for length the label added.
+ * writes it — it only styles it, and `bareChoice` discounts it when matching.
  */
 export const RECOMMENDED_LABEL = '(Recommended)'
 
@@ -38,12 +37,11 @@ export const bareChoice = (choice: string): string =>
   choice.endsWith(RECOMMENDED_LABEL) ? choice.slice(0, -RECOMMENDED_LABEL.length).trim() : choice
 
 /**
- * Per-choice display cap. The clarify tool enforces the same limit at the
- * source (`tools/clarify_tool.py::MAX_CHOICE_CHARS`) and declares it in the
- * schema, so an over-limit choice is rejected before any surface renders;
- * this filter is the last line of defence against a stale/other producer.
- * Not a one-line label limit — long option text wraps (`wrap-anywhere`),
- * newlines are kept so option reasons can read as multiple lines.
+ * Per-choice display cap the clarify tool enforces at the source
+ * (`tools/clarify_tool.py::MAX_CHOICE_CHARS`) and declares in the schema, so an
+ * over-limit choice is rejected before any surface renders. Kept for reference
+ * only: the renderer no longer drops on length (a client-side measure counted a
+ * different unit than the tool and could hide or resurrect an option).
  */
 export const MAX_CHOICE_CHARS = 8000
 
