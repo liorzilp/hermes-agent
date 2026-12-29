@@ -23,6 +23,13 @@ def _shrink_text(value):
     return shrunk
 
 
+def _shrinkable(option):
+    """True while an option still has text beyond its recommendation label to halve."""
+    label = _RECOMMENDED.lower()
+    body = option[:-len(label)].rstrip() if option.lower().endswith(label) else option
+    return len(body.strip("… ")) > 1
+
+
 def _clarify_event(text, limit):
     """Clarify result for a viewer event. The card reads the display copy, so the raw echoes
     (``choices_offered``, ``question`` when a display copy exists) are dropped first; if it
@@ -48,18 +55,21 @@ def _clarify_event(text, limit):
         encoded = json.dumps(data, ensure_ascii=False, default=str)
         if len(encoded) <= limit:
             return encoded
-        slots = [(row["choices_shown"], index, value)
-                 for row in rows if isinstance(row.get("choices_shown"), list)
-                 for index, value in enumerate(row["choices_shown"]) if isinstance(value, str)]
+        options = [(row["choices_shown"], index, value)
+                   for row in rows if isinstance(row.get("choices_shown"), list)
+                   for index, value in enumerate(row["choices_shown"]) if isinstance(value, str)]
+        answers = [(row, "user_response", answer)
+                   for row in rows if isinstance((answer := row.get("user_response")), str) and len(answer) > 1]
+        slots = [slot for slot in options if _shrinkable(slot[2])] or answers
         if not slots:
             return None
-        options, index, value = max(slots, key=lambda slot: len(slot[2]))
+        holder, key, value = max(slots, key=lambda slot: len(slot[2]))
         if len(value) <= 1:
             return None
         shrunk = _shrink_text(value)
         if shrunk == value:
             return None
-        options[index] = shrunk
+        holder[key] = shrunk
 
 
 def bounded_args(args):

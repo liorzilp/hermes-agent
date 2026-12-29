@@ -110,10 +110,17 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
         back = dict(zip(seen["choices_offered"] or [], entry["choices_offered"] or []))
         if back and value:
             value = [back.get(v, v) for v in value] if isinstance(value, list) else back.get(value, value)
-        responses.append({"question": entry["question"], "question_shown": seen.get("question"),
-                          "choices_offered": entry["choices_offered"], "choices_shown": seen.get("choices"),
-                          "presented": presented is None or entry["qid"] in presented,
-                          "status": status, "user_response": value})
+        # One copy of the choices per row keeps a maximal five-question result inside the
+        # turn's aggregate budget: an answered/skipped row carries the raw echo, an
+        # unanswered row (the only row whose card lists options) the display copy.
+        row = {"question": entry["question"], "question_shown": seen.get("question"),
+               "presented": presented is None or entry["qid"] in presented,
+               "status": status, "user_response": value}
+        if status == "unanswered":
+            row["choices_shown"] = seen.get("choices")
+        else:
+            row["choices_offered"] = entry["choices_offered"]
+        responses.append(row)
     result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])

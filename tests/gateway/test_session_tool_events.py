@@ -40,13 +40,19 @@ def _maximal_batch(answer, outcome=None):
                     if outcome else {"answers": {"q0": answer}, "outcome": "submitted"})
 
 
-def test_result_keeps_the_raw_echo_and_adds_the_display_copy():
-    result = json.loads(_clarify([{"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]}],
-                                 lambda qs: {"answers": {}, "outcome": "timed_out"}))
-    row = result["responses"][0]
-    assert row["choices_offered"] == ["password: hunter2hunter2", "Keep it"]
-    assert row["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
+def test_answered_row_keeps_the_raw_echo_and_a_timed_out_row_lists_its_display_copy():
+    answered = json.loads(_clarify([{"question": "Pick", "choices": ["Rebase", "Merge"]}],
+                                   lambda qs: {"answers": {"q0": "Rebase"}, "outcome": "submitted"}))
+    row = answered["responses"][0]
+    assert row["choices_offered"] == ["Rebase", "Merge"] and "choices_shown" not in row
     assert row["question"] == row["question_shown"] == "Pick"
+
+    timed_out = json.loads(_clarify([{"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]}],
+                                    lambda qs: {"answers": {}, "outcome": "timed_out"}))
+    row = timed_out["responses"][0]
+    assert "choices_offered" not in row
+    assert row["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
+    assert row["question_shown"] == "Pick"
     assert row["presented"] is True
 
 
@@ -68,7 +74,7 @@ def test_big_submitted_batch_stays_structured_past_the_generic_threshold():
     from tools.tool_result_storage import maybe_persist_tool_result
     batch = [{"question": f"Q{i}?", "choices": ["x" * 8000, "y" * 8000, "z" * 8000, "w" * 8000]} for i in range(2)]
     result = _clarify(batch, lambda qs: {"answers": {"q0": "x" * 8000}, "outcome": "submitted"})
-    assert 100_000 < len(result) < 400_000
+    assert 50_000 < len(result) < 400_000
     assert maybe_persist_tool_result(content=result, tool_name="clarify", tool_use_id="call-1") == result
 
 
@@ -83,8 +89,8 @@ def test_big_submitted_batch_keeps_the_answer_whole_and_shortens_options_only():
     assert event["truncated"] is True
     assert event["responses"][0]["user_response"] == answer
     assert "choices_offered" not in event["responses"][0] and "question" not in event["responses"][0]
-    assert event["responses"][0]["choices_shown"][0].endswith(" (Recommended)")
-    assert any("…" in choice for row in event["responses"] for choice in row["choices_shown"])
+    assert event["responses"][1]["choices_shown"][0].endswith(" (Recommended)")
+    assert any("…" in choice for row in event["responses"] for choice in row.get("choices_shown", []))
 
 
 def test_emoji_answer_is_kept_whole_when_the_event_is_trimmed():
@@ -123,3 +129,27 @@ def test_clarify_tool_complete_event_keeps_responses():
     event = json.loads(payload["result"])
     assert event["responses"][1]["status"] == "unanswered"
     assert event["responses"][1]["choices_shown"][0].endswith(" (Recommended)")
+
+
+def test_maximal_timeout_batch_stays_under_the_turn_budget():
+    from tools.budget_config import DEFAULT_BUDGET
+    from tools.tool_result_storage import enforce_turn_budget
+    batch = [{"question": f"Q{i}?", "choices": ["x" * 8000, "y" * 8000, "z" * 8000, "w" * 8000]} for i in range(5)]
+    result = _clarify(batch, lambda qs: {"answers": {}, "outcome": "timed_out"})
+    assert len(result) < DEFAULT_BUDGET.turn_budget
+    batch_msgs = [{"role": "tool", "content": result, "tool_call_id": "c1"}]
+    assert enforce_turn_budget(batch_msgs) == batch_msgs and batch_msgs[0]["content"] == result
+
+
+def test_mixed_batch_of_long_answers_keeps_its_responses_structured():
+    from gateway.session_tool_events import MAX_TOOL_EVENT_CHARS
+    batch = [{"question": f"Q{i}?", "choices": ["yes", "no"]} for i in range(5)]
+    answers = {f"q{i}": "a" * 16384 for i in range(4)}
+    result = _clarify(batch, lambda qs: {"answers": answers, "outcome": "timed_out"})
+    bounded = bounded_result(result, False, tool_name="clarify")
+    assert len(bounded) <= MAX_TOOL_EVENT_CHARS
+    event = json.loads(bounded)
+    assert event["truncated"] is True and len(event["responses"]) == 5
+    assert event["responses"][0]["user_response"].startswith("a")
+    assert event["responses"][4]["status"] == "unanswered"
+    assert event["responses"][4]["choices_shown"][0].endswith(" (Recommended)")
