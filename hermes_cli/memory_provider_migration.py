@@ -48,12 +48,16 @@ def _failure_stamp(home: Path, plugin: str) -> Path:
 
 
 def _failure_count(stamp: Path) -> int:
-    """Consecutive failures recorded in *stamp*; the empty stamp an older Hermes touched counts once."""
+    """Consecutive failures recorded in *stamp*; the empty stamp an older Hermes touched counts once,
+    and so does a counter that cannot be read as a number (a malformed stamp is one failure, never a
+    raise that would mask the attempt that wrote it)."""
     try:
         text = stamp.read_text(encoding="utf-8-sig").strip()
     except OSError:
         return 0
-    return int(text) if text.isdigit() else 1
+    except ValueError:  # not UTF-8: a counter we cannot decode counts once
+        return 1
+    return int(text) if text.isascii() and text.isdigit() else 1
 
 
 def _note_failure(home: Path, plugin: str) -> None:

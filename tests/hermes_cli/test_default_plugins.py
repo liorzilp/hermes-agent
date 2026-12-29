@@ -767,3 +767,211 @@ def test_a_raising_foreground_pass_ends_the_repair_deferral_so_a_later_bootstrap
     assert boot() == {"install_default_plugins": {"ok": True}}
     assert boot() == "skipped"
 
+
+
+def _deny_unlink(monkeypatch, path: Path, state: dict):
+    """Make ``path.unlink`` raise PermissionError while ``state["denied"]``: an immutable marker
+    (macOS ``chflags uchg``) as a portable stand-in. The file stays readable and the cache directory
+    writable, so only that one unlink fails -- a transient permission failure."""
+    import errno
+    real_unlink = Path.unlink
+
+    def unlink(self, missing_ok: bool = False):
+        if state["denied"] and self == path:
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(self))
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def test_a_raising_foreground_pass_supersedes_a_repair_marker_it_cannot_unlink(tmp_path, monkeypatch):
+    """A foreground pass whose repair-settled marker cannot be unlinked -- an immutable marker, a
+    transient permission failure, while the cache dir and the other records stay writable -- still
+    takes provisioning over: it records its request before it touches the settlement, so the
+    surviving marker no longer defers this revision. The raising pass leaves the backoff and no
+    settled stamp; the boot step inside the backoff answers owed and spawns nothing, the first start
+    after it expires reaches the installer (the marker is still there and still un-unlinkable), and
+    the child's success settles the revision the marker cannot unsettle."""
+    import hermes_cli.memory_provider_migration
+    import pm.environments
+    import pm.plugins_state
+    from hermes_cli import boot_bootstrap, post_update
+    real_dependency_homes = pm.plugins_state.dependency_homes
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    monkeypatch.setattr(pm.plugins_state, "dependency_homes", real_dependency_homes)
+    root = tmp_path / "install"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(root)["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    assert children == []
+
+    denied = {"denied": True}
+    _deny_unlink(monkeypatch, marker, denied)
+    data_root = pm.environments.dependency_home_root()
+    profiles = data_root / "profiles"
+    profiles.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ValueError, match="could not enumerate profiles"):
+        default_plugins.install_and_record(wait=1.0)
+    assert marker.exists() and marker.read_text(encoding="utf-8").strip() == "rev-2", \
+        "the transient permission failure was expected to keep the marker in place"
+    assert not stamp.exists(), "the raising foreground pass left the previous repair stamp in place"
+    assert (data_root / "cache" / "left-core-default-plugins.failed").read_text(encoding="utf-8") == "1", \
+        "the raising foreground pass did not record one failure backoff"
+    assert default_plugins.provisioning_owed("rev-2") is True
+
+    # The surviving marker no longer defers this revision: the backoff holds the installer ...
+    profiles.unlink()
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": False, "owed": True}}
+    assert children == [] and installs == [], "the boot step spawned an installer inside the backoff"
+    # ... and the first start after it expires reaches the installer, marker still un-unlinkable.
+    monkeypatch.setattr(hermes_cli.memory_provider_migration, "_failed_recently",
+                        lambda *args, **kwargs: False)
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": True, "owed": True}}
+    assert len(children) == 1 and installs == []
+    assert marker.exists(), "the marker was expected to stay un-unlinkable"
+
+    # The child installs and settles the revision; the surviving marker cannot unsettle it.
+    assert default_plugins._run_child() == 0
+    assert installs == ["accent-picker"]
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-2"
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    assert boot() == "skipped"
+    denied["denied"] = False  # the transient failure clears: the next foreground pass removes it
+    assert default_plugins.install_and_record(wait=1.0)["owed"] == []
+    assert not marker.exists()
+
+
+def test_an_owed_foreground_pass_supersedes_a_repair_marker_it_cannot_unlink(tmp_path, monkeypatch):
+    """The returned-owed outcome takes the same path: the pass installs the in-tree default and
+    comes back owed (the live catalog unreadable) while its repair-settled marker cannot be
+    unlinked. The request it recorded still ends the deferral, so the boot step reaches the
+    installer again once the backoff expires."""
+    import hermes_cli.memory_provider_migration
+    import hermes_cli.plugin_catalog
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    denied = {"denied": True}
+    _deny_unlink(monkeypatch, marker, denied)
+
+    monkeypatch.setattr(hermes_cli.plugin_catalog, "fetch_live_catalog", lambda **kwargs: None)
+    assert default_plugins.install_and_record(wait=1.0)["owed"] == ["live catalog"]
+    assert installs == ["accent-picker"]
+    assert marker.exists(), "the transient permission failure was expected to keep the marker in place"
+    assert not stamp.exists(), "the owed foreground pass kept the previous repair stamp in place"
+    assert default_plugins.provisioning_owed("rev-2") is True
+
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": False, "owed": True}
+    assert children == []
+    monkeypatch.setattr(hermes_cli.memory_provider_migration, "_failed_recently",
+                        lambda *args, **kwargs: False)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1
+    assert marker.exists()
+
+
+def test_a_malformed_failure_counter_does_not_mask_a_raising_foreground_pass(tmp_path, monkeypatch):
+    """The failure backoff's counter is bookkeeping: a malformed counter (invalid UTF-8 in
+    cache/left-core-default-plugins.failed) counts as one failure and never raises. The raising pass
+    propagates its own exception, invalidates the completed settlement, and records the backoff, so
+    the boot step is retried instead of skipped -- a counter left unreadable cannot keep the repair
+    stamp."""
+    import hermes_cli.memory_provider_migration
+    import pm.environments
+    import pm.plugins_state
+    from hermes_cli import boot_bootstrap, post_update
+    real_dependency_homes = pm.plugins_state.dependency_homes
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    monkeypatch.setattr(pm.plugins_state, "dependency_homes", real_dependency_homes)
+    root = tmp_path / "install"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(root)["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+
+    data_root = pm.environments.dependency_home_root()
+    counter = data_root / "cache" / "left-core-default-plugins.failed"
+    counter.write_bytes(b"\xff")  # a malformed counter from an interrupted write
+    profiles = data_root / "profiles"
+    profiles.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ValueError, match="could not enumerate profiles"):
+        default_plugins.install_and_record(wait=1.0)
+    assert not stamp.exists() and not marker.exists(), "the raising pass kept the completed settlement"
+    assert default_plugins.provisioning_owed("rev-2") is True
+    assert counter.read_text(encoding="utf-8") == "2", \
+        "the malformed counter was not replaced by a readable one (one failure counted, then the next)"
+
+    profiles.unlink()
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": False, "owed": True}}
+    assert children == [] and installs == []
+    monkeypatch.setattr(hermes_cli.memory_provider_migration, "_failed_recently",
+                        lambda *args, **kwargs: False)
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": True, "owed": True}}
+    assert len(children) == 1
+    assert default_plugins._run_child() == 0
+    assert installs == ["accent-picker"]
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-2"
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    assert boot() == "skipped"
+
+
+def test_a_malformed_failure_counter_does_not_mask_an_owed_foreground_pass(tmp_path, monkeypatch):
+    """The returned-owed path records the backoff after the settlement is invalidated, so a
+    malformed counter neither raises out of install_and_record nor keeps the completed stamp: the
+    pass returns its owed outcome, the stamp is gone, and the first start after the backoff expires
+    retries the step."""
+    import hermes_cli.memory_provider_migration
+    import hermes_cli.plugin_catalog
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    data_root = pm.environments.dependency_home_root()
+    counter = data_root / "cache" / "left-core-default-plugins.failed"
+    counter.write_bytes(b"\xff")  # a malformed counter from an interrupted write
+    monkeypatch.setattr(hermes_cli.plugin_catalog, "fetch_live_catalog", lambda **kwargs: None)
+
+    assert default_plugins.install_and_record(wait=1.0)["owed"] == ["live catalog"]
+    assert installs == ["accent-picker"]
+    assert not stamp.exists() and not marker.exists(), "the owed pass kept the completed settlement"
+    assert default_plugins.provisioning_owed("rev-2") is True
+    assert counter.read_text(encoding="utf-8") == "2", \
+        "the malformed counter was not replaced by a readable one (one failure counted, then the next)"
+
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": False, "owed": True}
+    assert children == []
+    monkeypatch.setattr(hermes_cli.memory_provider_migration, "_failed_recently",
+                        lambda *args, **kwargs: False)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1
+
+
+def test_a_child_that_finds_another_installer_records_no_backoff(tmp_path, monkeypatch):
+    """A detached child that finds the machine lock held leaves its request to the pass that holds
+    it: it exits 0 without recording a backoff (which would hold the next start an hour) and without
+    invalidating the settlement that pass owns."""
+    import pm.environments
+    _children, installs, stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    data_root = Path(pm.environments.dependency_home_root())
+
+    with default_plugins._machine_lock(1.0):  # another installer holds the machine lock
+        assert default_plugins._run_child() == 0
+    assert installs == []
+    assert not (data_root / "cache" / "left-core-default-plugins.failed").exists(), \
+        "the child recorded a backoff for a request another installer owns"
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-2", "the child invalidated the settlement"

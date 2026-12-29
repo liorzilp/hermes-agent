@@ -20,7 +20,11 @@ pending-completion marker), so another installation sharing the dependency home 
 overwrites this one's deferral. While either records this readable, unchanged install identity, no
 restart of that revision spawns an installer or builds a dependency generation (#123340) -- until a
 profile is created (its boot starts an installer by design: :func:`spawn_install` ends the
-deferral), a foreground pass provisions the default, or the state is unlinked. While the repair
+deferral), a foreground pass provisions the default, or the state is unlinked. A foreground pass
+takes provisioning over durably: before it touches the settlement it records its request
+(:func:`_request_provisioning`), so a repair-settled marker it cannot unlink (an immutable marker, a
+transient permission failure) still stops deferring the default, and the retry a failed pass leaves
+reaches the installer. While the repair
 tail is itself still owed -- the launcher's ``source-completion-pending`` marker is armed until a
 tail completes, including when the settlement recorded nothing at all -- the boot step defers the
 default whatever its own records say, so a launch that skips an owed repair (the retry backoff, the
@@ -236,27 +240,39 @@ def install_defaults_all_homes(*, say: Callable[[str], None] = print, wait: floa
     return summary
 
 
+#: The machine lock's timeout message: another installer holds the lock, so the request is live with
+#: that pass (not a provisioning failure, and no backoff is recorded for it).
+_LOCK_HELD = "another default plugin install is running"
+
+
+def _is_lock_timeout(exc: TimeoutError) -> bool:
+    """Whether *exc* is the machine lock's timeout (another installer running) and not a pass's own
+    network timeout."""
+    return str(exc).startswith(_LOCK_HELD)
+
+
 def _machine_lock(wait: float):
     """The OS-held lock every installer of the default set holds (the kernel frees it when its holder dies).
     Raises ``TimeoutError`` when another holder keeps it past *wait* seconds."""
     from hermes_cli.auth import _file_lock
     from pm.environments import dependency_home_root
-    return _file_lock(_state(Path(dependency_home_root()), "lock"), threading.local(), wait,
-                      "another default plugin install is running")
+    return _file_lock(_state(Path(dependency_home_root()), "lock"), threading.local(), wait, _LOCK_HELD)
 
 
 # ── detached child: first start, profile create ──────────────────────────────
 
 _SETTLEMENTS = ("settled", "repair-settled")  #: settlement records of ONE installation
+_PROVISION_REQUESTED = "provision-requested"  #: a foreground pass owns provisioning for ONE installation
+_INSTALL_RECORDS = _SETTLEMENTS + (_PROVISION_REQUESTED,)  #: every record keyed by installation root
 
 
 def _state(root: Path, name: str) -> Path:
-    """A default-plugin state path in *root*'s shared cache. ``settled`` and ``repair-settled`` are
-    settlement records of one installation and are keyed by its installation root (like the boot
-    bootstrap's record and the launcher's pending-completion marker), so installations sharing a
-    dependency home never read or overwrite each other's deferral; ``lock`` and ``rerun`` stay
-    shared across the dependency home."""
-    if name in _SETTLEMENTS:
+    """A default-plugin state path in *root*'s shared cache. The settlement records (``settled`` and
+    ``repair-settled``) and the foreground ``provision-requested`` record are records of one
+    installation and are keyed by its installation root (like the boot bootstrap's record and the
+    launcher's pending-completion marker), so installations sharing a dependency home never read or
+    overwrite each other's deferral; ``lock`` and ``rerun`` stay shared across the dependency home."""
+    if name in _INSTALL_RECORDS:
         from pm.environments import install_key
         from pm.paths import install_root
         return root / "cache" / f"default-plugins.{name}.{install_key(install_root())}"
@@ -267,6 +283,50 @@ def _identity() -> str:
     from hermes_cli.boot_bootstrap import current_install_identity
     from pm.paths import install_root
     return current_install_identity(install_root()) or ""
+
+
+def _request_provisioning(root: Path) -> None:
+    """Record this installation's provisioning request: a foreground pass owns provisioning from here
+    on, whichever way the pass comes out.
+
+    The boot step reads the request as the end of this installation's repair deferral, so the
+    obligation stands even when the repair-settled marker itself cannot be unlinked (an immutable
+    marker, a transient permission failure): the pending-completion marker of an owed repair tail
+    still defers, and a marker that no longer names this revision never deferred. The text is this
+    revision's identity -- empty when it is unreadable, scoped to the first readable boot, as the
+    repair-settled marker is. Written atomically before the pass touches the settlement."""
+    try:
+        identity = _identity()
+    except (OSError, ValueError):  # a broken tree's identity is unknown, not a reason to lose the request
+        logger.debug("default plugins: could not read the install identity", exc_info=True)
+        identity = ""
+    _write_atomic(_state(root, _PROVISION_REQUESTED), identity)
+
+
+def _provisioning_requested(root: Path, identity: str) -> bool:
+    """Whether a foreground pass has taken provisioning over for this revision (since its repair
+    settlement): the ``provision-requested`` record names *identity*, or is empty -- then scoped to
+    this revision now that it is readable, as the marker is. A repair-settled marker that could not
+    be unlinked no longer defers the default, and the obligation the failed pass left (its cleared
+    stamp, the failure backoff, this request) governs the next start."""
+    record = _state(root, _PROVISION_REQUESTED)
+    requested = _state_text(record)
+    if requested == "" and identity:
+        try:
+            _write_atomic(record, identity)
+        except OSError:  # an unwritable cache keeps the empty request matching any revision
+            logger.debug("default plugins: could not scope the provisioning request", exc_info=True)
+        requested = identity
+    return requested is not None and requested in ("", identity)
+
+
+def _clear_provisioning_request(root: Path) -> None:
+    """This installation's request is answered or superseded: a settled revision, or a fresh repair
+    settlement. Never raises: a request left behind cannot unsettle a plain settled stamp."""
+    try:
+        _state(root, _PROVISION_REQUESTED).unlink(missing_ok=True)
+    except OSError:
+        logger.debug("default plugins: could not clear the provisioning request", exc_info=True)
 
 
 def spawn_install(home: Optional[Path] = None) -> bool:
@@ -282,8 +342,15 @@ def spawn_install(home: Optional[Path] = None) -> bool:
     root = Path(dependency_home_root())
     if home is not None and fetch_policy(home) == "denied":
         return False
-    _state(root, "settled").unlink(missing_ok=True)  # unsettled until a pass installs it, so every boot re-checks
-    _state(root, "repair-settled").unlink(missing_ok=True)  # provisioning is requested: the repair deferral ends
+    for name in _SETTLEMENTS:
+        try:  # a record that cannot be unlinked must never keep the installer from starting
+            _state(root, name).unlink(missing_ok=True)
+        except OSError:  # settlement records only: provisioning is requested, so every boot re-checks
+            logger.debug("default plugins: could not unlink the %s record", name, exc_info=True)
+    try:  # the durable half: a marker that outlives its unlink is superseded by the request
+        _request_provisioning(root)
+    except OSError:  # the child records it again; a request that cannot be written never blocks a start
+        logger.debug("default plugins: could not record the provisioning request", exc_info=True)
     if _failed_recently(root, _BACKOFF):
         return False
     rerun = _state(root, "rerun")
@@ -303,7 +370,9 @@ def spawn_install(home: Optional[Path] = None) -> bool:
 
 
 def _run_child() -> int:
-    """The detached child; one that finds another installer running leaves its request to that one."""
+    """The detached child. One that finds another installer holding the machine lock leaves its
+    request to that pass -- no backoff is recorded for it, and the settlement that pass writes (or
+    invalidates) stands -- so it exits 0 without installing."""
     from pm.environments import dependency_home_root
     root = Path(dependency_home_root())
     (root / "logs").mkdir(parents=True, exist_ok=True)
@@ -318,51 +387,111 @@ def _run_child() -> int:
         return 1
 
 
+def _invalidate_settlement(root: Path) -> None:
+    """End this installation's settlement for the boot step: unlink its settled stamp and its
+    repair-settled marker, one on its own so a failed unlink cannot keep the other in place. The
+    provisioning request the pass recorded (:func:`_request_provisioning`) is the durable obligation
+    a marker that cannot be unlinked cannot outlive, so this is bookkeeping around the pass's own
+    outcome and never decides it: an OSError here is logged, not raised."""
+    for name in _SETTLEMENTS:
+        try:
+            _state(root, name).unlink(missing_ok=True)
+        except OSError:
+            logger.debug("default plugins: could not invalidate the %s record", name, exc_info=True)
+
+
+def _record_failure(root: Path) -> None:
+    """Begin the failure backoff for this installation. Never raises: a backoff counter that is
+    malformed or cannot be written is bookkeeping, never the pass's own result."""
+    from hermes_cli.memory_provider_migration import _note_failure
+    try:
+        _note_failure(root, _BACKOFF)
+    except Exception:  # health: allow BLE001 -- backoff bookkeeping must not mask the pass's own outcome
+        logger.debug("default plugins: could not record the failure backoff", exc_info=True)
+
+
+def _clear_backoff(root: Path) -> None:
+    """A clean pass ends the backoff (a later failure starts from an hour again). Never raises, for
+    the same reason as :func:`_record_failure`: the settlement is already written."""
+    from hermes_cli.memory_provider_migration import _note_success
+    try:
+        _note_success(root, _BACKOFF)
+    except Exception:  # health: allow BLE001 -- a stale counter cannot unsettle a plain settled stamp
+        logger.debug("default plugins: could not clear the failure backoff", exc_info=True)
+
+
+def _end_failed_pass(root: Path) -> None:
+    """The settlement a failed pass leaves: invalidated first and on its own, the failure backoff
+    after it. Never raises, so the pass's own exception is the one that propagates."""
+    try:
+        _invalidate_settlement(root)
+        _record_failure(root)
+    except Exception:  # health: allow BLE001 -- nothing recorded here may mask the pass's own exception
+        logger.debug("default plugins: could not record the failed pass", exc_info=True)
+
+
+def _write_settled(root: Path) -> None:
+    """Settle this revision plainly: the stamp names its identity with no repair-owed line."""
+    path = _state(root, "settled")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_identity(), encoding="utf-8")
+
+
 def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.0) -> dict:
     """The one coordinator (update tail and detached child): :func:`install_defaults_all_homes` again until
     no rescan was requested meanwhile (a profile created during the pass), then the outcome the boot step
-    reads: a failure begins the backoff, a clean pass marks this revision settled. A foreground pass owns
-    provisioning from its start, so it also ends this installation's repair settlement whichever way the
-    pass comes out: an owed pass leaves the backoff governing the next attempt and no settlement behind,
-    and a pass that raises records the failure and invalidates the previous settled stamp before it
-    re-raises; the boot bootstrap -- which also consults the step's provisioning state -- retries the
-    installer on a later start once that backoff expires, unless a repair tail is itself still owed (its
-    pending-completion marker defers provisioning until the tail completes)."""
+    reads: a failure begins the backoff, a clean pass marks this revision settled.
+
+    A foreground pass owns provisioning from its start, so it ends this installation's repair
+    deferral whichever way the pass comes out: it records the provisioning request
+    (:func:`_request_provisioning`) before it touches the settlement, so the obligation stands and
+    supersedes a repair-settled marker it cannot unlink, then unlinks that marker. An owed pass
+    leaves the backoff governing the next attempt and no settlement behind; a pass that raises
+    invalidates the previous settlement -- on its own, before the backoff is recorded, so bookkeeping
+    can neither keep a completed stamp nor mask the raise -- before it re-raises. The boot bootstrap
+    -- which also consults the step's provisioning state -- retries the installer on a later start
+    once that backoff expires, unless a repair tail is itself still owed (its pending-completion
+    marker defers provisioning until the tail completes). A pass that finds another installer
+    holding the machine lock raises ``TimeoutError`` without recording a backoff: the request is
+    live with that pass."""
     import time
-    from hermes_cli.memory_provider_migration import _note_failure, _note_success
     from pm.environments import dependency_home_root
     root = Path(dependency_home_root())
     rerun = _state(root, "rerun")
     try:
-        # The repair deferral is repair-only. Provisioning is requested now, so the boot step reads
-        # this revision as unsettled from here on: an owed outcome below leaves the backoff -- not a
-        # lingering deferral -- governing the next attempt, and a later boot retries the installer
-        # once it expires.
-        _state(root, "repair-settled").unlink(missing_ok=True)
+        # Provisioning is requested now, and the repair deferral is repair-only: the request is
+        # recorded first, so it stands even when the repair-settled marker cannot be unlinked, and
+        # the boot step reads this revision as unsettled from here on -- an owed outcome below
+        # leaves the backoff, not a lingering deferral, governing the next attempt.
+        _request_provisioning(root)
+        try:
+            _state(root, "repair-settled").unlink(missing_ok=True)
+        except OSError:  # a marker that cannot be unlinked is superseded by the request above
+            logger.debug("default plugins: could not unlink the repair-settled marker", exc_info=True)
         while True:
             started = time.time()
             outcome = install_defaults_all_homes(say=say, wait=wait)
             if not (rerun.exists() and rerun.stat().st_mtime >= started):
                 break
-    except BaseException:
-        # A pass that raises (a broken profiles dir, a lost lock, an interrupt) still owns
-        # provisioning: the previous settlement -- a repair deferral's plain stamp -- must not
-        # survive it, or provisioning_owed() would stay False and no later boot would retry. The
-        # failure backoff governs the next attempt, as it does for an owed outcome.
-        _note_failure(root, _BACKOFF)
-        try:
-            _state(root, "settled").unlink(missing_ok=True)
-        except OSError:  # a cache that cannot be unlinked: the failure recorded above is the outcome
-            logger.debug("default plugins: could not invalidate the settled stamp", exc_info=True)
+        if outcome["owed"]:
+            # A later pass (a profile created after this revision settled) can fail too: owed again.
+            _end_failed_pass(root)
+            return outcome
+        _write_settled(root)
+    except TimeoutError as exc:
+        if not _is_lock_timeout(exc):
+            _end_failed_pass(root)
         raise
-    if outcome["owed"]:
-        _note_failure(root, _BACKOFF)
-        # A later pass (a profile created after this revision settled) can fail too: owed again.
-        _state(root, "settled").unlink(missing_ok=True)
-        return outcome
-    _note_success(root, _BACKOFF)
-    _state(root, "settled").parent.mkdir(parents=True, exist_ok=True)
-    _state(root, "settled").write_text(_identity(), encoding="utf-8")
+    except BaseException:
+        # A pass that raises (a broken profiles dir, an interrupt) still owns provisioning: the
+        # previous settlement -- a repair deferral's plain stamp -- must not survive it, or
+        # provisioning_owed() would stay False and no later boot would retry. The settlement is
+        # invalidated before the backoff is recorded, so the failure stamp cannot keep the completed
+        # stamp and cannot mask this exception.
+        _end_failed_pass(root)
+        raise
+    _clear_backoff(root)
+    _clear_provisioning_request(root)  # the request is answered
     return outcome
 
 
@@ -456,6 +585,10 @@ def settle_revision() -> str:
       this revision spawns an installer until a foreground pass provisions the default (the next
       install, ``hermes update``) or a profile is created (:func:`spawn_install` ends the deferral).
 
+    The deferral also supersedes any earlier provisioning request of this installation
+    (:func:`_request_provisioning`), which is cleared: the repair settlement governs this revision's
+    deferral, so a foreground pass that has since taken provisioning over cannot un-defer it.
+
     Returns :data:`SETTLE_RECORDED` when both records were written, :data:`SETTLE_PARTIAL` when
     only one was (a durable deferral all the same: the boot step spawns nothing and the default
     stays owed), and :data:`SETTLE_UNRECORDED` when neither was -- then the boot step has no sign
@@ -483,6 +616,7 @@ def settle_revision() -> str:
             stamped = True
         except OSError:
             logger.debug("default plugins: could not write the settled stamp", exc_info=True)
+    _clear_provisioning_request(root)  # the settlement, not a foreground request, governs now
     if marker_ok and stamped:
         return SETTLE_RECORDED
     return SETTLE_PARTIAL if marker_ok or stamped else SETTLE_UNRECORDED
@@ -509,7 +643,7 @@ def provisioning_owed(identity: Optional[str] = None) -> bool:
         if _repair_tail_owed():
             return True
         settled, owed = _read_settled(_state_text(_state(Path(dependency_home_root()), "settled")))
-    except (OSError, ValueError):  # unreadable state: the boot step reports it, never settles it
+    except (OSError, ValueError, ImportError):  # unreadable or unresolvable state: reported, never settled
         return True
     return settled != identity or owed
 
@@ -521,9 +655,11 @@ def step_install_default_plugins() -> dict:
     while the repair tail is owed (:func:`_repair_tail_owed`: the launcher's pending-completion
     marker keeps the repair owing provisioning, whatever this installation's settlement records say),
     while this installation's repair-settled marker names this revision (or is empty, scoped here to
-    this readable identity), or while its settled stamp carries its :data:`_REPAIR_OWED` line; a
-    plain settled stamp of this installation naming this revision returns ``{"ok": True}``. An owed
-    start outside the backoff starts one detached installer."""
+    this readable identity) and no foreground provisioning request of this installation supersedes it
+    (:func:`_provisioning_requested`: a pass takes provisioning over even when the marker cannot be
+    unlinked), or while its settled stamp carries its :data:`_REPAIR_OWED` line; a plain settled
+    stamp of this installation naming this revision returns ``{"ok": True}``. An owed start outside
+    the backoff starts one detached installer."""
     from pm.environments import dependency_home_root
     from pm.plugins_state import dependency_homes
     try:
@@ -538,7 +674,7 @@ def step_install_default_plugins() -> dict:
             return {"ok": True, "owed": True} if owed else {"ok": True}
         marker = _state(root, "repair-settled")
         repair = _state_text(marker)
-        if repair is not None and repair in ("", identity):
+        if repair is not None and repair in ("", identity) and not _provisioning_requested(root, identity):
             if not repair and identity:  # scope the deferral to this revision now that it is readable
                 try:
                     _write_atomic(marker, identity)
