@@ -379,3 +379,99 @@ def test_gateway_phase_drops_a_dead_waiters_ticket(tmp_path):
     mine = _gateway_ticket(tmp_path, 1_000, os.getpid())
     assert _machine._gateway_waiter_next(tmp_path, mine)
     assert not stale.exists()
+
+
+# Residue 5 of t_94bc5266 (card t_64ea0cd3): the phase itself, on the Windows runner's msvcrt -
+# a waiter whose wait times out leaves no lock and no ticket behind, and a nested phase on a
+# machine that already holds the lock takes no ticket and does not release the outer one.
+class _Msvcrt:
+    """``msvcrt.locking`` on a Linux runner: its two constants and one held-or-free lock."""
+
+    LK_NBLCK = 2
+    LK_UNLCK = 0
+
+    def __init__(self, held: bool = False) -> None:
+        self.held = held
+        self.calls: list[tuple[int, int]] = []
+
+    def locking(self, fd: int, mode: int, nbytes: int) -> None:
+        self.calls.append((mode, nbytes))
+        if mode == self.LK_NBLCK:
+            if self.held:
+                raise OSError("the gateway-phase lock is held by another machine")
+            self.held = True
+        elif mode == self.LK_UNLCK:
+            self.held = False
+
+
+def _phase_machine(tmp_path: Path, monkeypatch):
+    from tests.e2e.core.windows_update import _machine
+
+    monkeypatch.setenv("HERMES_E2E_MACHINE_ROOT", str(tmp_path))
+    return _machine.Machine(tmp_path, "user", "http://127.0.0.1:1")
+
+
+def _phase_tickets(lock_dir: Path) -> list[str]:
+    from tests.e2e.core.windows_update import _machine
+
+    return sorted(p.name for p in lock_dir.glob(_machine.GATEWAY_WAIT_GLOB))
+
+
+def test_a_gateway_phase_wait_that_times_out_leaves_no_lock_and_no_ticket(tmp_path, monkeypatch):
+    from tests.e2e.core.windows_update import _machine
+
+    fake = _Msvcrt(held=True)  # another machine holds the phase lock
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.setattr(_machine, "GATEWAY_PHASE_WAIT", 0.1)
+    machine = _phase_machine(tmp_path, monkeypatch)
+    seen: list[list[str]] = []
+    attempt = fake.locking
+
+    def locking(fd, mode, nbytes):
+        seen.append(_phase_tickets(tmp_path))
+        attempt(fd, mode, nbytes)
+
+    fake.locking = locking  # type: ignore[method-assign]
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match=r"gateway-phase lock not acquired within 0 s"):
+        with machine.gateway_phase():
+            pytest.fail("entered the phase while another machine held the lock")
+    assert time.monotonic() - started >= 0.1
+    # queued for real: its ticket was on disk when it tried the lock, time and again
+    assert seen and all(len(names) == 1 for names in seen)
+    ticket = seen[0][0]
+    assert ticket.startswith("gateway-phase.wait.") and ticket.endswith(f".{os.getpid()}")
+    assert all(names == [ticket] for names in seen)
+    # timed out: no lock taken, ticket gone, nothing left marked held on the machine
+    assert fake.calls == [(_Msvcrt.LK_NBLCK, 1)] * len(seen)
+    assert fake.held and not machine._lock_depth and machine.timings == []
+    assert _phase_tickets(tmp_path) == []
+    # the other machine released it: the same machine now queues as the first live ticket and
+    # finishes with no ticket of its own left behind
+    fake.held = False
+    with machine.gateway_phase():
+        assert len(_phase_tickets(tmp_path)) == 1 and _phase_tickets(tmp_path) != [ticket]
+        assert fake.held
+    assert fake.held is False and _phase_tickets(tmp_path) == []
+    assert [label for label, _ in machine.timings] == ["(waited for gateway phase)"]
+
+
+def test_a_nested_gateway_phase_call_needs_no_ticket_and_keeps_the_outer_lock(tmp_path, monkeypatch):
+    fake = _Msvcrt()
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    machine = _phase_machine(tmp_path, monkeypatch)
+
+    with machine.gateway_phase():
+        outer = _phase_tickets(tmp_path)
+        assert len(outer) == 1 and machine._lock_depth == 1
+        with machine.gateway_phase():
+            assert machine._lock_depth == 2
+            assert _phase_tickets(tmp_path) == outer  # no ticket of its own
+            assert fake.calls == [(_Msvcrt.LK_NBLCK, 1)]  # no second lock attempt
+        assert machine._lock_depth == 1
+        assert fake.held and _phase_tickets(tmp_path) == outer  # the outer lock is still held
+        assert fake.calls == [(_Msvcrt.LK_NBLCK, 1)]  # and the inner exit did not unlock it
+    assert machine._lock_depth == 0
+    assert fake.calls == [(_Msvcrt.LK_NBLCK, 1), (_Msvcrt.LK_UNLCK, 1)]
+    assert not fake.held and _phase_tickets(tmp_path) == []
+    assert [label for label, _ in machine.timings] == ["(waited for gateway phase)"]
