@@ -67,12 +67,12 @@ def test_runner_routes_a_classic_cli_turn_to_the_batch(monkeypatch):
     import gateway.session_clarify_batch as batch
     monkeypatch.setattr(run_turn_progress, 'local_viewer_turn', lambda turn: True)
     monkeypatch.setattr(run_turn_runner, '_finite_viewer_turn', lambda: False)
-    monkeypatch.setattr(batch, 'ask_clarify_batch', lambda turn, qs: {'answers': {'q0': 'blue'}, 'outcome': 'submitted'})
+    monkeypatch.setattr(batch, 'ask_clarify_batch', lambda turn, qs: {'answers': {'q0': 'blue'}, 'outcome': 'submitted', 'presented': ['q0']})
     runner = run_turn_runner.TurnRunner.__new__(run_turn_runner.TurnRunner)
     runner._ctx = SimpleNamespace(inbound_message_id='adm-1', source=SimpleNamespace(platform=Platform.LOCAL))
     runner._ask_clarify_question = lambda *a, **k: (_ for _ in ()).throw(AssertionError('per-card path used'))
     with session_cli_turn.cli_turn_scope('adm-1', {'clarify_batch': True}):
-        assert runner._clarify_callback_sync(QUESTIONS) == {'answers': {'q0': 'blue'}, 'outcome': 'submitted'}
+        assert runner._clarify_callback_sync(QUESTIONS) == {'answers': {'q0': 'blue'}, 'outcome': 'submitted', 'presented': ['q0']}
 
 
 def test_a_cli_source_turn_the_classic_cli_did_not_submit_keeps_one_card_per_question(monkeypatch):
@@ -92,7 +92,7 @@ def test_a_cli_source_turn_the_classic_cli_did_not_submit_keeps_one_card_per_que
     with session_cli_turn.cli_turn_scope('adm-1', {'api_text': 'x'}):
         reply = runner._clarify_callback_sync(QUESTIONS)
     assert asked == ['colour?', 'size?']
-    assert reply == {'answers': {'q0': 'blue', 'q1': 'blue'}, 'outcome': 'submitted'}
+    assert reply == {'answers': {'q0': 'blue', 'q1': 'blue'}, 'outcome': 'submitted', 'presented': ['q0', 'q1']}
 
 
 def test_a_tui_turn_that_asked_for_the_batch_gets_the_batch_panel(monkeypatch):
@@ -106,11 +106,11 @@ def test_a_tui_turn_that_asked_for_the_batch_gets_the_batch_panel(monkeypatch):
     monkeypatch.setattr('gateway.session_policy.policy_for_source',
                         lambda runner, source: SimpleNamespace(platform=SURFACES['tui']))
     monkeypatch.setattr(run_turn_runner, '_finite_viewer_turn', lambda: False)
-    monkeypatch.setattr(batch, 'ask_clarify_batch', lambda turn, qs: {'answers': {'q0': 'red'}, 'outcome': 'submitted'})
+    monkeypatch.setattr(batch, 'ask_clarify_batch', lambda turn, qs: {'answers': {'q0': 'red'}, 'outcome': 'submitted', 'presented': ['q0']})
     runner = run_turn_runner.TurnRunner.__new__(run_turn_runner.TurnRunner)
     runner._runner = SimpleNamespace()
     runner._ctx = SimpleNamespace(inbound_message_id='adm-1', source=SimpleNamespace(platform=Platform.LOCAL))
     runner._ask_clarify_question = lambda *a, **k: (_ for _ in ()).throw(AssertionError('per-card path used'))
     with session_cli_turn.cli_turn_scope('adm-1', {'clarify_batch': True}):
-        assert runner._clarify_callback_sync(QUESTIONS) == {'answers': {'q0': 'red'}, 'outcome': 'submitted'}
+        assert runner._clarify_callback_sync(QUESTIONS) == {'answers': {'q0': 'red'}, 'outcome': 'submitted', 'presented': ['q0']}
 

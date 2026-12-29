@@ -10,6 +10,7 @@ export const esClarify: Partial<ClarifyCopy> = {
   skip: 'Omitir',
   skipped: 'Omitido',
   noAnswer: 'Sin respuesta',
+  shortened: 'Opciones acortadas — el texto completo está en el historial de la sesión.',
   confirmAndContinueLabel: 'Confirmar y continuar',
   singleSelectHint: 'Elige una',
   multiSelectHint: 'Elige todas las que correspondan',

@@ -57,7 +57,9 @@ class BudgetConfig:
         """Priority: pinned -> tool_overrides -> mcp_ prefix -> registry per-tool -> default.
         MCP tools get ``mcp_result_size`` (no registry entry). MCP and registry values
         are capped at ``default_result_size`` so a context-scaled budget for a small
-        model still constrains tools registering a fixed 100K ``max_result_size_chars``.
+        model still constrains tools registering a fixed 100K ``max_result_size_chars``
+        — except ``clarify``, whose schema-valid result (raw echo + display copy) keeps
+        its declared cap so stored history stays structured.
 
         For the default budget this is a no-op because both equal 100K; for a scaled-down budget it prevents
         a per-tool registry value from re-inflating the cap past the model's window (#23767).
@@ -71,6 +73,10 @@ class BudgetConfig:
         from tools.registry import registry
         registry_value = registry.get_max_result_size(tool_name, default=self.default_result_size)
         if registry_value == float("inf"):
+            return registry_value
+        if tool_name == "clarify":
+            # A schema-valid clarify result (raw + display copy) can exceed the generic
+            # default; its declared cap keeps the stored history structured on reload.
             return registry_value
         return min(registry_value, self.default_result_size)
 

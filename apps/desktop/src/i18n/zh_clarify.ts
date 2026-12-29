@@ -10,6 +10,7 @@ export const zhClarify: Partial<ClarifyCopy> = {
   skip: '跳过',
   skipped: '已跳过',
   noAnswer: '未回答',
+  shortened: '选项已缩短显示 — 完整文本见会话记录。',
   confirmAndContinueLabel: '确认并继续',
   singleSelectHint: '选一个',
   multiSelectHint: '可多选',

@@ -96,16 +96,34 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     """Result JSON from a callback reply ``{"answers": {qid: raw | None}, "outcome", "notice"?}``:
     every response carries ``status`` and ``user_response`` (null unless answered); ``outcome``
     says how the wait ended and ``notice`` (surface-supplied) says why. A picked display-copy
-    choice (from ``shown``) maps back to the raw choice by position."""
+    choice (from ``shown``) maps back to the raw choice by position. ``choices_offered`` and
+    ``question`` echo the raw text; ``choices_shown``/``question_shown`` are the display copy
+    the card rendered (prose copy: masked secrets, escaped control bytes, first of two or
+    more labelled) for settled surfaces. ``presented`` is false for a row after the card
+    stopped asking (a sequential callback lists the qids it put in front of the user; a
+    callback that reports none is assumed to have shown every question)."""
     answers = reply.get("answers") or {}
+    presented = reply.get("presented")
     responses = []
     for entry, seen in zip(normalized, shown or normalized):
         status, value = _response_status(entry["qid"], answers, entry["multi_select"])
         back = dict(zip(seen["choices_offered"] or [], entry["choices_offered"] or []))
         if back and value:
             value = [back.get(v, v) for v in value] if isinstance(value, list) else back.get(value, value)
-        responses.append({"question": entry["question"], "choices_offered": entry["choices_offered"],
-                          "status": status, "user_response": value})
+        raw_choices = entry["choices_offered"] or []
+        shown_choices = seen.get("choices")
+        row = {"question": entry["question"], "question_shown": seen.get("question"),
+               "choices_offered": entry["choices_offered"],
+               "presented": (presented is None or entry["qid"] in presented)
+               if isinstance(presented, (list, tuple, set)) else True,
+               "status": status, "user_response": value}
+        if shown_choices == mark_recommended(list(raw_choices)):
+            # The display copy is just the labelled raw options: one small marker keeps a
+            # maximal result inside the turn budget; the card rebuilds the same label.
+            row["choices_shown_same"] = True
+        else:
+            row["choices_shown"] = shown_choices
+        responses.append(row)
     result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])
@@ -214,6 +232,11 @@ CLARIFY_SCHEMA = {
 # --- Registry ---
 from tools.registry import registry, tool_error
 
+# Schema-valid clarify output is up to 5 questions x 4 choices x 8000 chars (raw + display copy)
+# plus labels, so the generic 100,000-char spill threshold is too low for it: past it the stored
+# history would keep only a spill reference and a reloaded card would lose its answers.
+MAX_RESULT_CHARS = 400_000
+
 registry.register(
     name="clarify",
     toolset="clarify",
@@ -222,4 +245,5 @@ registry.register(
     check_fn=check_clarify_requirements,
     emoji="❓",
     self_checked_args=("questions",),
+    max_result_size_chars=MAX_RESULT_CHARS,
 )

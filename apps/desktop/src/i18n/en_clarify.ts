@@ -10,6 +10,7 @@ export const enClarify: ClarifyCopy = {
   skip: 'Skip',
   skipped: 'Skipped',
   noAnswer: 'No answer',
+  shortened: 'Text shortened — the full text is in the session history.',
   confirmAndContinueLabel: 'Confirm and continue',
   singleSelectHint: 'Pick one',
   multiSelectHint: 'Select all that apply',

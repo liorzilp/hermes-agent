@@ -320,7 +320,8 @@ export const zhHantAssistant = {
       oneQuestion: '1 個問題',
       multiSelectHint: '可多選',
       questionProgress: (answered, total) => `已回答 ${answered}/${total}`,
-      notDelivered: '此問題未送達應用程式，無法在此回答。請按停止結束本輪，然後在聊天中回覆。'
+      notDelivered: '此問題未送達應用程式，無法在此回答。請按停止結束本輪，然後在聊天中回覆。',
+      shortened: '選項已縮短顯示 — 完整文字見工作階段記錄'
     },
     themePicker: zhHantThemePicker,
     tool: {

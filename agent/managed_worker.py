@@ -312,8 +312,10 @@ class WorkerControls:
         if finite_turn_required() is True:
             return finite_clarify_reply()
         answers = {}
-        reply = {'answers': answers, 'outcome': 'submitted'}
+        presented = []
+        reply = {'answers': answers, 'outcome': 'submitted', 'presented': presented}
         for entry in questions:
+            presented.append(entry['qid'])
             answer = self._ask(entry['question'], entry['choices'], entry['multi_select'])
             if answer is _INTERRUPTED:
                 reply['outcome'] = 'cancelled'
@@ -394,7 +396,7 @@ def tool_frame(call_id, name, args, *result):
     from gateway.session_tool_events import bounded_args, bounded_result
     frame['args'] = bounded_args(frame['args'])
     if result:
-        frame['result'] = bounded_result(result[0], frame['is_error'])
+        frame['result'] = bounded_result(result[0], frame['is_error'], tool_name=frame['name'])
     return json.loads(json.dumps(frame, default=str))
 
 

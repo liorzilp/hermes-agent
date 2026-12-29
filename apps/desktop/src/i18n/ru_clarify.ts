@@ -10,6 +10,7 @@ export const ruClarify: Partial<ClarifyCopy> = {
   skip: 'Пропустить',
   skipped: 'Пропущено',
   noAnswer: 'Нет ответа',
+  shortened: 'Варианты сокращены — полный текст есть в истории сессии.',
   confirmAndContinueLabel: 'Подтвердить и продолжить',
   singleSelectHint: 'Выберите один',
   multiSelectHint: 'Выберите все подходящие',

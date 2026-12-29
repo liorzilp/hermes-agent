@@ -1114,8 +1114,24 @@ describe('ClarifyTool batch card', () => {
           JSON.stringify({
             outcome: 'submitted',
             responses: [
-              { choices_offered: ['red', 'blue'], question: 'Color?', status: 'answered', user_response: 'red' },
-              { choices_offered: null, question: 'Name?', status: 'skipped', user_response: null }
+              {
+                choices_offered: ['red', 'blue'],
+                choices_shown: ['red (Recommended)', 'blue'],
+                presented: true,
+                question: 'Color?',
+                question_shown: 'Color?',
+                status: 'answered',
+                user_response: 'red'
+              },
+              {
+                choices_offered: ['red', 'blue'],
+                choices_shown: ['red (Recommended)', 'blue'],
+                presented: true,
+                question: 'Name?',
+                question_shown: 'Name?',
+                status: 'skipped',
+                user_response: null
+              }
             ]
           }),
           'clarify-batch-settled'
@@ -1127,6 +1143,262 @@ describe('ClarifyTool batch card', () => {
     expect(screen.getByText('red')).toBeTruthy()
     expect(screen.getByText('Name?')).toBeTruthy()
     expect(screen.getByText('Skipped')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
+  const renderUnanswered = (
+    outcome: string,
+    shown: null | string[] = null,
+    raw: null | string[] = shown,
+    opts: { legacy?: boolean; presented?: boolean; truncated?: boolean } = {}
+  ) =>
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          { questions: [{ choices: raw, question: 'Close it?' }] },
+          JSON.stringify({
+            outcome,
+            responses: [
+              {
+                choices_offered: raw,
+                ...(opts.legacy ? {} : { choices_shown: shown, presented: opts.presented ?? true }),
+                question: 'Close it?',
+                ...(opts.legacy ? {} : { question_shown: 'Close it?' }),
+                status: 'unanswered',
+                user_response: null
+              }
+            ],
+            ...(opts.truncated ? { truncated: true } : {})
+          }),
+          `clarify-${outcome}`
+        )}
+      />
+    )
+
+  const offered = () => [...document.querySelectorAll('[data-clarify-offered] li')].map(row => row.textContent)
+
+  it('keeps the options and the recommended one on a question that timed out', () => {
+    renderUnanswered('timed_out', ['Close it now (Recommended)', 'Keep it open'])
+
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(offered()).toEqual(['A.Close it now (Recommended)', 'B.Keep it open'])
+    // A record, not a prompt: nobody is waiting for this answer any more.
+    expect(screen.queryAllByRole('button')).toEqual([])
+  })
+
+  it('shows the display copy the live card showed, not the raw options', () => {
+    renderUnanswered('timed_out', ['password: *** (Recommended)', 'Keep it'], ['password: hunter2hunter2', 'Keep it'])
+
+    expect(offered()).toEqual(['A.password: *** (Recommended)', 'B.Keep it'])
+  })
+
+  it('rebuilds the labelled display copy when the stored row says it matches the raw options', () => {
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          { questions: [{ choices: ['Keep it', 'Drop it'], question: 'Pick one?' }] },
+          JSON.stringify({
+            outcome: 'timed_out',
+            responses: [
+              {
+                choices_offered: ['Keep it', 'Drop it'],
+                choices_shown_same: true,
+                presented: true,
+                question: 'Pick one?',
+                status: 'unanswered',
+                user_response: null
+              }
+            ]
+          }),
+          'clarify-shown-same'
+        )}
+      />
+    )
+
+    expect(offered()).toEqual(['A.Keep it (Recommended)', 'B.Drop it'])
+  })
+
+  it('keeps a single label when the matching raw option already says recommended', () => {
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          { questions: [{ choices: ['Keep it (recommended)', 'Drop it'], question: 'Pick one?' }] },
+          JSON.stringify({
+            outcome: 'timed_out',
+            responses: [
+              {
+                choices_offered: ['Keep it (recommended)', 'Drop it'],
+                choices_shown_same: true,
+                presented: true,
+                question: 'Pick one?',
+                status: 'unanswered',
+                user_response: null
+              }
+            ]
+          }),
+          'clarify-shown-same-labelled'
+        )}
+      />
+    )
+
+    expect(offered()).toEqual(['A.Keep it (Recommended)', 'B.Drop it'])
+  })
+
+  it('renders the shown question, not the raw one', () => {
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          { questions: [{ choices: ['Keep it', 'Drop it'], question: 'token sk-123?' }] },
+          JSON.stringify({
+            outcome: 'timed_out',
+            responses: [
+              {
+                choices_offered: ['Keep it', 'Drop it'],
+                choices_shown: ['Keep it (Recommended)', 'Drop it'],
+                presented: true,
+                question: 'token sk-123?',
+                question_shown: 'token sk-…?',
+                status: 'unanswered',
+                user_response: null
+              }
+            ]
+          }),
+          'clarify-shown-question'
+        )}
+      />
+    )
+
+    expect(screen.getByText('token sk-…?')).toBeTruthy()
+    expect(screen.queryByText('token sk-123?')).toBeNull()
+  })
+
+  it('makes the recommended row stand out however the agent spelled the label', () => {
+    renderUnanswered('timed_out', ['Close it (recommended)', 'Keep it'])
+    expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
+
+    const rows = [...document.querySelectorAll('[data-clarify-offered] li')]
+    expect(rows[0].className).toContain('text-(--ui-text-primary)')
+    expect(rows[1].className).not.toContain('text-(--ui-text-primary)')
+    cleanup()
+
+    renderUnanswered('timed_out', ['Close it (RECOMMENDED)', 'Keep it'])
+    expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
+  })
+
+  it('emphasizes only the first option, not a later one that says recommended', () => {
+    renderUnanswered('timed_out', ['Close it (Recommended)', 'Later (recommended)'])
+    expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Later (recommended)'])
+
+    const rows = [...document.querySelectorAll('[data-clarify-offered] li')]
+    expect(rows[0].className).toContain('text-(--ui-text-primary)')
+    expect(rows[1].className).not.toContain('text-(--ui-text-primary)')
+    cleanup()
+
+    renderUnanswered('timed_out', ['', 'One', 'Two (recommended)'])
+    expect(offered()).toEqual(['A.One', 'B.Two (recommended)'])
+    expect(document.querySelector('[data-clarify-offered] li')?.className).not.toContain('text-(--ui-text-primary)')
+  })
+
+  it('lists no options for a row after a sequential card stopped asking', () => {
+    renderUnanswered('timed_out', ['Close it (Recommended)', 'Keep it'], undefined, { presented: false })
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
+  it('shows the shortened notice even when no options are listed', () => {
+    const renderSettled = (outcome: string, status: string, user_response: null | string) =>
+      renderClarify(
+        <ClarifyTool
+          {...settledClarifyProps(
+            { questions: [{ choices: ['Close it', 'Keep it'], question: 'Close it?' }] },
+            JSON.stringify({
+              outcome,
+              responses: [
+                {
+                  choices_offered: ['Close it', 'Keep it'],
+                  choices_shown: ['Close it (Recommended)', 'Keep it'],
+                  presented: true,
+                  question: 'Close it?',
+                  question_shown: 'Close it?',
+                  status,
+                  user_response
+                }
+              ],
+              truncated: true
+            }),
+            `clarify-notice-${outcome}-${status}`
+          )}
+        />
+      )
+    renderSettled('submitted', 'answered', 'Close it')
+    expect(document.querySelector('[data-clarify-truncated]')).not.toBeNull()
+    cleanup()
+
+    renderSettled('cancelled', 'unanswered', null)
+    expect(document.querySelector('[data-clarify-truncated]')).not.toBeNull()
+  })
+
+  it('says the options were shortened when the gateway cut the result', () => {
+    renderUnanswered('timed_out', ['Close it… (Recommended)', 'Keep it…'], undefined, { truncated: true })
+    expect(screen.getByText('Text shortened — the full text is in the session history.')).toBeTruthy()
+    cleanup()
+
+    renderUnanswered('timed_out', ['Close it', 'Keep it'])
+    expect(document.querySelector('[data-clarify-truncated]')).toBeNull()
+  })
+
+  it('lists nothing on a timeout result stored before the card recorded its display copy', () => {
+    renderUnanswered('timed_out', ['password: hunter2hunter2', 'Keep it'], undefined, { legacy: true })
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
+  it('recommends nothing when one option was offered, and lists nothing for an open question', () => {
+    renderUnanswered('timed_out', ['Close it'])
+    expect(offered()).toEqual(['A.Close it'])
+    cleanup()
+
+    renderUnanswered('timed_out', null)
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
+  it('lists no options when the card was never delivered', () => {
+    renderUnanswered('undelivered', ['Close it (Recommended)', 'Keep it'])
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
+  it('keeps a question the user skipped short', () => {
+    renderUnanswered('cancelled', ['Close it (Recommended)', 'Keep it'])
+    expect(screen.getByText('Skipped')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
+  it('survives a malformed stored answer array', () => {
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          batchArgs(),
+          JSON.stringify({
+            outcome: 'submitted',
+            responses: [
+              {
+                choices_offered: ['red', 'blue'],
+                choices_shown: ['red (Recommended)', 'blue'],
+                presented: true,
+                question: 'Color?',
+                question_shown: 'Color?',
+                status: 'answered',
+                user_response: [null, 7, { toString: null }, 'red']
+              }
+            ]
+          }),
+          'clarify-malformed-answer'
+        )}
+      />
+    )
+    expect(screen.getByText('red')).toBeTruthy()
   })
 })
 
