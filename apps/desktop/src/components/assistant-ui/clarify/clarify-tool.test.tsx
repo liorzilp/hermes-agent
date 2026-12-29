@@ -1192,6 +1192,32 @@ describe('ClarifyTool batch card', () => {
     expect(offered()).toEqual(['A.password: *** (Recommended)', 'B.Keep it'])
   })
 
+  it('rebuilds the labelled display copy when the stored row says it matches the raw options', () => {
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          { questions: [{ choices: ['Keep it', 'Drop it'], question: 'Pick one?' }] },
+          JSON.stringify({
+            outcome: 'timed_out',
+            responses: [
+              {
+                choices_offered: ['Keep it', 'Drop it'],
+                choices_shown_same: true,
+                presented: true,
+                question: 'Pick one?',
+                status: 'unanswered',
+                user_response: null
+              }
+            ]
+          }),
+          'clarify-shown-same'
+        )}
+      />
+    )
+
+    expect(offered()).toEqual(['A.Keep it (Recommended)', 'B.Drop it'])
+  })
+
   it('renders the shown question, not the raw one', () => {
     renderClarify(
       <ClarifyTool

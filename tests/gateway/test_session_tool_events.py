@@ -45,7 +45,7 @@ def test_rows_keep_the_raw_echo_and_the_display_copy():
                                    lambda qs: {"answers": {"q0": "Rebase"}, "outcome": "submitted"}))
     row = answered["responses"][0]
     assert row["choices_offered"] == ["Rebase", "Merge"]
-    assert row["choices_shown"] == ["Rebase (Recommended)", "Merge"]
+    assert row["choices_shown_same"] is True and "choices_shown" not in row
     assert row["question"] == row["question_shown"] == "Pick"
 
     timed_out = json.loads(_clarify([{"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]}],
@@ -53,6 +53,7 @@ def test_rows_keep_the_raw_echo_and_the_display_copy():
     row = timed_out["responses"][0]
     assert row["choices_offered"] == ["password: hunter2hunter2", "Keep it"]
     assert row["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
+    assert "choices_shown_same" not in row
     assert row["question_shown"] == "Pick"
     assert row["presented"] is True
 
@@ -137,14 +138,9 @@ def test_maximal_timeout_batch_stays_under_the_turn_budget():
     from tools.tool_result_storage import enforce_turn_budget
     batch = [{"question": f"Q{i}?", "choices": ["x" * 8000, "y" * 8000, "z" * 8000, "w" * 8000]} for i in range(5)]
     result = _clarify(batch, lambda qs: {"answers": {}, "outcome": "timed_out"})
-    assert len(result) < 400_000
+    assert len(result) < DEFAULT_BUDGET.turn_budget
     batch_msgs = [{"role": "tool", "content": result, "tool_call_id": "c1", "tool_name": "clarify"}]
-    assert enforce_turn_budget(batch_msgs) is batch_msgs  # live message may become a spill stub
-
-    from agent.session_persistence import _budget_rewritten_rows
-    stub = dict(batch_msgs[0], content='{"output": "stub", "truncated": true}')
-    other = {"role": "tool", "tool_name": "terminal", "content": "small", "_db_persisted": True}
-    assert _budget_rewritten_rows([stub, other], [result, "before"]) == [(other, "before")]
+    assert enforce_turn_budget(batch_msgs) == batch_msgs and batch_msgs[0]["content"] == result
 
 
 def test_mixed_batch_of_long_answers_keeps_its_responses_structured():

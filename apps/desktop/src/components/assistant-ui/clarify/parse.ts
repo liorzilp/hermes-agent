@@ -79,7 +79,15 @@ function canonicalLabel(choice: string): string {
  */
 function shownChoices(item: Record<string, unknown>): string[] {
   if (!Array.isArray(item.choices_shown)) {
-    return []
+    if (item.choices_shown_same !== true || !Array.isArray(item.choices_offered)) {
+      return []
+    }
+
+    const offered = normalizeChoices(
+      item.choices_offered.filter((choice): choice is string => typeof choice === 'string' && choice.trim().length > 0)
+    )
+
+    return offered.length >= 2 ? [canonicalLabel(`${offered[0]} ${RECOMMENDED_LABEL}`), ...offered.slice(1)] : offered
   }
 
   const raw = item.choices_shown

@@ -153,7 +153,7 @@ class TestClarifyRecommendedLabel:
         response = result["responses"][0]
         assert response["user_response"] == "Rebase"
         assert response["choices_offered"] == ["Rebase", "Merge"]
-        assert response["choices_shown"] == ["Rebase (Recommended)", "Merge"]
+        assert response["choices_shown_same"] is True and "choices_shown" not in response
 
     def test_timed_out_row_carries_the_display_copy_once(self):
         result = _ask(lambda questions: _reply({}, outcome="timed_out"), [
@@ -164,16 +164,6 @@ class TestClarifyRecommendedLabel:
         assert response["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
         assert response["question_shown"] == "Pick" and response["presented"] is True
 
-    def test_result_carries_the_display_copy_the_card_showed(self):
-        """Raw echo kept; ``choices_shown`` is the display copy: masked secrets, labelled first."""
-        result = _ask(lambda questions: _reply({}, outcome="timed_out"), [
-            {"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]},
-        ])
-        response = result["responses"][0]
-        assert response["choices_offered"] == ["password: hunter2hunter2", "Keep it"]
-        assert response["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
-        assert response["question_shown"] == "Pick"
-        assert response["presented"] is True
 
     def test_multi_select_answers_strip_the_label(self):
         def cb(questions):

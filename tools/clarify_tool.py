@@ -110,10 +110,20 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
         back = dict(zip(seen["choices_offered"] or [], entry["choices_offered"] or []))
         if back and value:
             value = [back.get(v, v) for v in value] if isinstance(value, list) else back.get(value, value)
-        responses.append({"question": entry["question"], "question_shown": seen.get("question"),
-                          "choices_offered": entry["choices_offered"], "choices_shown": seen.get("choices"),
-                          "presented": presented is None or entry["qid"] in presented,
-                          "status": status, "user_response": value})
+        raw_choices = entry["choices_offered"] or []
+        shown_choices = seen.get("choices")
+        row = {"question": entry["question"], "question_shown": seen.get("question"),
+               "choices_offered": entry["choices_offered"],
+               "presented": (presented is None or entry["qid"] in presented)
+               if isinstance(presented, (list, tuple, set)) else True,
+               "status": status, "user_response": value}
+        if shown_choices == mark_recommended(list(raw_choices)):
+            # The display copy is just the labelled raw options: one small marker keeps a
+            # maximal result inside the turn budget; the card rebuilds the same label.
+            row["choices_shown_same"] = True
+        else:
+            row["choices_shown"] = shown_choices
+        responses.append(row)
     result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])

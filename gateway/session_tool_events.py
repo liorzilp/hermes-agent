@@ -44,6 +44,11 @@ def _clarify_event(text, limit):
         return None
     rows = [row for row in responses if isinstance(row, dict)]
     for row in rows:
+        if row.pop("choices_shown_same", False) and isinstance(row.get("choices_offered"), list):
+            offered = [str(choice) for choice in row["choices_offered"]]
+            if len(offered) >= 2 and not offered[0].lower().endswith(_RECOMMENDED.lower()):
+                offered[0] = f"{offered[0]} {_RECOMMENDED}"
+            row["choices_shown"] = offered
         row.pop("choices_offered", None)
         if "question_shown" in row:
             row.pop("question", None)
