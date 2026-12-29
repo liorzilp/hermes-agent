@@ -235,6 +235,40 @@ def test_a_repair_tail_whose_settlement_records_nothing_keeps_the_repair_owed(tm
     assert [f["step"] for f in _latest(tmp_path)["followups"]] == ["default_plugin_settlement"]
 
 
+def test_an_obstructed_repair_settlement_keeps_the_repair_owed(tmp_path, monkeypatch):
+    """A settlement that wrote its records but could not establish precedence over an unreadable
+    provisioning request it could not remove (``SETTLE_OBSTRUCTED``) has not discharged the repair
+    obligation: the surviving request may outrank the records once it is readable again. The repair
+    tail is not reported complete -- the step is recorded as a follow-up and stays owed so the next
+    launch settles the revision again."""
+    from hermes_cli import default_plugins, update_cmd, update_cmd_maint as maint
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from hermes_cli import update_windows_acl
+    monkeypatch.setattr(update_windows_acl, "repair_windows_home_acl", lambda: None)
+    for name in ("_verify_and_restore_state_dbs_post_update", "_invalidate_live_plugin_catalog_caches",
+                 "_print_bundled_skills_sync_report", "_sync_profiles_after_update"):
+        monkeypatch.setattr(maint, name, lambda: None)
+    monkeypatch.setattr("hermes_cli.gitlock.fetch_full_commit_graph", lambda *a, **kw: False)
+    monkeypatch.setattr("hermes_cli.model_catalog.seed_cache_from_checkout", lambda root: False)
+    monkeypatch.setattr("hermes_cli.git_commit_graph.spawn_commit_graph_refresh", lambda root: None)
+    monkeypatch.setattr(update_cmd, "_check_and_apply_config_migration", lambda **kwargs: None)
+    monkeypatch.setattr(maint, "_print_verified_update_completion", lambda message: True)
+    monkeypatch.setattr(maint, "_print_post_update_notices_and_self_heals", lambda: None)
+    monkeypatch.setattr(default_plugins, "settle_revision", lambda: "obstructed")  # SETTLE_OBSTRUCTED
+    update_receipt.begin_update_receipt()
+    owed: list = []
+
+    assert maint._run_post_update_maintenance(
+        assume_yes=True, gateway_mode=False, pre_update_snapshot_id=None,
+        had_desktop_app_before_update=False, pre_update_version=None, followups=owed,
+        install_default_plugins=False) is True
+    assert [step for step, _ in owed] == ["default_plugin_settlement"], owed
+    assert "could not establish precedence" in owed[0][1]
+    update_receipt.finalize_update_receipt("failed")
+    assert [f["step"] for f in _latest(tmp_path)["followups"]] == ["default_plugin_settlement"]
+
+
 def test_owed_restart_names_its_gateways_so_a_dead_fleet_cannot_discharge_it(tmp_path, monkeypatch):
     # A gateway that died at boot leaves no live row. An inventory-less obligation would be settled
     # by the gateway-less discharge, silencing the warning that replaces exit 1 under C3.

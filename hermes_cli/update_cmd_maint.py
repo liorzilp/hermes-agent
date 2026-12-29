@@ -1071,10 +1071,18 @@ def _run_post_update_maintenance(
         # then left owed (a follow-up; the tail's next run settles it) rather than reported complete,
         # and the owed repair's own pending-completion marker keeps the boot step deferring the default.
         def settle_default_plugins() -> None:
-            from hermes_cli.default_plugins import SETTLE_RECORDED, SETTLE_UNRECORDED, settle_revision
+            from hermes_cli.default_plugins import (
+                SETTLE_OBSTRUCTED, SETTLE_RECORDED, SETTLE_UNRECORDED, settle_revision)
             outcome = settle_revision()
             if outcome == SETTLE_UNRECORDED:
                 raise RuntimeError("the default-plugin repair deferral was recorded in neither the marker nor the stamp")
+            if outcome == SETTLE_OBSTRUCTED:
+                # The records defer provisioning, but a provisioning request they could not name (its
+                # bytes were unreadable) and could not remove may still outrank them once it is
+                # readable again: the obligation is not discharged, so the tail stays owed and its
+                # next run settles the revision again.
+                raise RuntimeError("the default-plugin repair settlement could not establish precedence over "
+                                   "an unreadable provisioning request; the repair stays owed")
             if outcome != SETTLE_RECORDED:
                 logger.debug("default plugin settlement recorded one of its two records only")
         owed_step("default_plugin_settlement", settle_default_plugins)

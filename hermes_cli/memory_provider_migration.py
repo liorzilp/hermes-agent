@@ -73,8 +73,13 @@ def _failure_count(stamp: Path) -> int:
 def _note_failure(home: Path, plugin: str) -> None:
     stamp = _failure_stamp(home, plugin)
     try:
+        count = _failure_count(stamp)
+        # A counter at or past the backoff cap already stands at the week-long window: saturate there
+        # before incrementing, so a convertible but very long counter (4,300 nines is within the
+        # interpreter's digit limit, its increment is not) cannot make str() raise and record no
+        # failure at all.
         stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(str(_failure_count(stamp) + 1), encoding="utf-8")
+        stamp.write_text(str(min(count, _MAX_FAILURES) + 1), encoding="utf-8")
     except (OSError, ValueError) as exc:  # a counter that cannot be read or written is bookkeeping only
         logger.debug("left-core retry stamp not written for %s: %s", home, exc)
 
