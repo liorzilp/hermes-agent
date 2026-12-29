@@ -67,7 +67,9 @@ function canonicalLabel(choice: string): string {
     return choice
   }
 
-  return `${trimmed.slice(0, -RECOMMENDED_LABEL.length).trimEnd()} ${RECOMMENDED_LABEL}`
+  const bare = trimmed.slice(0, -RECOMMENDED_LABEL.length).trimEnd()
+
+  return bare ? `${bare} ${RECOMMENDED_LABEL}` : RECOMMENDED_LABEL
 }
 
 /**

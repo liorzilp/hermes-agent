@@ -100,7 +100,8 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     ``question`` echo the raw text; ``choices_shown``/``question_shown`` are the display copy
     the card rendered (prose copy: masked secrets, escaped control bytes, first of two or
     more labelled) for settled surfaces. ``presented`` is false for a row after the card
-    stopped asking (a sequential callback lists the qids it put in front of the user)."""
+    stopped asking (a sequential callback lists the qids it put in front of the user; a
+    callback that reports none is assumed to have shown every question)."""
     answers = reply.get("answers") or {}
     presented = reply.get("presented")
     responses = []

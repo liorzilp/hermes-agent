@@ -1192,6 +1192,34 @@ describe('ClarifyTool batch card', () => {
     expect(offered()).toEqual(['A.password: *** (Recommended)', 'B.Keep it'])
   })
 
+  it('renders the shown question, not the raw one', () => {
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          { questions: [{ choices: ['Keep it', 'Drop it'], question: 'token sk-123?' }] },
+          JSON.stringify({
+            outcome: 'timed_out',
+            responses: [
+              {
+                choices_offered: ['Keep it', 'Drop it'],
+                choices_shown: ['Keep it (Recommended)', 'Drop it'],
+                presented: true,
+                question: 'token sk-123?',
+                question_shown: 'token sk-…?',
+                status: 'unanswered',
+                user_response: null
+              }
+            ]
+          }),
+          'clarify-shown-question'
+        )}
+      />
+    )
+
+    expect(screen.getByText('token sk-…?')).toBeTruthy()
+    expect(screen.queryByText('token sk-123?')).toBeNull()
+  })
+
   it('makes the recommended row stand out however the agent spelled the label', () => {
     renderUnanswered('timed_out', ['Close it (recommended)', 'Keep it'])
     expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
