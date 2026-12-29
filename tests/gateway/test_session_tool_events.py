@@ -139,9 +139,12 @@ def test_maximal_timeout_batch_stays_under_the_turn_budget():
     result = _clarify(batch, lambda qs: {"answers": {}, "outcome": "timed_out"})
     assert len(result) < 400_000
     batch_msgs = [{"role": "tool", "content": result, "tool_call_id": "c1", "tool_name": "clarify"}]
-    enforce_turn_budget(batch_msgs)
-    # The live message may become a spill stub to hold the turn budget; sync_rewritten_tool_rows
-    # skips clarify so the durable row keeps the structured result for reload.
+    assert enforce_turn_budget(batch_msgs) is batch_msgs  # live message may become a spill stub
+
+    from agent.session_persistence import _budget_rewritten_rows
+    stub = dict(batch_msgs[0], content='{"output": "stub", "truncated": true}')
+    other = {"role": "tool", "tool_name": "terminal", "content": "small", "_db_persisted": True}
+    assert _budget_rewritten_rows([stub, other], [result, "before"]) == [(other, "before")]
 
 
 def test_mixed_batch_of_long_answers_keeps_its_responses_structured():

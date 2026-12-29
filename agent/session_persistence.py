@@ -222,6 +222,18 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
     return row
 
 
+def _budget_rewritten_rows(batch: list[dict], contents_before: list[Any]) -> list[tuple[dict, Any]]:
+    """Rows the end-of-batch turn-budget rewrite carries onto storage. A clarify row is left
+    alone: the live message may become a spill stub (budget honoured), but the stored row
+    keeps the structured result so a reload still shows the settled clarify card."""
+    return [
+        (msg, before) for msg, before in zip(batch, contents_before)
+        if msg.get(_DB_PERSISTED_MARKER) and msg.get("role") == "tool"
+        and msg.get("content") != before
+        and msg.get("tool_name") != "clarify"
+    ]
+
+
 def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any]) -> int:
     """Carry an end-of-batch rewrite of already-flushed tool results (the turn budget's spill
     stubs) onto their durable rows; returns the rows rewritten.
@@ -239,9 +251,7 @@ def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any
     rewrite = getattr(session_db, "rewrite_pruned_rows", None)
     if getattr(agent, "_persist_disabled", False) or not session_id or (store is None and not callable(rewrite)):
         return 0
-    changed = [
-        (msg, before) for msg, before in zip(batch, contents_before)
-        if msg.get(_DB_PERSISTED_MARKER) and msg.get("role") == "tool" and msg.get("content") != before]
+    changed = _budget_rewritten_rows(batch, contents_before)
     if not changed:
         return 0
     rows = [(_db_flush_row(agent, {**msg, "content": before}, False), _db_flush_row(agent, msg, False))
