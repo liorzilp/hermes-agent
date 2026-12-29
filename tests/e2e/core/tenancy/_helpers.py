@@ -77,6 +77,16 @@ def hermetic_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, s
         # this HOME is the test's own tmp dir (asserted above).
         HERMES_STATE_DB_GUARD_BYPASS="1",
         HERMES_ACCEPT_HOOKS="1",
+        # No default-plugin boot install: the env strips HERMES_* (and so conftest's suite-wide
+        # HERMES_DISABLE_LAZY_INSTALLS=1), so a fresh fake HERMES_HOME makes the boot bootstrap's
+        # install_default_plugins step spawn the deliberately detached hermes_cli.default_plugins
+        # installer on every boot. On a Linux runner that installer commits a PM dependency
+        # environment under the fake home (installs/<key>/environments/<hash>/venv) holding only
+        # the plugin dependencies; the next boot's activate_dependencies then replaces the test
+        # venv's site-packages with it, so the gateway can no longer import aiohttp ("API Server:
+        # aiohttp not installed" / "No adapter could be created for any of the 1 configured
+        # platform(s)") and /health never binds. Sibling e2e harnesses opt out the same way.
+        HERMES_DISABLE_LAZY_INSTALLS="1",
     )
     env.update(extra or {})
     return env

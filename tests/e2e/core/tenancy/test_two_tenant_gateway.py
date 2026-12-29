@@ -61,7 +61,12 @@ class MultiplexGateway:
         for _ in range(3):
             offset = self.log_path.stat().st_size if self.log_path.exists() else 0
             self._spawn()
-            H.poll(lambda: self.healthy() or self._died(), 120, "multiplexed gateway /health")
+            try:
+                H.poll(lambda: self.healthy() or self._died(), 120, "multiplexed gateway /health")
+            except AssertionError as exc:
+                # A boot that never answers /health is diagnosed from the child's own log (the
+                # gateway is alive: it may have come up without a platform adapter at all).
+                raise AssertionError(f"{exc} (gateway rc={self.proc.poll()}); log tail:\n{self.tail()}") from None
             if self.proc.poll() is None or "already in use" not in self.tail(offset=offset):
                 break
             self._rebind(H.free_port())
