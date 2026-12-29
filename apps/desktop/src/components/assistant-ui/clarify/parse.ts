@@ -52,32 +52,27 @@ export interface ClarifyResponse {
 
 /**
  * The card's display copy travels in `choices_shown` (prose copy: masked secrets,
- * escaped control bytes, the recommended option labelled). Results stored before
- * that field existed keep only the raw options, so rebuild what the live card
- * labelled — the first of two or more (`tools/clarify_tool.py::mark_recommended`)
- * — and never promote a later option when the filter drops the first one.
+ * escaped control bytes, the recommended option labelled). A result stored
+ * without it lists no options rather than echo raw text the live card hid.
+ * `mark_recommended` keeps a model-written label's spelling, so canonicalize
+ * any trailing label to the one `ChoiceLabel` recognizes and emphasizes.
  */
-function labelRecommended(choices: unknown): string[] {
-  const offered = Array.isArray(choices)
-    ? choices.filter((choice): choice is string => typeof choice === 'string' && choice.trim().length > 0)
-    : []
-  const kept = normalizeChoices(offered)
+function canonicalLabel(choice: string): string {
+  const trimmed = choice.trimEnd()
 
-  if (kept.length === 0 || offered.length < 2 || kept[0] !== offered[0]) {
-    return kept
+  if (!trimmed.toLowerCase().endsWith(RECOMMENDED_LABEL.toLowerCase())) {
+    return choice
   }
 
-  const first = kept[0].trim()
-  const has = first.toLowerCase().endsWith(RECOMMENDED_LABEL.toLowerCase())
-  const bare = has ? first.slice(0, -RECOMMENDED_LABEL.length).trim() : first
-
-  return [`${bare} ${RECOMMENDED_LABEL}`, ...kept.slice(1)]
+  return `${trimmed.slice(0, -RECOMMENDED_LABEL.length).trimEnd()} ${RECOMMENDED_LABEL}`
 }
 
+/**
+ * A gateway batch card stops at the first unanswered question, so rows after it
+ * were never presented; their display copy still describes what was offered.
+ */
 function shownChoices(item: Record<string, unknown>): string[] {
-  return Array.isArray(item.choices_shown)
-    ? normalizeChoices(item.choices_shown)
-    : labelRecommended(item.choices_offered)
+  return Array.isArray(item.choices_shown) ? normalizeChoices(item.choices_shown).map(canonicalLabel) : []
 }
 
 /** Parse clarify tool JSON (`responses` array). */

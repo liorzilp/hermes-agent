@@ -1130,16 +1130,16 @@ describe('ClarifyTool batch card', () => {
     expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
 
-  const renderUnanswered = (outcome: string, choices: null | string[], shown?: null | string[]) =>
+  const renderUnanswered = (outcome: string, shown?: null | string[], raw: null | string[] = shown ?? null) =>
     renderClarify(
       <ClarifyTool
         {...settledClarifyProps(
-          { questions: [{ choices, question: 'Close it?' }] },
+          { questions: [{ choices: raw, question: 'Close it?' }] },
           JSON.stringify({
             outcome,
             responses: [
               {
-                choices_offered: choices,
+                choices_offered: raw,
                 ...(shown === undefined ? {} : { choices_shown: shown }),
                 question: 'Close it?',
                 status: 'unanswered',
@@ -1155,7 +1155,7 @@ describe('ClarifyTool batch card', () => {
   const offered = () => [...document.querySelectorAll('[data-clarify-offered] li')].map(row => row.textContent)
 
   it('keeps the options and the recommended one on a question that timed out', () => {
-    renderUnanswered('timed_out', ['Close it now', 'Keep it open'])
+    renderUnanswered('timed_out', ['Close it now (Recommended)', 'Keep it open'])
 
     expect(screen.getByText('No answer')).toBeTruthy()
     expect(offered()).toEqual(['A.Close it now (Recommended)', 'B.Keep it open'])
@@ -1163,29 +1163,35 @@ describe('ClarifyTool batch card', () => {
     expect(screen.queryAllByRole('button')).toEqual([])
   })
 
-  it('shows the display copy the card showed when the result carries it', () => {
-    renderUnanswered('timed_out', ['password: hunter2hunter2', 'Keep it'], ['password: *** (Recommended)', 'Keep it'])
+  it('shows the display copy the card showed', () => {
+    renderUnanswered('timed_out', ['password: *** (Recommended)', 'Keep it'], ['password: hunter2hunter2', 'Keep it'])
 
     expect(offered()).toEqual(['A.password: *** (Recommended)', 'B.Keep it'])
   })
 
-  it('labels the recommended option once, however the agent spelled it', () => {
-    renderUnanswered('timed_out', ['Close it (Recommended)', 'Keep it'])
+  it('makes the recommended row stand out however the agent spelled the label', () => {
+    renderUnanswered('timed_out', ['Close it (recommended)', 'Keep it'])
     expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
+
+    const rows = [...document.querySelectorAll('[data-clarify-offered] li')]
+    expect(rows[0].className).toContain('text-(--ui-text-primary)')
+    expect(rows[1].className).not.toContain('text-(--ui-text-primary)')
     cleanup()
 
-    renderUnanswered('timed_out', ['Close it (recommended)', 'Keep it'])
+    renderUnanswered('timed_out', ['Close it (RECOMMENDED)', 'Keep it'])
     expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
   })
 
-  it('never promotes a later option when the first one is filtered out', () => {
+  it('never promotes a later option when the filtered first one was the recommended one', () => {
     const huge = '😀'.repeat(5000)
-    renderUnanswered('timed_out', [huge, 'Keep it', 'Close it'])
+    renderUnanswered('timed_out', [`${huge} (Recommended)`, 'Keep it', 'Close it'])
     expect(offered()).toEqual(['A.Keep it', 'B.Close it'])
-    cleanup()
+  })
 
-    renderUnanswered('timed_out', ['Close it', huge])
-    expect(offered()).toEqual(['A.Close it (Recommended)'])
+  it('lists nothing on a timeout result stored before the card recorded its display copy', () => {
+    renderUnanswered('timed_out', undefined, ['password: hunter2hunter2', 'Keep it'])
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
 
   it('recommends nothing when one option was offered, and lists nothing for an open question', () => {
@@ -1199,7 +1205,7 @@ describe('ClarifyTool batch card', () => {
   })
 
   it('keeps a question the user skipped short', () => {
-    renderUnanswered('cancelled', ['Close it', 'Keep it'])
+    renderUnanswered('cancelled', ['Close it (Recommended)', 'Keep it'])
     expect(screen.getByText('Skipped')).toBeTruthy()
     expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
