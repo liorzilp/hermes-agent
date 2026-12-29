@@ -154,6 +154,15 @@ class TestClarifyRecommendedLabel:
         assert response["user_response"] == "Rebase"
         assert response["choices_offered"] == ["Rebase", "Merge"]
 
+    def test_result_echoes_the_display_copy_the_card_showed(self):
+        """``choices_shown`` keeps what the card rendered: masked secrets, labelled first."""
+        result = _ask(lambda questions: _reply({}, outcome="timed_out"), [
+            {"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]},
+        ])
+        response = result["responses"][0]
+        assert response["choices_offered"] == ["password: hunter2hunter2", "Keep it"]
+        assert response["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
+
     def test_multi_select_answers_strip_the_label(self):
         def cb(questions):
             return _reply({"q0": questions[0]["choices"][:2]})

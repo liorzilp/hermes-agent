@@ -1130,14 +1130,22 @@ describe('ClarifyTool batch card', () => {
     expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
 
-  const renderUnanswered = (outcome: string, choices: null | string[]) =>
+  const renderUnanswered = (outcome: string, choices: null | string[], shown?: null | string[]) =>
     renderClarify(
       <ClarifyTool
         {...settledClarifyProps(
           { questions: [{ choices, question: 'Close it?' }] },
           JSON.stringify({
             outcome,
-            responses: [{ choices_offered: choices, question: 'Close it?', status: 'unanswered', user_response: null }]
+            responses: [
+              {
+                choices_offered: choices,
+                ...(shown === undefined ? {} : { choices_shown: shown }),
+                question: 'Close it?',
+                status: 'unanswered',
+                user_response: null
+              }
+            ]
           }),
           `clarify-${outcome}`
         )}
@@ -1155,6 +1163,12 @@ describe('ClarifyTool batch card', () => {
     expect(screen.queryAllByRole('button')).toEqual([])
   })
 
+  it('shows the display copy the card showed when the result carries it', () => {
+    renderUnanswered('timed_out', ['password: hunter2hunter2', 'Keep it'], ['password: *** (Recommended)', 'Keep it'])
+
+    expect(offered()).toEqual(['A.password: *** (Recommended)', 'B.Keep it'])
+  })
+
   it('labels the recommended option once, however the agent spelled it', () => {
     renderUnanswered('timed_out', ['Close it (Recommended)', 'Keep it'])
     expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
@@ -1162,6 +1176,16 @@ describe('ClarifyTool batch card', () => {
 
     renderUnanswered('timed_out', ['Close it (recommended)', 'Keep it'])
     expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
+  })
+
+  it('never promotes a later option when the first one is filtered out', () => {
+    const huge = '😀'.repeat(5000)
+    renderUnanswered('timed_out', [huge, 'Keep it', 'Close it'])
+    expect(offered()).toEqual(['A.Keep it', 'B.Close it'])
+    cleanup()
+
+    renderUnanswered('timed_out', ['Close it', huge])
+    expect(offered()).toEqual(['A.Close it (Recommended)'])
   })
 
   it('recommends nothing when one option was offered, and lists nothing for an open question', () => {

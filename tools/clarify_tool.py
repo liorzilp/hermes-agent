@@ -96,7 +96,10 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     """Result JSON from a callback reply ``{"answers": {qid: raw | None}, "outcome", "notice"?}``:
     every response carries ``status`` and ``user_response`` (null unless answered); ``outcome``
     says how the wait ended and ``notice`` (surface-supplied) says why. A picked display-copy
-    choice (from ``shown``) maps back to the raw choice by position."""
+    choice (from ``shown``) maps back to the raw choice by position. ``choices_shown`` is the
+    display copy the card showed (prose copy with the recommendation label) so settled
+    surfaces can list the options as they were offered without echoing secrets or control
+    bytes the model never saw."""
     answers = reply.get("answers") or {}
     responses = []
     for entry, seen in zip(normalized, shown or normalized):
@@ -105,6 +108,7 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
         if back and value:
             value = [back.get(v, v) for v in value] if isinstance(value, list) else back.get(value, value)
         responses.append({"question": entry["question"], "choices_offered": entry["choices_offered"],
+                          "choices_shown": seen["choices"],
                           "status": status, "user_response": value})
     result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
     if reply.get("notice"):

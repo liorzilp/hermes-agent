@@ -51,21 +51,33 @@ export interface ClarifyResponse {
 }
 
 /**
- * The stored result keeps the options without the label the live card had
- * (`tools/clarify_tool.py::mark_recommended`: the first of two or more).
+ * The card's display copy travels in `choices_shown` (prose copy: masked secrets,
+ * escaped control bytes, the recommended option labelled). Results stored before
+ * that field existed keep only the raw options, so rebuild what the live card
+ * labelled — the first of two or more (`tools/clarify_tool.py::mark_recommended`)
+ * — and never promote a later option when the filter drops the first one.
  */
-function labelRecommended(choices: string[]): string[] {
-  const [first, ...rest] = choices
+function labelRecommended(choices: unknown): string[] {
+  const offered = Array.isArray(choices)
+    ? choices.filter((choice): choice is string => typeof choice === 'string' && choice.trim().length > 0)
+    : []
+  const kept = normalizeChoices(offered)
 
-  if (!first || rest.length === 0) {
-    return choices
+  if (kept.length === 0 || offered.length < 2 || kept[0] !== offered[0]) {
+    return kept
   }
 
-  const labelled = first.trim()
-  const bare = labelled.slice(0, -RECOMMENDED_LABEL.length)
-  const has = labelled.slice(bare.length).toLowerCase() === RECOMMENDED_LABEL.toLowerCase()
+  const first = kept[0].trim()
+  const has = first.toLowerCase().endsWith(RECOMMENDED_LABEL.toLowerCase())
+  const bare = has ? first.slice(0, -RECOMMENDED_LABEL.length).trim() : first
 
-  return [`${has ? bare.trim() : labelled} ${RECOMMENDED_LABEL}`, ...rest]
+  return [`${bare} ${RECOMMENDED_LABEL}`, ...kept.slice(1)]
+}
+
+function shownChoices(item: Record<string, unknown>): string[] {
+  return Array.isArray(item.choices_shown)
+    ? normalizeChoices(item.choices_shown)
+    : labelRecommended(item.choices_offered)
 }
 
 /** Parse clarify tool JSON (`responses` array). */
@@ -84,7 +96,7 @@ export function readClarifyResult(result: unknown): { outcome?: string; response
 
     return {
       answer: Array.isArray(answer) ? answer.map(String) : typeof answer === 'string' ? answer : undefined,
-      choices: labelRecommended(normalizeChoices(item.choices_offered)),
+      choices: shownChoices(item),
       question: stringField(item, 'question'),
       unanswered: item.status === 'unanswered'
     }
