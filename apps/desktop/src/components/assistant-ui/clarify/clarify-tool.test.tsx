@@ -1114,8 +1114,20 @@ describe('ClarifyTool batch card', () => {
           JSON.stringify({
             outcome: 'submitted',
             responses: [
-              { choices_offered: ['red', 'blue'], question: 'Color?', status: 'answered', user_response: 'red' },
-              { choices_offered: ['red', 'blue'], question: 'Name?', status: 'skipped', user_response: null }
+              {
+                choices_offered: ['red', 'blue'],
+                choices_shown: ['red (Recommended)', 'blue'],
+                question: 'Color?',
+                status: 'answered',
+                user_response: 'red'
+              },
+              {
+                choices_offered: ['red', 'blue'],
+                choices_shown: ['red (Recommended)', 'blue'],
+                question: 'Name?',
+                status: 'skipped',
+                user_response: null
+              }
             ]
           }),
           'clarify-batch-settled'
