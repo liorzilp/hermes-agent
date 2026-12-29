@@ -37,6 +37,59 @@ def _reply(turn: int) -> str:
     return "\n".join(" ".join(words[j:j + 21]) for j in range(0, len(words), 21))
 
 
+# The streaming partial-line preview (`… <tail of the unfinished line>`) is the only chrome that
+# writes an ellipsis followed by a space; the status bar's shortened cwd writes `…` with no space
+# (`…p_each_transcr0/work`). A resize mid-stream can leave one preview row behind in scrollback
+# (#95375): benign chrome, but its words mirror the line being streamed and must not be counted.
+# Match the marker, never the row's first glyph: the classic layout paints a bare `… <preview>`
+# row, the glyph layout embeds the same text in its top rule (`── ⠴ … <preview> · 2s ──── title ─`).
+_PREVIEW_MARK = "\u2026 "
+
+
+def split_transcript(transcript: str) -> tuple[list[str], str]:
+    """Split a captured tmux transcript into its stale streaming-preview rows and the transcript.
+
+    Returns ``(stale_preview_rows, committed_transcript)``: the first are the benign leftovers of
+    #95375 (a preview painted as tmux narrowed is left rather than erased), the second is what the
+    transcript assertions count words in. Only the preview marker decides the split, so the same
+    preview row is recognised inside whichever chrome layout painted it.
+    """
+    lines = transcript.split("\n")
+    stale = [line for line in lines if _PREVIEW_MARK in line]
+    return stale, "\n".join(line for line in lines if _PREVIEW_MARK not in line)
+
+
+def test_stale_preview_rows_leave_the_word_count_to_the_transcript() -> None:
+    """A mid-stream resize's leftover preview row is excluded in either layout's chrome.
+
+    CI job 162149090568 (2026-12-29) flagged the second turn's tail (`t2w033..t2w040`): the glyph
+    layout kept the preview as its top rule, which starts with the rule, not `…`, so the eight
+    words it mirrors were counted twice while the transcript itself was complete (no line lost).
+    """
+    reply = _reply(2).split("\n")
+    preview = " ".join(f"t2w{i:03d}" for i in range(33, 41))
+    glyph_row = (
+        "\u2500\u2500 \u2834 \u2026  t2w033 t2w034 t2w035 t2w036 t2w037 t2w038 t2w039 t2w040 t2w "
+        "\u00b7 2s " + "\u2500" * 22 + " Scri"
+    )  # exact row from the failing CI transcript (100 columns = the drag's last width)
+    classic_row = f"  \u2026 {preview}  (  2.3s \u00b7 \u2193 40 tok)"
+    transcript = "\n".join([
+        "Welcome to Hermes Agent! Type your message or /help for commands.",
+        *reply,
+        glyph_row,
+        classic_row,
+        " \u2624 fake-model \u00b7 0% \u00b7 31s \u00b7 \u26a0 YOLO \u00b7 \u2026p_each_transcr0/work",
+    ])
+    stale, committed = split_transcript(transcript)
+    assert stale == [glyph_row, classic_row]  # the status bar's `…cwd` is not a preview row
+    expected = {f"t2w{i:03d}" for i in range(WORDS[2])}
+    words = Counter(re.findall(r"\bt\dw\d{3}\b", committed))
+    assert sorted(w for w in expected if words[w] != 1) == []
+    # The exclusion is not a blanket pass: a genuinely lost transcript word still fails the count.
+    lost = Counter(re.findall(r"\bt\dw\d{3}\b", committed.replace("t2w150", "", 1)))
+    assert sorted(w for w in expected if lost[w] != 1) == ["t2w150"]
+
+
 def test_resizes_keep_each_transcript_line_once_in_tmux_scrollback(tmp_path: Path) -> None:
     require_tmux()
     sock = f"hermes-e2e-{uuid.uuid4().hex[:8]}"
@@ -139,10 +192,9 @@ def test_resizes_keep_each_transcript_line_once_in_tmux_scrollback(tmp_path: Pat
     # A streaming-preview row painted as tmux narrowed may have been re-wrapped or clipped: it is
     # left rather than erased (a stale chrome row is benign, an erased transcript row is lost) —
     # at most one per mid-stream recovery: the drag's and each step's (#95375).
-    lines = final.split("\n")
-    stale_preview = [line for line in lines if line.lstrip().startswith("\u2026")]
+    stale_preview, committed = split_transcript(final)
     assert len(stale_preview) <= 3, final
-    words = Counter(re.findall(r"\bt\dw\d{3}\b", "\n".join(ln for ln in lines if ln not in stale_preview)))
+    words = Counter(re.findall(r"\bt\dw\d{3}\b", committed))
     expected = {f"t{t}w{i:03d}" for t, n in WORDS.items() for i in range(n)}
     assert sorted(w for w in expected if words[w] != 1) == [], final
     assert [final.count(f"zq{t}q") for t in WORDS] == [1, 1, 1], final
