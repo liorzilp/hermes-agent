@@ -12,8 +12,12 @@ maintenance tail, in the foreground, for every profile home). Installs that neve
 (bundled Desktop, Docker, Nix, Termux) and a newly created profile start a detached child instead
 (:func:`spawn_install`), so neither a start nor a create waits on git and dependency installs: the
 boot bootstrap starts it once per installed revision and on later starts until a child reports every
-default settled. Nothing is fetched where ``security.allow_lazy_installs`` is off, and a failed
-attempt backs the next one off (an hour, doubling to a week).
+default settled. The interrupted-update repair tail (``--finish-update``) installs nothing: it
+settles the revision for that boot step (:func:`settle_revision`), so a gateway start that finishes
+an owed tail spawns no installer and builds no dependency generation (#123340), and the next
+foreground pass installs whatever default a home still lacks. Nothing is fetched where
+``security.allow_lazy_installs`` is off, and a failed attempt backs the next one off (an hour,
+doubling to a week).
 """
 
 from __future__ import annotations
@@ -316,9 +320,32 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
     return outcome
 
 
+def settle_revision() -> bool:
+    """Record this revision settled for the boot step without provisioning anything.
+
+    The repair tail that finishes an interrupted update (``--finish-update``) installs no catalog
+    default plugin: a default installed at launch time is a new plugin workspace member (a new
+    dependency generation), and finishing an owed tail must build none (#123340). The boot
+    bootstrap's own step would otherwise find this revision unsettled and spawn the detached
+    installer on that same launch, so the repair tail settles the revision here: no restart of this
+    revision spawns an installer. The next foreground pass (a fresh install, ``hermes update``)
+    still installs any default a home lacks. Returns False when the install has no readable
+    identity; the boot step then decides for itself.
+    """
+    from pm.environments import dependency_home_root
+    identity = _identity()
+    if not identity:
+        return False
+    settled = _state(Path(dependency_home_root()), "settled")
+    settled.parent.mkdir(parents=True, exist_ok=True)
+    settled.write_text(identity, encoding="utf-8")
+    return True
+
+
 def step_install_default_plugins() -> dict:
     """Boot-bootstrap step, never blocking the start: owed (later starts re-check, without network) until a
-    child reports every default settled for this revision; an owed start outside the backoff starts one."""
+    child reports every default settled for this revision, or a repair tail settles the revision without
+    installing (:func:`settle_revision`); an owed start outside the backoff starts one."""
     from pm.environments import dependency_home_root
     from pm.plugins_state import dependency_homes
     try:

@@ -1055,13 +1055,19 @@ def _run_post_update_maintenance(
     ))
     # Catalog plugins marked ``default: true`` that a profile never had: a fresh install's home, or a
     # default added since the last update. A failed fetch is retried from a later boot, so nothing is owed.
-    # Provisioning, not repair: an interrupted-update repair tail (``--finish-update``) skips this,
-    # because installing a plugin is a dependency change and finishing an owed tail must not move the
-    # selected generation (the boot bootstrap settles defaults asynchronously).
+    # Provisioning, not repair: a default installed at launch time is a new plugin member, hence a new
+    # dependency generation, so an interrupted-update repair tail (``--finish-update``) installs none and
+    # settles the revision for the boot bootstrap instead: that step then spawns no detached installer
+    # either, so no restart of this revision builds a generation (#123340). The next foreground pass
+    # (a fresh install, ``hermes update``) still installs any default a home lacks.
     if install_default_plugins:
         with _best_effort('Default plugin install failed: %s'):
             from hermes_cli.default_plugins import install_and_record
             install_and_record()
+    else:
+        with _best_effort('Settling the revision for default plugins failed: %s'):
+            from hermes_cli.default_plugins import settle_revision
+            settle_revision()
 
     print()
     update_complete = _print_verified_update_completion(completion_message or _update_complete_message(pre_update_version))

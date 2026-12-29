@@ -275,3 +275,63 @@ def test_a_retry_that_removed_our_leftover_and_then_failed_stays_owed(tmp_path, 
     assert default_plugins.install_defaults(home, entries=entries)["owed"] == ["accent-picker"]
     assert attempts == ["accent-picker"] * 3, "a tree we removed was read as the user's removal"
 
+
+def test_the_repair_tail_settles_an_unsettled_revision_before_the_boot_step_can_spawn(tmp_path, monkeypatch):
+    """#123340 on a genuinely unsettled home: fetch allowed, the settled stamp missing or naming the
+    revision before this update, the catalog default never installed. The repair tail provisions
+    nothing and settles the revision, so the boot step that runs later in the same launch spawns no
+    installer -- a default installed at launch time is a plugin workspace member, hence a new
+    dependency generation. The deferral is per revision: the next revision (or a new profile) still
+    reaches the installer, which installs the default and settles that revision with it."""
+    import subprocess
+
+    import hermes_cli.plugin_catalog
+    import pm.environments
+    import pm.plugins_state
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)  # fetch allowed
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(hermes_cli.plugin_catalog, "fetch_live_catalog",
+                        lambda **kwargs: {"entries": [{"name": "accent-picker"}]})
+    entries = [_entry("accent-picker")]
+    monkeypatch.setattr(default_plugins, "default_entries", lambda: list(entries))
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(pm.plugins_state, "dependency_homes", lambda: [home])
+    installs: list[str] = []
+
+    def install_into(h, consent=None):
+        def install(name, discard=None):
+            installs.append(name)
+            (h / "plugins" / name).mkdir(parents=True, exist_ok=True)
+            return {"ok": True}
+        return install
+    monkeypatch.setattr(lcm, "_install_into", install_into)
+    children: list = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kwargs: children.append(argv))
+    stamp = default_plugins._state(Path(pm.environments.dependency_home_root()), "settled")
+    stamp.unlink(missing_ok=True)
+
+    # Unsettled, no repair: the boot step is owed and spawns the installer.
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1 and installs == [], "the boot step installed in the foreground"
+
+    # The interrupted update left the stamp naming the revision before it; the repair tail settles
+    # this one without installing, and the boot step that follows spawns nothing.
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text("rev-1", encoding="utf-8")
+    children.clear()
+    assert default_plugins.settle_revision() is True
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-2", "the repair tail did not settle this revision"
+    assert default_plugins.step_install_default_plugins() == {"ok": True}, "the boot step spawned an installer"
+    assert children == [] and installs == [], "an owed tail provisioned a default plugin (a dependency generation)"
+
+    # A later revision is owed again, and the detached child it starts installs the default and
+    # settles that revision -- the settled home is never permanent.
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-3")
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1
+    assert default_plugins._run_child() == 0
+    assert installs == ["accent-picker"]
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-3"
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+

@@ -57,8 +57,10 @@ def complete_source_checkout(
 
     ``repair`` is the launcher's finish of an interrupted update (``--finish-update``): the same
     tail, but repair work only, so it installs no first-run catalog default plugin (a provisioning
-    step whose plugin is a new dependency generation; the boot bootstrap's own step still settles
-    it asynchronously, and a gateway start over the owed tail must not build a generation).
+    step whose plugin is a new dependency generation) and settles the revision for the boot
+    bootstrap's own default-plugin step, so that step spawns no detached installer on the same
+    launch either: a gateway start over the owed tail builds no generation (#123340), and the next
+    foreground pass (a fresh install, ``hermes update``) still installs any default a home lacks.
 
     Every step runs even when an earlier one failed; each failure is printed as ``⚠``,
     recorded on the open update receipt and appended to ``followups`` as ``(step, reason)``.

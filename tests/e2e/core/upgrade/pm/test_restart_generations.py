@@ -9,6 +9,7 @@ on later starts (#123340: it re-ran it, building a new generation, on every rest
 
 from __future__ import annotations
 
+import json
 import shutil
 
 import pytest
@@ -39,6 +40,15 @@ def home(tmp_path_factory, provider):
     sb, _origin = P.install_head(root)
     P.configure(sb, provider.base_url)
     return {"sb": sb}
+
+
+def _new_revision(sb: I.Sandbox) -> str:
+    """Move the sandbox checkout to a NEW revision without touching dependencies (an empty commit):
+    the tree an interrupted update leaves, the previous revision's settled stamp and boot record
+    still in place."""
+    I.git("commit", "-q", "--allow-empty", "-m", "release: e2e interrupted-update revision",
+          cwd=sb.checkout, env=dict(sb.env))
+    return I.git("rev-parse", "HEAD", cwd=sb.checkout)
 
 
 def test_restarts_never_build_or_accumulate_generations(home, provider):
@@ -73,3 +83,41 @@ def test_gateway_restarts_with_an_owed_tail_do_not_rebuild(home):
     assert not grown, f"gateway restarts built dependency generations: {before} -> {grown}\n" + P.diagnostics(sb)
     assert not boots[0]["pending"], f"the first gateway start left the owed tail pending: {boots}"
     assert not any(b["tail"] for b in boots[1:]), f"every gateway start re-runs the source-update tail: {boots}"
+
+
+def test_an_unsettled_revision_builds_no_generation_on_the_owed_tail_launch(home):
+    """#123340 on a genuinely unsettled home: an interrupted update to a NEW revision. The settled
+    stamp still names the previous revision, fetching is allowed (``P.lazy_env``), and the catalog
+    default plugin the hermetic install never fetched is still owed. The repair tail installs no
+    default and settles this revision, so the boot bootstrap spawns no detached installer on the
+    same launch: no generation is built and the default stays owed for the next foreground pass."""
+    sb = home["sb"]
+    P.arm_pending_tail(sb)
+    revision = _new_revision(sb)
+    stamp = sb.hermes_home / "cache" / "default-plugins.settled"
+    assert stamp.is_file() and stamp.read_text(encoding="utf-8").strip() not in ("", revision), \
+        "the settled stamp must still name the revision before the interrupted update"
+    before = P.generations(sb)
+    gw = P.Gateway(sb, P.lazy_env(sb), sb.root / "gc-gateway-new-revision.log")
+    try:
+        gw.wait_running()
+    finally:
+        gw.stop()
+    assert P.generations(sb) == before, (
+        f"the owed-tail launch over an unsettled revision built a generation: {before} -> {P.generations(sb)}\n"
+        + P.diagnostics(sb))
+    assert not P.pending_marker(sb).exists(), "the first gateway start left the owed tail pending"
+    assert stamp.read_text(encoding="utf-8").strip() == revision, \
+        "the repair tail did not settle this revision for the boot step"
+    assert not (sb.hermes_home / "logs" / "default-plugins.log").exists(), \
+        "the boot step spawned the detached default-plugin installer on the owed-tail launch"
+    probe = ("import json, os; from pathlib import Path; "
+             "from hermes_cli.default_plugins import _recorded, default_entries; "
+             "print(json.dumps({'defaults': [e.name for e in default_entries()], "
+             "'recorded': sorted(_recorded(Path(os.environ['HERMES_HOME'])))}))")
+    cp = P.ok(sb.run([sb.python, "-c", probe], env=P.lazy_env(sb), cwd=sb.checkout, timeout=180),
+              "could not read the catalog defaults of the sandbox home")
+    catalog = json.loads(cp.stdout.strip().splitlines()[-1])
+    assert catalog["defaults"], "no catalog default plugin is reachable: the home was not genuinely unsettled"
+    assert not set(catalog["defaults"]) & set(catalog["recorded"]), \
+        "the launch provisioned a catalog default plugin: it built the generation it must not build"
