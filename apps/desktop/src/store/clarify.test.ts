@@ -160,6 +160,12 @@ describe('normalizeChoices', () => {
     expect(normalizeChoices(['a', long, atCap, over])).toEqual(['a', long, atCap])
   })
 
+  it('measures the cap in code points, as the clarify tool does, so emoji options are kept', () => {
+    const emojiAtCap = '😀'.repeat(8000)
+    const emojiOver = '😀'.repeat(8001)
+    expect(normalizeChoices([emojiAtCap, emojiOver])).toEqual([emojiAtCap])
+  })
+
   it('measures the cap on the bare text, discounting the (Recommended) label', () => {
     const atCap = 'x'.repeat(8000) + ' (Recommended)'
     expect(normalizeChoices([atCap])).toEqual([atCap])

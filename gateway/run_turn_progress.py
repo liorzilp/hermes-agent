@@ -116,7 +116,7 @@ def _tool_complete_payload(call_id, tool_name, args, result, *, is_error=None, v
         from agent.display import _detect_tool_failure
         is_error = _detect_tool_failure(tool_name, result)[0]
     payload = {**_tool_lifecycle_payload(call_id, tool_name, args), "is_error": bool(is_error),
-               "result": bounded_result(result, is_error)}
+               "result": bounded_result(result, is_error, tool_name=tool_name)}
     if verbose:
         from tui_gateway.tool_progress import _tool_result_text
         payload["result_text"] = _tool_result_text(result)

@@ -51,7 +51,9 @@ export const MAX_CHOICE_CHARS = 8000
  * Validate and normalize a choices array.
  *
  * Keeps non-blank strings (newlines allowed) whose bare text is within
- * MAX_CHOICE_CHARS; drops everything else and returns an empty array when
+ * MAX_CHOICE_CHARS code points — the unit the clarify tool counts at the source
+ * (JS .length counts UTF-16 units and would drop valid emoji options); drops
+ * everything else and returns an empty array when
  * nothing usable survives — the caller then falls back to a free-text
  * answer instead of dead buttons.
  */
@@ -61,7 +63,8 @@ export function normalizeChoices(choices: unknown): string[] {
   }
 
   return choices.filter(
-    (c): c is string => typeof c === 'string' && c.trim().length > 0 && bareChoice(c).length <= MAX_CHOICE_CHARS
+    (c): c is string =>
+      typeof c === 'string' && c.trim().length > 0 && [...bareChoice(c)].length <= MAX_CHOICE_CHARS
   )
 }
 

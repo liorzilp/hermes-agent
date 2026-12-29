@@ -12,6 +12,8 @@ import { ChoiceLabel, letterFor } from './core/choice-row'
 import { ClarifyLine, ClarifyShell } from './core/shell'
 import { readClarifyResult } from './parse'
 
+const answerText = (answer: string | string[] | undefined) => (Array.isArray(answer) ? answer.join(', ') : (answer ?? ''))
+
 /** Settled batch card: every question with its locked (or absent) answer. */
 export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
   const { t } = useI18n()
@@ -25,10 +27,13 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
     return <ToolFallback {...props} />
   }
 
+  const showsOptions =
+    !cancelled && responses.some(row => !answerText(row.answer).trim() && row.unanswered && row.choices.length > 0)
+
   return (
     <ClarifyShell className="my-1.5 grid gap-2.5" data-clarify-settled="">
       {responses.map((row, index) => {
-        const answer = Array.isArray(row.answer) ? row.answer.join(', ') : (row.answer ?? '')
+        const answer = answerText(row.answer)
         const blank = !answer.trim()
         const unanswered = blank && row.unanswered && !cancelled
 
@@ -71,7 +76,7 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
           </div>
         )
       })}
-      {truncated ? (
+      {truncated && showsOptions ? (
         <p className="text-(--ui-text-tertiary)" data-clarify-truncated="">
           {copy.shortened}
         </p>

@@ -1,7 +1,6 @@
-"""Viewer tool-event budget: a JSON result that overflows the 64 KiB event cap keeps its
-structure — keys, statuses, answers — and shortens its longest strings instead of losing
-every field to the generic truncation wrapper (a big clarify batch used to fall back to a
-generic tool row and drop the answer and its options)."""
+"""Viewer tool-event budget: a clarify result over the 64 KiB event cap keeps its
+structure — dropping the duplicate raw ``choices_offered`` echo first and shortening
+only the longest display options — instead of losing every field to the wrapper."""
 import json
 
 from gateway.session_tool_events import MAX_TOOL_EVENT_CHARS, _shrink_text, bounded_result
@@ -9,7 +8,7 @@ from gateway.session_tool_events import MAX_TOOL_EVENT_CHARS, _shrink_text, boun
 
 def test_small_result_is_untouched():
     text = '{"responses": [{"status": "answered"}]}'
-    assert bounded_result(text, False) == text
+    assert bounded_result(text, False, tool_name="clarify") == text
 
 
 def test_non_json_over_budget_still_uses_the_truncation_wrapper():
@@ -17,10 +16,17 @@ def test_non_json_over_budget_still_uses_the_truncation_wrapper():
     assert out == {"output": "x" * (MAX_TOOL_EVENT_CHARS // 2), "truncated": True}
 
 
-def test_shrink_keeps_a_trailing_recommendation_label():
+def test_other_tools_keep_the_truncation_wrapper():
+    text = json.dumps({"a": "x" * (MAX_TOOL_EVENT_CHARS + 1)})
+    out = json.loads(bounded_result(text, False, tool_name="web_extract"))
+    assert set(out) == {"output", "truncated"} and out["truncated"] is True
+
+
+def test_shrink_keeps_a_trailing_recommendation_label_in_any_spelling():
     shrunk = _shrink_text("x" * 1000 + " (Recommended)")
     assert shrunk.endswith("… (Recommended)") and len(shrunk) < 1000
     assert _shrink_text("y" * 1000 + " (recommended)").endswith("… (recommended)")
+    assert _shrink_text("Ship(recommended)").endswith("(recommended)")
 
 
 def _large_clarify_result():
@@ -32,20 +38,69 @@ def _large_clarify_result():
     return clarify_tool(questions, callback=lambda qs: {"answers": {"q0": "a"}, "outcome": "timed_out"})
 
 
-def test_large_clarify_result_keeps_its_structure_within_the_budget():
+def _maximal_batch(answer, outcome):
+    from tools.clarify_tool import clarify_tool
+    batch = [{"question": f"Q{i}?", "choices": ["x" * 8000, "y" * 8000, "z" * 8000, "w" * 8000]} for i in range(5)]
+    return clarify_tool(batch, callback=lambda qs: {"answers": {"q0": answer} if answer else {}, "outcome": outcome})
+
+
+def test_oversized_clarify_result_drops_the_raw_echo_and_keeps_options_whole():
     result = _large_clarify_result()
     assert len(result) > MAX_TOOL_EVENT_CHARS
-    bounded = bounded_result(result, False)
+    bounded = bounded_result(result, False, tool_name="clarify")
     assert len(bounded) <= MAX_TOOL_EVENT_CHARS
 
     event = json.loads(bounded)
-    assert event["truncated"] is True and event["outcome"] == "timed_out"
+    assert "truncated" not in event and event["outcome"] == "timed_out"
     responses = event["responses"]
     assert [row["status"] for row in responses] == ["answered", "unanswered"]
     assert responses[0]["user_response"] == "a"
+    assert all("choices_offered" not in row for row in responses)
     shown = responses[1]["choices_shown"]
-    assert len(shown) == 3 and all(shown)
-    assert shown[0].endswith(" (Recommended)") and "…" in shown[0]
+    assert len(shown) == 3 and shown[0].endswith(" (Recommended)") and "…" not in shown[0]
+
+
+def test_big_submitted_batch_keeps_the_answer_whole_and_shortens_options_only():
+    answer = "a" * 7800
+    result = _maximal_batch(answer, "submitted")
+    assert len(result) > MAX_TOOL_EVENT_CHARS
+    bounded = bounded_result(result, False, tool_name="clarify")
+    assert len(bounded) <= MAX_TOOL_EVENT_CHARS
+
+    event = json.loads(bounded)
+    assert event["truncated"] is True
+    assert event["responses"][0]["user_response"] == answer
+    assert event["responses"][0]["choices_shown"][0].endswith(" (Recommended)")
+    assert any("…" in choice for row in event["responses"] for choice in row["choices_shown"])
+
+
+def test_cancelled_batch_keeps_responses_within_the_budget():
+    bounded = bounded_result(_maximal_batch(None, "cancelled"), False, tool_name="clarify")
+    assert len(bounded) <= MAX_TOOL_EVENT_CHARS
+    event = json.loads(bounded)
+    assert event["outcome"] == "cancelled" and len(event["responses"]) == 5
+
+
+def test_no_space_label_survives_shrinking_through_the_completion_path():
+    from gateway.run_turn_progress import _tool_complete_payload
+    from tools.clarify_tool import clarify_tool
+    choice = "x" * 7900 + "(recommended)"
+    batch = [{"question": f"Q{i}?", "choices": [choice, "y" * 7000]} for i in range(5)]
+    result = clarify_tool(batch, callback=lambda qs: {"answers": {}, "outcome": "timed_out"})
+    payload = _tool_complete_payload("call-1", "clarify", {"questions": []}, result)
+    event = json.loads(payload["result"])
+    assert event["truncated"] is True
+    assert all(row["choices_shown"][0].endswith("(recommended)") for row in event["responses"])
+
+
+def test_large_emoji_option_is_not_shortened_when_dropping_the_raw_echo_fits():
+    from tools.clarify_tool import clarify_tool
+    emoji = "😀" * 5000
+    result = clarify_tool([{"question": "Pick?", "choices": [emoji, "Keep it"]}],
+                          callback=lambda qs: {"answers": {}, "outcome": "timed_out"})
+    event = json.loads(bounded_result(result, False, tool_name="clarify"))
+    assert "truncated" not in event
+    assert event["responses"][0]["choices_shown"][0] == emoji + " (Recommended)"
 
 
 def test_clarify_tool_complete_event_keeps_responses():
@@ -53,6 +108,5 @@ def test_clarify_tool_complete_event_keeps_responses():
     payload = _tool_complete_payload("call-1", "clarify", {"questions": []}, _large_clarify_result())
     assert len(payload["result"]) <= MAX_TOOL_EVENT_CHARS
     event = json.loads(payload["result"])
-    assert event["truncated"] is True
     assert event["responses"][1]["status"] == "unanswered"
     assert event["responses"][1]["choices_shown"][0].endswith(" (Recommended)")

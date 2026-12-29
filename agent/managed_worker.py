@@ -394,7 +394,7 @@ def tool_frame(call_id, name, args, *result):
     from gateway.session_tool_events import bounded_args, bounded_result
     frame['args'] = bounded_args(frame['args'])
     if result:
-        frame['result'] = bounded_result(result[0], frame['is_error'])
+        frame['result'] = bounded_result(result[0], frame['is_error'], tool_name=frame['name'])
     return json.loads(json.dumps(frame, default=str))
 
 

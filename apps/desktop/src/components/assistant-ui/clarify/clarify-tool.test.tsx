@@ -1209,9 +1209,39 @@ describe('ClarifyTool batch card', () => {
     expect(rows[1].className).not.toContain('text-(--ui-text-primary)')
     cleanup()
 
-    renderUnanswered('timed_out', [`${'😀'.repeat(5000)} (Recommended)`, 'Later (recommended)'])
+    renderUnanswered('timed_out', [`${'😀'.repeat(8001)} (Recommended)`, 'Later (recommended)'])
     expect(offered()).toEqual(['A.Later (recommended)'])
     expect(document.querySelector('[data-clarify-offered] li')?.className).not.toContain('text-(--ui-text-primary)')
+  })
+
+  it('adds no shortened notice when no options are listed', () => {
+    const renderSettled = (outcome: string, status: string, user_response: null | string) =>
+      renderClarify(
+        <ClarifyTool
+          {...settledClarifyProps(
+            { questions: [{ choices: ['Close it', 'Keep it'], question: 'Close it?' }] },
+            JSON.stringify({
+              outcome,
+              responses: [
+                {
+                  choices_shown: ['Close it (Recommended)', 'Keep it'],
+                  question: 'Close it?',
+                  status,
+                  user_response
+                }
+              ],
+              truncated: true
+            }),
+            `clarify-notice-${outcome}-${status}`
+          )}
+        />
+      )
+    renderSettled('submitted', 'answered', 'Close it')
+    expect(document.querySelector('[data-clarify-truncated]')).toBeNull()
+    cleanup()
+
+    renderSettled('cancelled', 'unanswered', null)
+    expect(document.querySelector('[data-clarify-truncated]')).toBeNull()
   })
 
   it('says the options were shortened when the gateway cut the result', () => {
@@ -1224,7 +1254,7 @@ describe('ClarifyTool batch card', () => {
   })
 
   it('never promotes a later option when the filtered first one was the recommended one', () => {
-    const huge = '😀'.repeat(5000)
+    const huge = '😀'.repeat(8001)
     renderUnanswered('timed_out', [`${huge} (Recommended)`, 'Keep it', 'Close it'])
     expect(offered()).toEqual(['A.Keep it', 'B.Close it'])
   })
