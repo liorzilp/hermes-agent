@@ -3573,7 +3573,7 @@ def test_a_minted_nothing_clean_pass_keeps_the_backoff_of_an_outstanding_request
     assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
     token = default_plugins._request_provisioning(root)  # a pass took provisioning over and failed
     assert token
-    default_plugins._invalidate_settlement(root, default_plugins._read_settlements(root))  # its failure left no settlement record
+    default_plugins._invalidate_settlement(root)  # its failure left no settlement record
     default_plugins._record_failure(root)
     assert not stamp.exists() and not marker.exists()
     assert counter.read_text(encoding="utf-8").strip() == "1"
