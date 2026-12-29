@@ -4109,3 +4109,44 @@ def test_a_repair_settlement_that_cannot_take_the_lock_leaves_the_records_it_fin
     assert boot() == {"install_default_plugins": {"ok": True, "spawned": True, "owed": True}}, \
         "the boot read the standing repair records as this revision's settled settlement"
     assert len(children) == 1 and installs == []
+
+
+def test_a_failed_pass_that_cannot_take_the_lock_leaves_the_settlement_records_standing(tmp_path, monkeypatch):
+    """Only a publisher holding the machine lock deletes: a failed pass (token A) whose lock wait times
+    out leaves the settlement record that stands exactly as it is and records only its own backoff, so
+    the record of the pass that settled this revision is not destroyed by an older pass that could not
+    exclude the holder; the outstanding request still governs the boot."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    stamp.write_text("rev-2", encoding="utf-8")  # this revision's plain settled stamp, naming no request
+    assert not marker.exists()
+    token = default_plugins._request_provisioning(root)
+    assert token and _request_record(request) == ("rev-2", token)
+    monkeypatch.setattr(default_plugins, "_STATE_LOCK_WAIT", 0.05)
+    with default_plugins._machine_lock(5.0):  # another installer holds the machine lock
+        default_plugins._end_failed_pass(root, token, wait=0.05)
+
+    assert stamp.exists() and stamp.read_text(encoding="utf-8").strip() == "rev-2", \
+        "a failed pass that could not take the machine lock deleted the settlement record that stood"
+    assert counter.exists() and counter.read_text(encoding="utf-8").strip() == "1", \
+        "a failed pass that could not take the machine lock recorded no backoff"
+    assert default_plugins._request_outstanding(root) is True
+    assert default_plugins.provisioning_owed("rev-2") is True
+    children.clear()
+    fresh = tmp_path / "fresh-a"
+    fresh.mkdir()
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": False, "owed": True}}, \
+        "the boot spawned outside the backoff the failed pass recorded"
+    assert children == [] and installs == []
