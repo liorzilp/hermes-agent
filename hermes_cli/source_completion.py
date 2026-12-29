@@ -58,13 +58,13 @@ def complete_source_checkout(
     ``repair`` is the launcher's finish of an interrupted update (``--finish-update``), which runs on
     any launch that finds the tail owed: the same tail, but repair work only, so it installs no
     first-run catalog default plugin (a provisioning step whose plugin is a new dependency
-    generation) and settles the revision for the boot bootstrap's own default-plugin step
-    (:func:`hermes_cli.default_plugins.settle_revision`). With settlement recorded for a readable,
-    unchanged identity, that step spawns no detached installer either, so this launch builds no
-    generation (#123340) -- and a settlement that cannot be completed still fails closed through the
-    repair-settled marker, which the boot step reads as settled-but-owed. The next foreground pass
-    (a fresh install, ``hermes update``) still installs any default a home lacks when its fetch
-    policy allows it.
+    generation) and records a repair settlement for the boot bootstrap's own default-plugin step
+    (:func:`hermes_cli.default_plugins.settle_revision`): the home cache's repair-settled marker
+    and settled stamp keep that step spawning no detached installer on this launch and on later
+    starts of the revision, so no generation is built (#123340). A settlement that records neither
+    leaves the repair owed here (a follow-up) instead of reported complete. The next foreground
+    pass (a fresh install, ``hermes update``) still installs any default a home lacks when its
+    fetch policy allows it.
 
     Every step runs even when an earlier one failed; each failure is printed as ``⚠``,
     recorded on the open update receipt and appended to ``followups`` as ``(step, reason)``.

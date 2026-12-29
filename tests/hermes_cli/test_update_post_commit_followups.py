@@ -188,7 +188,8 @@ def test_a_repair_tail_settles_the_default_plugin_revision_instead_of_installing
     calls: list[str] = []
     monkeypatch.setattr(default_plugins, "install_and_record",
                         lambda **kwargs: calls.append("install") or {"installed": [], "owed": []})
-    monkeypatch.setattr(default_plugins, "settle_revision", lambda: calls.append("settle") or True)
+    monkeypatch.setattr(default_plugins, "settle_revision",
+                        lambda: calls.append("settle") or default_plugins.SETTLE_RECORDED)
     update_receipt.begin_update_receipt()
 
     for install_default_plugins in (True, False):
@@ -199,6 +200,39 @@ def test_a_repair_tail_settles_the_default_plugin_revision_instead_of_installing
             install_default_plugins=install_default_plugins) is True
         assert calls == (["install"] if install_default_plugins else ["settle"])
     update_receipt.finalize_update_receipt("success")
+
+
+def test_a_repair_tail_whose_settlement_records_nothing_keeps_the_repair_owed(tmp_path, monkeypatch):
+    """#123340 with no settlement record: ``settle_revision()`` recorded neither the repair-settled
+    marker nor the settled stamp, so the boot step has no sign of this repair launch. The repair tail
+    is not reported complete -- the step is recorded as a follow-up and stays owed for the next
+    launch (the tail's source stamp is withheld by the caller's ``owed`` list)."""
+    from hermes_cli import default_plugins, update_cmd, update_cmd_maint as maint
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from hermes_cli import update_windows_acl
+    monkeypatch.setattr(update_windows_acl, "repair_windows_home_acl", lambda: None)
+    for name in ("_verify_and_restore_state_dbs_post_update", "_invalidate_live_plugin_catalog_caches",
+                 "_print_bundled_skills_sync_report", "_sync_profiles_after_update"):
+        monkeypatch.setattr(maint, name, lambda: None)
+    monkeypatch.setattr("hermes_cli.gitlock.fetch_full_commit_graph", lambda *a, **kw: False)
+    monkeypatch.setattr("hermes_cli.model_catalog.seed_cache_from_checkout", lambda root: False)
+    monkeypatch.setattr("hermes_cli.git_commit_graph.spawn_commit_graph_refresh", lambda root: None)
+    monkeypatch.setattr(update_cmd, "_check_and_apply_config_migration", lambda **kwargs: None)
+    monkeypatch.setattr(maint, "_print_verified_update_completion", lambda message: True)
+    monkeypatch.setattr(maint, "_print_post_update_notices_and_self_heals", lambda: None)
+    monkeypatch.setattr(default_plugins, "settle_revision", lambda: default_plugins.SETTLE_UNRECORDED)
+    update_receipt.begin_update_receipt()
+    owed: list = []
+
+    assert maint._run_post_update_maintenance(
+        assume_yes=True, gateway_mode=False, pre_update_snapshot_id=None,
+        had_desktop_app_before_update=False, pre_update_version=None, followups=owed,
+        install_default_plugins=False) is True
+    assert [step for step, _ in owed] == ["default_plugin_settlement"], owed
+    assert "recorded in neither the marker nor the stamp" in owed[0][1]
+    update_receipt.finalize_update_receipt("failed")
+    assert [f["step"] for f in _latest(tmp_path)["followups"]] == ["default_plugin_settlement"]
 
 
 def test_owed_restart_names_its_gateways_so_a_dead_fleet_cannot_discharge_it(tmp_path, monkeypatch):

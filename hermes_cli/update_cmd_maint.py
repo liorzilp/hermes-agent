@@ -1054,27 +1054,30 @@ def _run_post_update_maintenance(
         assume_yes=assume_yes, gateway_mode=gateway_mode, pre_update_snapshot_id=pre_update_snapshot_id,
     ))
     # Catalog plugins marked ``default: true`` that a profile never had: a fresh install's home, or a
-    # default added since the last update. A failed fetch is retried from a later boot, so nothing is
-    # owed -- except after an interrupted-update repair tail, which settles its revision without
-    # installing and leaves that default for the next foreground pass.
-    # Provisioning, not repair: a default installed at launch time is a new plugin member, hence a new
-    # dependency generation, so an interrupted-update repair tail (``--finish-update``) installs none and
-    # settles the revision for the boot bootstrap instead (``settle_revision()``): with settlement
-    # recorded for a readable, unchanged identity, that step spawns no detached installer either, so no
-    # restart of this revision builds a generation (#123340) -- until a profile is created or the state
-    # is unlinked. A settlement that cannot be completed (an unreadable identity, a failed stamp write)
-    # still leaves the repair-settled marker, which the boot step reads as settled-but-owed and spawns
-    # nothing. The next foreground pass (a fresh install, ``hermes update``) still installs whatever
-    # default a home lacks when its fetch policy allows it.
+    # default added since the last update. An interrupted-update repair tail (``--finish-update``)
+    # provisions none of them: a default installed at launch time is a new plugin workspace member,
+    # hence a new dependency generation, and finishing an owed tail must build none (#123340). It
+    # records a repair settlement for the boot bootstrap's own step instead (``settle_revision()``),
+    # which then spawns no detached installer on that launch or on a later start of the revision --
+    # until a profile is created, a foreground pass provisions the default, or the state is
+    # unlinked. The default stays owed for the next foreground pass (a fresh install, ``hermes
+    # update``), which installs whatever a home still lacks when its fetch policy allows it.
     if install_default_plugins:
         with _best_effort('Default plugin install failed: %s'):
             from hermes_cli.default_plugins import install_and_record
             install_and_record()
     else:
-        with _best_effort('Settling the revision for default plugins failed: %s'):
-            from hermes_cli.default_plugins import settle_revision
-            if not settle_revision():  # the repair-settled marker still closes the boot step
-                logger.debug("default plugin settlement incomplete; this launch's boot step stays owed")
+        # A settlement that records nothing leaves the boot step no sign of this repair launch: the
+        # repair is then left owed (a follow-up; the tail's next run settles it) rather than reported
+        # complete over a launch the boot step may still spawn an installer on.
+        def settle_default_plugins() -> None:
+            from hermes_cli.default_plugins import SETTLE_RECORDED, SETTLE_UNRECORDED, settle_revision
+            outcome = settle_revision()
+            if outcome == SETTLE_UNRECORDED:
+                raise RuntimeError("the default-plugin repair deferral was recorded in neither the marker nor the stamp")
+            if outcome != SETTLE_RECORDED:
+                logger.debug("default plugin settlement recorded one of its two records only")
+        owed_step("default_plugin_settlement", settle_default_plugins)
 
     print()
     update_complete = _print_verified_update_completion(completion_message or _update_complete_message(pre_update_version))
