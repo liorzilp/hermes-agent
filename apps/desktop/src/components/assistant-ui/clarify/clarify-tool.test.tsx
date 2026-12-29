@@ -1130,7 +1130,12 @@ describe('ClarifyTool batch card', () => {
     expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
 
-  const renderUnanswered = (outcome: string, shown?: null | string[], raw: null | string[] = shown ?? null) =>
+  const renderUnanswered = (
+    outcome: string,
+    shown?: null | string[],
+    raw: null | string[] = shown ?? null,
+    truncated = false
+  ) =>
     renderClarify(
       <ClarifyTool
         {...settledClarifyProps(
@@ -1145,7 +1150,8 @@ describe('ClarifyTool batch card', () => {
                 status: 'unanswered',
                 user_response: null
               }
-            ]
+            ],
+            ...(truncated ? { truncated: true } : {})
           }),
           `clarify-${outcome}`
         )}
@@ -1180,6 +1186,29 @@ describe('ClarifyTool batch card', () => {
 
     renderUnanswered('timed_out', ['Close it (RECOMMENDED)', 'Keep it'])
     expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
+  })
+
+  it('emphasizes only the first option, not a later one that says recommended', () => {
+    renderUnanswered('timed_out', ['Close it (Recommended)', 'Later (recommended)'])
+    expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Later (recommended)'])
+
+    const rows = [...document.querySelectorAll('[data-clarify-offered] li')]
+    expect(rows[0].className).toContain('text-(--ui-text-primary)')
+    expect(rows[1].className).not.toContain('text-(--ui-text-primary)')
+    cleanup()
+
+    renderUnanswered('timed_out', [`${'😀'.repeat(5000)} (Recommended)`, 'Later (recommended)'])
+    expect(offered()).toEqual(['A.Later (recommended)'])
+    expect(document.querySelector('[data-clarify-offered] li')?.className).not.toContain('text-(--ui-text-primary)')
+  })
+
+  it('says the options were shortened when the gateway cut the result', () => {
+    renderUnanswered('timed_out', ['Close it (Recommended)…', 'Keep it…'], undefined, true)
+    expect(screen.getByText('Options shortened — the full text is in the session history.')).toBeTruthy()
+    cleanup()
+
+    renderUnanswered('timed_out', ['Close it', 'Keep it'])
+    expect(document.querySelector('[data-clarify-truncated]')).toBeNull()
   })
 
   it('never promotes a later option when the filtered first one was the recommended one', () => {

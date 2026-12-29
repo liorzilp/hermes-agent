@@ -10,6 +10,7 @@ export const frClarify: Partial<ClarifyCopy> = {
   skip: 'Passer',
   skipped: 'Ignoré',
   noAnswer: 'Pas de réponse',
+  shortened: 'Options raccourcies — le texte complet figure dans l’historique de la session.',
   confirmAndContinueLabel: 'Confirmer et continuer',
   singleSelectHint: 'Choisir une réponse',
   multiSelectHint: 'Choisir toutes les réponses qui s’appliquent',

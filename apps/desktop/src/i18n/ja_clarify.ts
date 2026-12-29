@@ -10,6 +10,7 @@ export const jaClarify: Partial<ClarifyCopy> = {
   skip: 'スキップ',
   skipped: 'スキップ済み',
   noAnswer: '回答なし',
+  shortened: '選択肢は短縮して表示しています — 全文はセッション履歴にあります。',
   confirmAndContinueLabel: '確定して続行',
   singleSelectHint: '1つ選ぶ',
   multiSelectHint: '該当するものをすべて選択',

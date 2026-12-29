@@ -16,7 +16,7 @@ import { readClarifyResult } from './parse'
 export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
   const { t } = useI18n()
   const copy = t.assistant.clarify
-  const { outcome, responses } = readClarifyResult(props.result)
+  const { truncated, outcome, responses } = readClarifyResult(props.result)
   // Skip (the card's or the composer's) and a stopped turn both end the batch
   // as `cancelled`: the user chose not to answer, so it reads as skipped.
   const cancelled = outcome === 'cancelled'
@@ -71,6 +71,11 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
           </div>
         )
       })}
+      {truncated ? (
+        <p className="text-(--ui-text-tertiary)" data-clarify-truncated="">
+          {copy.shortened}
+        </p>
+      ) : null}
     </ClarifyShell>
   )
 }

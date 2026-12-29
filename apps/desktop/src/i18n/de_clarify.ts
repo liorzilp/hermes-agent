@@ -10,6 +10,7 @@ export const deClarify: Partial<ClarifyCopy> = {
   skip: 'Überspringen',
   skipped: 'Übersprungen',
   noAnswer: 'Keine Antwort',
+  shortened: 'Optionen gekürzt — der vollständige Text steht im Sitzungsverlauf.',
   confirmAndContinueLabel: 'Bestätigen und fortfahren',
   singleSelectHint: 'Eines auswählen',
   multiSelectHint: 'Alle Treffer auswählen',

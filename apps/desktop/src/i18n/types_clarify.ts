@@ -9,6 +9,7 @@ export interface ClarifyCopy {
   skip: string
   skipped: string
   noAnswer: string
+  shortened: string
   confirmAndContinueLabel: string
   singleSelectHint: string
   multiSelectHint: string

@@ -54,8 +54,10 @@ export interface ClarifyResponse {
  * The card's display copy travels in `choices_shown` (prose copy: masked secrets,
  * escaped control bytes, the recommended option labelled). A result stored
  * without it lists no options rather than echo raw text the live card hid.
- * `mark_recommended` keeps a model-written label's spelling, so canonicalize
- * any trailing label to the one `ChoiceLabel` recognizes and emphasizes.
+ * Only the first offered option is the recommendation (`mark_recommended`, first
+ * of two or more): canonicalize its label however the model spelled it so
+ * `ChoiceLabel` emphasizes it, leave every other option's text as shown, and add
+ * no emphasis when the filtered-out first option was the recommended one.
  */
 function canonicalLabel(choice: string): string {
   const trimmed = choice.trimEnd()
@@ -72,15 +74,30 @@ function canonicalLabel(choice: string): string {
  * were never presented; their display copy still describes what was offered.
  */
 function shownChoices(item: Record<string, unknown>): string[] {
-  return Array.isArray(item.choices_shown) ? normalizeChoices(item.choices_shown).map(canonicalLabel) : []
+  if (!Array.isArray(item.choices_shown)) {
+    return []
+  }
+
+  const offered = item.choices_shown.filter(
+    (choice): choice is string => typeof choice === 'string' && choice.trim().length > 0
+  )
+
+  const kept = normalizeChoices(offered)
+  const recommended = offered.length >= 2 && kept[0] === offered[0]
+
+  return kept.map((choice, index) => (recommended && index === 0 ? canonicalLabel(choice) : choice))
 }
 
 /** Parse clarify tool JSON (`responses` array). */
-export function readClarifyResult(result: unknown): { outcome?: string; responses: ClarifyResponse[] } {
+export function readClarifyResult(result: unknown): {
+  outcome?: string
+  responses: ClarifyResponse[]
+  truncated: boolean
+} {
   const row = parseMaybeObject(result)
 
   if (!Array.isArray(row.responses)) {
-    return { responses: [] }
+    return { responses: [], truncated: row.truncated === true }
   }
 
   const outcome = typeof row.outcome === 'string' ? row.outcome : undefined
@@ -97,5 +114,5 @@ export function readClarifyResult(result: unknown): { outcome?: string; response
     }
   })
 
-  return { outcome, responses }
+  return { outcome, responses, truncated: row.truncated === true }
 }
