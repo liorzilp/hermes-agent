@@ -223,3 +223,96 @@ def test_model_caused_codes_stay_on_the_provider_layer_and_runtime_codes_on_gate
               for c in ("truncated", "empty_response", "invalid_response", "session_busy", "loop_error")}
     assert layers["truncated"] == layers["empty_response"] == layers["invalid_response"] == LAYER_PROVIDER
     assert layers["session_busy"] == layers["loop_error"] == LAYER_GATEWAY
+
+
+def _plan_429(claim, reset, retry_after=120):
+    """A spent Claude subscription window's 429, with the unified headers Anthropic sends."""
+    import anthropic
+    import httpx
+
+    body = {"type": "error", "error": {"type": "rate_limit_error",
+            "message": "This request would exceed your account's rate limit. Please try again later."}}
+    response = httpx.Response(
+        429, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"), json=body,
+        headers={
+            "retry-after": str(int(retry_after)),
+            "anthropic-ratelimit-unified-status": "rejected",
+            "anthropic-ratelimit-unified-representative-claim": claim,
+            "anthropic-ratelimit-unified-reset": str(int(reset)),
+        },
+    )
+    return anthropic.RateLimitError(f"Error code: 429 - {body}", response=response, body=body)
+
+
+def _exhausted_429(error, base_url="https://api.anthropic.com", provider="anthropic"):
+    from agent.agent_runtime_helpers import extract_api_error_context
+    classified = classify_api_error(error, provider=provider, model="claude-opus-5-5", base_url=base_url)
+    agent = _Agent()
+    agent.provider = provider
+    agent.base_url = base_url
+    agent.model = "claude-opus-5-5"
+    agent._extract_api_error_context = extract_api_error_context
+    result = max_retries_exhausted_result(
+        agent, error, classified, attempts=3, is_rate_limited=True, error_msg=str(error).lower(),
+        api_kwargs=None, api_messages=[], messages=[], conversation_history=None, api_call_count=3,
+        approx_tokens=10, provider=provider, base_url=base_url, model="claude-opus-5-5",
+    )
+    return result
+
+
+def test_exhausted_copy_withholds_model_switch_when_the_plan_window_is_account_wide():
+    import time as _time
+
+    result = _exhausted_429(_plan_429("seven_day", _time.time() + 3 * 3600))
+    text = result["final_response"]
+    assert "/retry" in text
+    assert "/model" not in text
+    assert "resets in ~3h" in text
+    assert result.get("failure_resets_at") is not None
+
+
+def test_exhausted_copy_keeps_model_switch_for_a_model_family_plan_window():
+    import time as _time
+
+    result = _exhausted_429(_plan_429("seven_day_opus", _time.time() + 3 * 3600))
+    assert "/model" in result["final_response"]
+
+
+def test_exhausted_copy_keeps_model_switch_on_a_proxy_route_with_claude_headers():
+    import time as _time
+
+    result = _exhausted_429(_plan_429("seven_day", _time.time() + 3 * 3600), base_url="https://proxy.example.com")
+    assert "/model" in result["final_response"]
+
+
+def test_exhausted_copy_account_wide_ignores_a_retry_after_as_a_reset_time():
+    import anthropic
+    import httpx
+
+    body = {"type": "error", "error": {"type": "rate_limit_error",
+            "message": "This request would exceed your account's rate limit. Please try again later."}}
+    response = httpx.Response(
+        429, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"), json=body,
+        headers={
+            "retry-after": "120",
+            "anthropic-ratelimit-unified-status": "rejected",
+            "anthropic-ratelimit-unified-representative-claim": "seven_day",
+        },
+    )
+    error = anthropic.RateLimitError(f"Error code: 429 - {body}", response=response, body=body)
+    result = _exhausted_429(error)
+    text = result["final_response"]
+    assert "/retry" in text
+    assert "/model" not in text
+    assert "resets in" not in text
+    assert "failure_resets_at" not in result
+
+
+def test_exhausted_copy_account_wide_treats_an_expired_unified_reset_as_untimed():
+    import time as _time
+
+    result = _exhausted_429(_plan_429("seven_day", _time.time() - 60))
+    text = result["final_response"]
+    assert "/retry" in text
+    assert "resets in" not in text
+    assert "failure_resets_at" not in result
