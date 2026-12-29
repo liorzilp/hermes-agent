@@ -1245,7 +1245,7 @@ describe('ClarifyTool batch card', () => {
   })
 
   it('says the options were shortened when the gateway cut the result', () => {
-    renderUnanswered('timed_out', ['Close it (Recommended)…', 'Keep it…'], undefined, true)
+    renderUnanswered('timed_out', ['Close it… (Recommended)', 'Keep it…'], undefined, true)
     expect(screen.getByText('Options shortened — the full text is in the session history.')).toBeTruthy()
     cleanup()
 

@@ -7,7 +7,8 @@ _RECOMMENDED = "(Recommended)"
 
 def _shrink_text(value):
     """Halve a long option for display, marking the cut with an ellipsis; a trailing
-    recommendation label is kept however it is spelled (``Ship(recommended)``)."""
+    recommendation label is kept, any spelling and spacing included, whenever the cut
+    leaves room for it."""
     start = len(value) - len(_RECOMMENDED)
     label = ""
     if value.lower().endswith(_RECOMMENDED.lower()):

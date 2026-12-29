@@ -93,14 +93,18 @@ def test_no_space_label_survives_shrinking_through_the_completion_path():
     assert all(row["choices_shown"][0].endswith("(recommended)") for row in event["responses"])
 
 
-def test_large_emoji_option_is_not_shortened_when_dropping_the_raw_echo_fits():
+def test_display_options_are_left_whole_when_dropping_the_raw_echo_fits():
     from tools.clarify_tool import clarify_tool
-    emoji = "😀" * 5000
-    result = clarify_tool([{"question": "Pick?", "choices": [emoji, "Keep it"]}],
-                          callback=lambda qs: {"answers": {}, "outcome": "timed_out"})
-    event = json.loads(bounded_result(result, False, tool_name="clarify"))
+    emoji = "😀" * 100
+    batch = [{"question": f"Q{i}?", "choices": [emoji, "b" * 5000, "c" * 5000, "d" * 5000]} for i in range(3)]
+    result = clarify_tool(batch, callback=lambda qs: {"answers": {}, "outcome": "timed_out"})
+    assert len(result) > MAX_TOOL_EVENT_CHARS
+    bounded = bounded_result(result, False, tool_name="clarify")
+    event = json.loads(bounded)
     assert "truncated" not in event
+    assert all("choices_offered" not in row for row in event["responses"])
     assert event["responses"][0]["choices_shown"][0] == emoji + " (Recommended)"
+    assert all(len(choice) <= 5002 for row in event["responses"] for choice in row["choices_shown"])
 
 
 def test_clarify_tool_complete_event_keeps_responses():

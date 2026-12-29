@@ -83,7 +83,7 @@ function shownChoices(item: Record<string, unknown>): string[] {
   )
 
   const kept = normalizeChoices(offered)
-  const recommended = offered.length >= 2 && kept[0] === offered[0]
+  const recommended = offered.length >= 2 && typeof item.choices_shown[0] === 'string' && kept[0] === item.choices_shown[0]
 
   return kept.map((choice, index) => (recommended && index === 0 ? canonicalLabel(choice) : choice))
 }
