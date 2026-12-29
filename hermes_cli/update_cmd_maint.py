@@ -1067,7 +1067,8 @@ def _run_post_update_maintenance(
             from hermes_cli.default_plugins import install_and_record
             install_and_record()
     else:
-        # A settlement that records nothing leaves the boot step no settlement to read: the repair is
+        # A settlement that records nothing -- or whose records a readable provisioning request still
+        # outranks (``SETTLE_UNRECORDED``) -- leaves the boot step no deferral to read: the repair is
         # then left owed (a follow-up; the tail's next run settles it) rather than reported complete,
         # and the owed repair's own pending-completion marker keeps the boot step deferring the default.
         def settle_default_plugins() -> None:
@@ -1075,7 +1076,8 @@ def _run_post_update_maintenance(
                 SETTLE_OBSTRUCTED, SETTLE_RECORDED, SETTLE_UNRECORDED, settle_revision)
             outcome = settle_revision()
             if outcome == SETTLE_UNRECORDED:
-                raise RuntimeError("the default-plugin repair deferral was recorded in neither the marker nor the stamp")
+                raise RuntimeError("the default-plugin repair deferral was recorded in neither the marker nor the "
+                                   "stamp, or a standing provisioning request still outranks the records")
             if outcome == SETTLE_OBSTRUCTED:
                 # The records defer provisioning, but a provisioning request they could not name (its
                 # bytes were unreadable) and could not remove may still outrank them once it is
