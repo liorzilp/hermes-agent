@@ -52,6 +52,13 @@ def _new_revision(sb: I.Sandbox) -> str:
     return I.git("rev-parse", "HEAD", cwd=sb.checkout)
 
 
+def _stamp_identity(path) -> str:
+    """The installation identity a settlement record names: its first line. The lines after it name the
+    provisioning request the settlement supersedes (``request=<token>``) or bound an undecided
+    precedence, so a whole-record comparison would only hold for a request-free fixture."""
+    return path.read_text(encoding="utf-8").split("\n")[0].strip()
+
+
 def test_restarts_never_build_or_accumulate_generations(home, provider):
     sb = home["sb"]
     before = P.generations(sb)
@@ -97,7 +104,7 @@ def test_an_unsettled_revision_builds_no_generation_on_the_owed_tail_launch(home
     revision = _new_revision(sb)
     # The settlement records belong to this installation: keyed by its installation root.
     stamp = sb.hermes_home / "cache" / f"default-plugins.settled.{install_key(sb.checkout)}"
-    assert stamp.is_file() and stamp.read_text(encoding="utf-8").strip() not in ("", revision), \
+    assert stamp.is_file() and _stamp_identity(stamp) not in ("", revision), \
         "the settled stamp must still name the revision before the interrupted update"
     before = P.generations(sb)
     gw = P.Gateway(sb, P.lazy_env(sb), sb.root / "gc-gateway-new-revision.log")
@@ -109,7 +116,7 @@ def test_an_unsettled_revision_builds_no_generation_on_the_owed_tail_launch(home
         f"the owed-tail launch over an unsettled revision built a generation: {before} -> {P.generations(sb)}\n"
         + P.diagnostics(sb))
     assert not P.pending_marker(sb).exists(), "the first gateway start left the owed tail pending"
-    assert stamp.read_text(encoding="utf-8").strip() == revision, \
+    assert _stamp_identity(stamp) == revision, \
         "the repair tail did not settle this revision for the boot step"
     assert not (sb.hermes_home / "logs" / "default-plugins.log").exists(), \
         "the boot step spawned the detached default-plugin installer on the owed-tail launch"
