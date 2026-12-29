@@ -8,7 +8,8 @@ _RECOMMENDED_SUFFIX = " (Recommended)"
 def _shrink_text(value):
     """Halve a long string for display, marking the cut with an ellipsis and keeping
     a trailing recommendation label (a clarify option's label names its meaning)."""
-    label = _RECOMMENDED_SUFFIX if value.endswith(_RECOMMENDED_SUFFIX) else ""
+    suffix = value[-len(_RECOMMENDED_SUFFIX):]
+    label = suffix if suffix.lower() == _RECOMMENDED_SUFFIX.lower() else ""
     body = value[: len(value) - len(label)] if label else value
     keep = len(body) // 2
     shrunk = (body[:keep].rstrip() if keep else body[:1]) + "…" + label

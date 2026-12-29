@@ -20,6 +20,7 @@ def test_non_json_over_budget_still_uses_the_truncation_wrapper():
 def test_shrink_keeps_a_trailing_recommendation_label():
     shrunk = _shrink_text("x" * 1000 + " (Recommended)")
     assert shrunk.endswith("… (Recommended)") and len(shrunk) < 1000
+    assert _shrink_text("y" * 1000 + " (recommended)").endswith("… (recommended)")
 
 
 def _large_clarify_result():
