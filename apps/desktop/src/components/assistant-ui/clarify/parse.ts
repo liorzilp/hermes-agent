@@ -1,4 +1,4 @@
-import { normalizeChoices } from '@/store/clarify'
+import { normalizeChoices, RECOMMENDED_LABEL } from '@/store/clarify'
 
 import { parseMaybeObject } from '../tool/fallback-model/format'
 
@@ -45,7 +45,27 @@ export function readClarifyArgs(args: unknown): ClarifyArgs {
 export interface ClarifyResponse {
   question?: string
   answer?: string | string[]
+  /** The options as the live card showed them, the agent's preferred one labelled. */
+  choices: string[]
   unanswered: boolean
+}
+
+/**
+ * The stored result keeps the options without the label the live card had
+ * (`tools/clarify_tool.py::mark_recommended`: the first of two or more).
+ */
+function labelRecommended(choices: string[]): string[] {
+  const [first, ...rest] = choices
+
+  if (!first || rest.length === 0) {
+    return choices
+  }
+
+  const labelled = first.trim()
+  const bare = labelled.slice(0, -RECOMMENDED_LABEL.length)
+  const has = labelled.slice(bare.length).toLowerCase() === RECOMMENDED_LABEL.toLowerCase()
+
+  return [`${has ? bare.trim() : labelled} ${RECOMMENDED_LABEL}`, ...rest]
 }
 
 /** Parse clarify tool JSON (`responses` array). */
@@ -64,6 +84,7 @@ export function readClarifyResult(result: unknown): { outcome?: string; response
 
     return {
       answer: Array.isArray(answer) ? answer.map(String) : typeof answer === 'string' ? answer : undefined,
+      choices: labelRecommended(normalizeChoices(item.choices_offered)),
       question: stringField(item, 'question'),
       unanswered: item.status === 'unanswered'
     }

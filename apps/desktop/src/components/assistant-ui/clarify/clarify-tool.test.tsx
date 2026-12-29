@@ -1127,6 +1127,57 @@ describe('ClarifyTool batch card', () => {
     expect(screen.getByText('red')).toBeTruthy()
     expect(screen.getByText('Name?')).toBeTruthy()
     expect(screen.getByText('Skipped')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
+  const renderUnanswered = (outcome: string, choices: null | string[]) =>
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          { questions: [{ choices, question: 'Close it?' }] },
+          JSON.stringify({
+            outcome,
+            responses: [{ choices_offered: choices, question: 'Close it?', status: 'unanswered', user_response: null }]
+          }),
+          `clarify-${outcome}`
+        )}
+      />
+    )
+
+  const offered = () => [...document.querySelectorAll('[data-clarify-offered] li')].map(row => row.textContent)
+
+  it('keeps the options and the recommended one on a question that timed out', () => {
+    renderUnanswered('timed_out', ['Close it now', 'Keep it open'])
+
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(offered()).toEqual(['A.Close it now (Recommended)', 'B.Keep it open'])
+    // A record, not a prompt: nobody is waiting for this answer any more.
+    expect(screen.queryAllByRole('button')).toEqual([])
+  })
+
+  it('labels the recommended option once, however the agent spelled it', () => {
+    renderUnanswered('timed_out', ['Close it (Recommended)', 'Keep it'])
+    expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
+    cleanup()
+
+    renderUnanswered('timed_out', ['Close it (recommended)', 'Keep it'])
+    expect(offered()).toEqual(['A.Close it (Recommended)', 'B.Keep it'])
+  })
+
+  it('recommends nothing when one option was offered, and lists nothing for an open question', () => {
+    renderUnanswered('timed_out', ['Close it'])
+    expect(offered()).toEqual(['A.Close it'])
+    cleanup()
+
+    renderUnanswered('timed_out', null)
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
+  it('keeps a question the user skipped short', () => {
+    renderUnanswered('cancelled', ['Close it', 'Keep it'])
+    expect(screen.getByText('Skipped')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
 })
 

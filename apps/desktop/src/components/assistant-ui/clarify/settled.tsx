@@ -6,7 +6,9 @@ import { ToolFallback } from '@/components/assistant-ui/tool/fallback'
 import { useI18n } from '@/i18n'
 import { CircleLetterA, MessageQuestion } from '@/lib/icons'
 import { cn } from '@/lib/utils'
+import { bareChoice } from '@/store/clarify'
 
+import { ChoiceLabel, letterFor } from './core/choice-row'
 import { ClarifyLine, ClarifyShell } from './core/shell'
 import { readClarifyResult } from './parse'
 
@@ -28,6 +30,7 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
       {responses.map((row, index) => {
         const answer = Array.isArray(row.answer) ? row.answer.join(', ') : (row.answer ?? '')
         const blank = !answer.trim()
+        const unanswered = blank && row.unanswered && !cancelled
 
         return (
           <div className="grid gap-1" key={`${index}-${row.question ?? ''}`}>
@@ -46,9 +49,25 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
                 )}
                 data-clarify-answer=""
               >
-                {blank ? (row.unanswered && !cancelled ? copy.noAnswer : copy.skipped) : answer}
+                {unanswered ? copy.noAnswer : blank ? copy.skipped : answer}
               </p>
             </ClarifyLine>
+            {/* Nobody picked, so the options and the recommendation stay readable. Plain text: the wait is over. */}
+            {unanswered && row.choices.length > 0 ? (
+              <ol className="grid gap-1 text-(--ui-text-secondary)" data-clarify-offered="">
+                {row.choices.map((choice, choiceIndex) => (
+                  <li
+                    className={cn('flex items-start gap-2', bareChoice(choice) !== choice && 'text-(--ui-text-primary)')}
+                    key={`${choiceIndex}-${choice}`}
+                  >
+                    <span className="text-(--ui-text-tertiary)">{letterFor(choiceIndex)}.</span>
+                    <span className="min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere">
+                      <ChoiceLabel choice={choice} />
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            ) : null}
           </div>
         )
       })}
