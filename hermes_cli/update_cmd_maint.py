@@ -1067,9 +1067,9 @@ def _run_post_update_maintenance(
             from hermes_cli.default_plugins import install_and_record
             install_and_record()
     else:
-        # A settlement that records nothing leaves the boot step no sign of this repair launch: the
-        # repair is then left owed (a follow-up; the tail's next run settles it) rather than reported
-        # complete over a launch the boot step may still spawn an installer on.
+        # A settlement that records nothing leaves the boot step no settlement to read: the repair is
+        # then left owed (a follow-up; the tail's next run settles it) rather than reported complete,
+        # and the owed repair's own pending-completion marker keeps the boot step deferring the default.
         def settle_default_plugins() -> None:
             from hermes_cli.default_plugins import SETTLE_RECORDED, SETTLE_UNRECORDED, settle_revision
             outcome = settle_revision()

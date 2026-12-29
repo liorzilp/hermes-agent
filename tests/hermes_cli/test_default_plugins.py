@@ -114,6 +114,8 @@ def test_an_owed_boot_step_stays_owed_until_it_succeeds(tmp_path, monkeypatch):
     """An owed step that raises on a retry is still owed; only a success clears it."""
     from hermes_cli import boot_bootstrap, post_update
     monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "a" * 40)
+    # The stub step carries no provisioning state of its own: this cell is about the record alone.
+    monkeypatch.setattr(default_plugins, "provisioning_owed", lambda identity=None: False, raising=False)
     script = iter([{"ok": True, "owed": True}, OSError("profiles dir unreadable"), {"ok": True}])
 
     def step():
@@ -406,24 +408,23 @@ def test_a_repair_settlement_without_a_readable_identity_fails_closed_at_boot(tm
 
 def test_a_repair_settlement_whose_stamp_write_fails_fails_closed_at_boot(tmp_path, monkeypatch):
     """#123340 under settlement failure: the settled stamp stays readable at the previous revision
-    but its write fails (a root process ignores the read-only bit, so the failure is injected), and
-    unlinking it from that writable cache dir would succeed. The repair-settled marker written
-    first keeps the boot step from spawning the detached installer (settled-but-owed) on this launch
-    and on later starts; the default stays owed until a foreground pass settles it."""
+    but its write fails -- a directory occupies the tmp pathname ``_write_atomic`` renames from --
+    while the cache dir stays writable. The repair-settled marker written first keeps the boot step
+    from spawning the detached installer (settled-but-owed) on this launch and on later starts, and
+    the boot step leaves the previous revision's stamp in place; the default stays owed until a
+    foreground pass settles it."""
+    import os
+    import shutil
     children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
-    write_text = Path.write_text
-
-    def refuse_stamp_write(path, *args, **kwargs):
-        if path == stamp:
-            raise PermissionError(13, "Permission denied", str(path))
-        return write_text(path, *args, **kwargs)
-    monkeypatch.setattr(Path, "write_text", refuse_stamp_write)
+    tmp_blocker = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
+    tmp_blocker.mkdir()  # the stamp write fails; the cache dir itself stays writable
 
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL, \
         "a failed stamp write was reported as settled"
     assert stamp.read_text(encoding="utf-8").strip() == "rev-1"
     assert marker.read_text(encoding="utf-8").strip() == "rev-2"
+    shutil.rmtree(tmp_blocker)  # the transient failure clears before boot
     assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
     assert children == [] and installs == [], "a repair-settled revision spawned an installer"
     assert stamp.exists() and stamp.read_text(encoding="utf-8").strip() == "rev-1", \
@@ -432,11 +433,37 @@ def test_a_repair_settlement_whose_stamp_write_fails_fails_closed_at_boot(tmp_pa
     assert children == []
 
     # The next foreground pass settles it and ends the repair deferral.
-    monkeypatch.setattr(Path, "write_text", write_text)  # the stamp writes again
     assert default_plugins.install_and_record(wait=1.0)["owed"] == []
     assert installs == ["accent-picker"]
     assert stamp.read_text(encoding="utf-8").strip() == "rev-2" and not marker.exists()
     assert default_plugins.step_install_default_plugins() == {"ok": True}
+
+
+def test_a_settlement_with_a_blocked_marker_and_a_read_only_stamp_still_defers_the_boot(
+        tmp_path, monkeypatch):
+    """The gate's F4 composition: a directory occupies the repair-settled marker's tmp pathname and
+    the previous revision's settled stamp is read-only, while the cache dir stays writable. The
+    stamp is replaced atomically -- its directory is what must be writable -- so it carries the
+    repair deferral instead of the previous revision: the settlement is SETTLE_PARTIAL, and the boot
+    step answers settled-but-owed, spawning no detached installer on this launch or a later start."""
+    import os
+    import shutil
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    tmp_blocker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
+    tmp_blocker.mkdir()  # the marker write fails; the cache dir itself stays writable
+    stamp.chmod(0o444)
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL, \
+        "the read-only stamp was not replaced with the deferral"
+    assert not marker.exists(), "the marker write was expected to fail"
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-2\nrepair-settled"
+
+    shutil.rmtree(tmp_blocker)  # the transient failure clears before boot
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [] and installs == [], "a repair-settled revision spawned an installer"
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}, "a later start spawned"
+    assert children == []
 
 
 def test_a_repair_settlement_whose_marker_write_fails_keeps_the_default_owed_and_spawns_nothing(
@@ -504,10 +531,13 @@ def test_a_failed_foreground_pass_ends_the_repair_deferral_so_a_later_boot_retri
     assert default_plugins.step_install_default_plugins() == {"ok": True}
 
 
-def test_a_settlement_that_records_nothing_leaves_the_boot_step_failing_closed(tmp_path, monkeypatch):
-    """Neither record can be written (the cache dir is not a directory): settlement reports
-    ``SETTLE_UNRECORDED`` -- the repair caller then leaves the repair tail owed -- and the boot step
-    starts no installer, reporting the default owed."""
+def test_a_settlement_with_no_usable_cache_leaves_the_boot_step_reporting_an_error(
+        tmp_path, monkeypatch):
+    """The unusable-cache case only: the cache path is a regular file, so neither settlement write
+    can land and the boot step cannot even read its state. Settlement reports ``SETTLE_UNRECORDED``
+    -- the repair caller then leaves the repair tail owed -- and the boot step answers
+    ``{"ok": False, ..., "owed": True}``, starting no installer. A writable cache whose two writes
+    both fail is the next cell."""
     import shutil
     children, installs, stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
@@ -519,4 +549,101 @@ def test_a_settlement_that_records_nothing_leaves_the_boot_step_failing_closed(t
     boot = default_plugins.step_install_default_plugins()
     assert boot["ok"] is False and boot["owed"] is True and "error" in boot, boot
     assert children == [] and installs == [], "the boot step spawned an installer without a deferral"
+
+
+def test_a_launch_that_skips_the_owed_repair_still_spawns_no_installer(tmp_path, monkeypatch):
+    """Both settlement writes fail on a writable cache (a directory occupies each tmp pathname) and
+    the launcher then bypasses the owed repair: inside its completion backoff, and again after its
+    retry budget is spent, a launch with current dependencies skips the tail and boots. The owed
+    repair itself -- the launcher's pending-completion marker, not the settlement writes -- keeps
+    the boot step from spawning a detached installer on those launches; the first start after the
+    repair tail completes reaches the installer again."""
+    import os
+    import shutil
+
+    import pm.paths
+    from hermes_cli import venv_sync
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    monkeypatch.setattr(pm.paths, "install_root", lambda: checkout)
+    blockers = [path.with_name(f"{path.name}.{os.getpid()}.tmp") for path in (marker, stamp)]
+    for blocker in blockers:
+        blocker.mkdir()  # both writes fail; the cache dir itself stays writable
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_UNRECORDED
+    assert not marker.exists() and stamp.read_text(encoding="utf-8").strip() == "rev-1"
+    for blocker in blockers:
+        shutil.rmtree(blocker)  # the cache stays writable and its state readable from here on
+
+    venv_sync.arm_completion(checkout)  # the repair tail is owed, its settlement recorded nothing
+    for _ in range(2):  # a failed tail twice: the launcher holds the retry inside its backoff
+        venv_sync._record_completion_attempt(checkout, failed=True)
+    assert venv_sync.completion_retry_state(checkout)[:2] == (False, 2)
+    assert venv_sync._may_retry_completion(checkout, [], current=True) is False, \
+        "the launcher did not skip the repair inside the backoff"
+
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [] and installs == [], "a launch that skipped the owed repair spawned an installer"
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-1", "the boot step unlinked the settled stamp"
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [], "a later start inside the backoff spawned an installer"
+
+    # Past the retry budget the launcher stops self-starting the repair; the repair is still owed.
+    venv_sync._completion_attempts_path(checkout).write_text(
+        f"{venv_sync.COMPLETION_RETRY_MAX_ATTEMPTS}\n", encoding="utf-8")
+    assert venv_sync._may_retry_completion(checkout, [], current=True) is False
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == []
+
+    # The repair tail completes: its obligation clears and the next boot reaches the installer.
+    venv_sync.clear_completion(checkout)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1
+
+
+def test_a_failed_foreground_pass_rearms_the_boot_bootstrap_retry(tmp_path, monkeypatch):
+    """The whole lifecycle the per-revision boot record used to suppress: the repair settlement is
+    recorded and the boot bootstrap records the step ``{"ok": True}`` for the revision; a foreground
+    pass then comes back owed and clears both settlement records. The bootstrap's own record cannot
+    say so, so it consults the step's provisioning state: the step is retried inside the backoff
+    (owed, nothing spawned), spawns one installer once the backoff expires, and the record settles
+    after the child installs the default, so later starts skip again."""
+    import hermes_cli.memory_provider_migration
+    import hermes_cli.plugin_catalog
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = tmp_path / "install"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(root)["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+
+    monkeypatch.setattr(hermes_cli.plugin_catalog, "fetch_live_catalog", lambda **kwargs: None)
+    assert default_plugins.install_and_record(wait=1.0)["owed"] == ["live catalog"]
+    assert not stamp.exists() and not marker.exists(), "the failed foreground pass kept the deferral"
+
+    # The backoff still holds the installer, but the owed step is retried instead of skipped.
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": False, "owed": True}}
+    assert children == [] and installs == ["accent-picker"], "the foreground pass installed the in-tree default"
+    # The first start after it expires spawns the installer for this same revision.
+    monkeypatch.setattr(hermes_cli.memory_provider_migration, "_failed_recently",
+                        lambda *args, **kwargs: False)
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": True, "owed": True}}
+    assert len(children) == 1 and installs == ["accent-picker"], "the boot step installed in the foreground"
+
+    monkeypatch.setattr(hermes_cli.plugin_catalog, "fetch_live_catalog",
+                        lambda **kwargs: {"entries": [{"name": "accent-picker"}]})
+    assert default_plugins._run_child() == 0
+    assert installs == ["accent-picker"]
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-2" and not marker.exists()
+    # Once the child has settled the revision the record settles too, and later starts skip.
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    assert boot() == "skipped"
 

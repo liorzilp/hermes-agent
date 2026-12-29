@@ -18,11 +18,14 @@ installs no catalog default: the tail records a repair settlement for that boot 
 stamp -- so while either records this readable, unchanged install identity, no restart of that
 revision spawns an installer or builds a dependency generation (#123340) -- until a profile is
 created (its boot starts an installer by design), a foreground pass provisions the default, or the
-state is unlinked. A settlement that can record neither leaves the repair tail owed (a follow-up)
-instead of completed, and the default stays owed either way: the next foreground pass (a fresh
-install, ``hermes update``) installs whatever default a home still lacks when its fetch policy
-allows it. Nothing is fetched where ``security.allow_lazy_installs`` is off, and a failed attempt
-backs the next one off (an hour, doubling to a week).
+state is unlinked. While the repair tail is itself still owed -- the launcher's
+``source-completion-pending`` marker is armed until a tail completes, including when the settlement
+recorded nothing at all -- the boot step defers the default whatever its own records say, so a
+launch that skips an owed repair (the retry backoff, the spent retry budget) provisions nothing
+either. The boot bootstrap consults that state instead of its own per-revision step record, so a
+default left owed by a foreground pass (a fresh install, ``hermes update``) is retried by a later
+boot once its backoff expires. Nothing is fetched where ``security.allow_lazy_installs`` is off,
+and a failed attempt backs the next one off (an hour, doubling to a week).
 """
 
 from __future__ import annotations
@@ -306,7 +309,10 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
     no rescan was requested meanwhile (a profile created during the pass), then the outcome the boot step
     reads: a failure begins the backoff, a clean pass marks this revision settled. A foreground pass owns
     provisioning from its start, so it also ends a repair settlement's deferral whichever way the pass
-    comes out: an owed pass is retried after its backoff by the next boot, never deferred again."""
+    comes out: an owed pass leaves the backoff governing the next attempt and no deferral behind, and the
+    boot bootstrap -- which consults this state rather than its per-revision step record -- retries the
+    installer on a later start once that backoff expires, unless a repair tail is itself still owed (its
+    pending-completion marker defers provisioning until the tail completes)."""
     import time
     from hermes_cli.memory_provider_migration import _note_failure, _note_success
     from pm.environments import dependency_home_root
@@ -314,7 +320,7 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
     rerun = _state(root, "rerun")
     # The repair deferral is repair-only. Provisioning is requested now, so the boot step reads this
     # revision as unsettled from here on: an owed outcome below leaves the backoff -- not a lingering
-    # deferral -- governing the next attempt, and the next boot retries the installer once it expires.
+    # deferral -- governing the next attempt, and a later boot retries the installer once it expires.
     _state(root, "repair-settled").unlink(missing_ok=True)
     while True:
         started = time.time()
@@ -360,9 +366,21 @@ def _write_atomic(path: Path, text: str) -> None:
 #: could not be written: the boot step reads it as settled-but-owed, exactly like the marker.
 _REPAIR_OWED = "repair-settled"
 
+
+def _repair_tail_owed() -> bool:
+    """Whether this install still owes an interrupted-update repair tail: the launcher arms its
+    ``source-completion-pending`` marker before the tail runs and clears it only when a tail
+    finishes, so while it exists the repair owns provisioning -- even on a launch that skips the
+    repair (its retry backoff, its spent retry budget) and whatever the settlement records say."""
+    from hermes_cli.venv_sync import completion_pending_path
+    from pm.paths import install_root
+    return completion_pending_path(install_root()).is_file()
+
+
 #: :func:`settle_revision` outcomes. Every one but ``SETTLE_UNRECORDED`` is a durable deferral the
 #: boot step reads as settled-but-owed (or, for ``SETTLE_RECORDED`` with a readable identity, as the
-#: plain settled stamp); ``SETTLE_UNRECORDED`` means the boot step has no sign of the repair launch.
+#: plain settled stamp); ``SETTLE_UNRECORDED`` means neither record names the repair launch, so only
+#: the owed repair tail itself (:func:`_repair_tail_owed`) keeps provisioning deferred.
 SETTLE_RECORDED = "recorded"
 SETTLE_PARTIAL = "partial"
 SETTLE_UNRECORDED = "unrecorded"
@@ -398,24 +416,26 @@ def settle_revision() -> str:
       identity is unreadable. The boot step reads a marker naming this revision (or an empty one,
       scoped to the first readable boot) as settled-but-owed: ``{"ok": True, "owed": True}`` with
       no installer spawned, on this launch and on every later start of the revision;
-    * the ``settled`` stamp, naming the same identity, and carrying :data:`_REPAIR_OWED` when the
-      marker could not be written: the boot step reads that as settled-but-owed too, so a failed
-      marker write still leaves the default owed and nothing spawned. With both records written
-      the stamp is the plain identity, the boot step returns ``{"ok": True}`` outright, and no
-      restart of this revision spawns an installer until a foreground pass provisions the default
-      (the next install, ``hermes update``) or a profile is created.
+    * the ``settled`` stamp (atomic too: a read-only stamp is replaced, its directory is what must be
+      writable), naming the same identity, and carrying :data:`_REPAIR_OWED` when the marker could
+      not be written: the boot step reads that as settled-but-owed too, so a failed marker write
+      still leaves the default owed and nothing spawned. With both records written the stamp is the
+      plain identity, the boot step returns ``{"ok": True}`` outright, and no restart of this
+      revision spawns an installer until a foreground pass provisions the default (the next
+      install, ``hermes update``) or a profile is created.
 
     Returns :data:`SETTLE_RECORDED` when both records were written, :data:`SETTLE_PARTIAL` when
     only one was (a durable deferral all the same: the boot step spawns nothing and the default
     stays owed), and :data:`SETTLE_UNRECORDED` when neither was -- then the boot step has no sign
     of this repair launch, and the caller must leave the repair tail owed rather than report it
-    done.
+    done: the owed repair's own marker keeps the boot step deferring on the launches that follow
+    (:func:`step_install_default_plugins`).
     """
     from pm.environments import dependency_home_root
     root = Path(dependency_home_root())
     try:
         identity = _identity()
-    except OSError:
+    except (OSError, ValueError):  # a broken tree's identity is unknown, not a reason to skip the marker
         logger.debug("default plugins: could not read the install identity", exc_info=True)
         identity = ""
     marker_ok = False
@@ -427,9 +447,7 @@ def settle_revision() -> str:
     stamped = False
     if identity:  # no identity, no stamp to name: the marker (empty) is the whole deferral
         try:
-            stamp = _state(root, "settled")
-            stamp.parent.mkdir(parents=True, exist_ok=True)
-            stamp.write_text(_settled_text(identity, owed=not marker_ok), encoding="utf-8")
+            _write_atomic(_state(root, "settled"), _settled_text(identity, owed=not marker_ok))
             stamped = True
         except OSError:
             logger.debug("default plugins: could not write the settled stamp", exc_info=True)
@@ -438,12 +456,35 @@ def settle_revision() -> str:
     return SETTLE_PARTIAL if marker_ok or stamped else SETTLE_UNRECORDED
 
 
+def provisioning_owed(identity: Optional[str] = None) -> bool:
+    """Whether this install still owes default-plugin provisioning at boot: False only for the state
+    in which :func:`step_install_default_plugins` answers a plain ``{"ok": True}`` -- a plain settled
+    stamp naming this readable revision, with no repair tail owed. Anything else is owed: no stamp,
+    another revision's, a repair-owed one, an unreadable state, or an owed repair tail.
+
+    The boot bootstrap asks this instead of trusting its own per-revision record of the step: a
+    foreground pass that comes back owed clears the settled stamp, and a record of the step's
+    earlier plain ``{"ok": True}`` would otherwise keep every later start from retrying it."""
+    from pm.environments import dependency_home_root
+    try:
+        if identity is None:
+            identity = _identity()
+        if _repair_tail_owed():
+            return True
+        settled, owed = _read_settled(_state_text(_state(Path(dependency_home_root()), "settled")))
+    except (OSError, ValueError):  # unreadable state: the boot step reports it, never settles it
+        return True
+    return settled != identity or owed
+
+
 def step_install_default_plugins() -> dict:
     """Boot-bootstrap step, never blocking the start: owed (later starts re-check, without network) until a
     child reports every default settled for this revision, or a repair tail settles it
     (:func:`settle_revision`). Settled-but-owed -- ``{"ok": True, "owed": True}``, spawning nothing --
-    while the repair-settled marker names this revision (or is empty, scoped here to this readable
-    identity) or the settled stamp carries its :data:`_REPAIR_OWED` line; a plain settled stamp naming
+    while the repair tail is owed (:func:`_repair_tail_owed`: the launcher's pending-completion
+    marker keeps the repair owing provisioning, whatever the settlement records say), while the
+    repair-settled marker names this revision (or is empty, scoped here to this readable identity),
+    or while the settled stamp carries its :data:`_REPAIR_OWED` line; a plain settled stamp naming
     this revision returns ``{"ok": True}``. An owed start outside the backoff starts one detached
     installer."""
     from pm.environments import dependency_home_root
@@ -451,6 +492,8 @@ def step_install_default_plugins() -> dict:
     try:
         if all(fetch_policy(home) == "denied" for home in dependency_homes()):
             return {"ok": True, "skipped": "lazy-installs-disabled"}
+        if _repair_tail_owed():
+            return {"ok": True, "owed": True}
         root = Path(dependency_home_root())
         identity = _identity()
         settled, owed = _read_settled(_state_text(_state(root, "settled")))

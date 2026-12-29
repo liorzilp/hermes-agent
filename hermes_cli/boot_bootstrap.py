@@ -250,12 +250,26 @@ def run_boot_bootstrap(project_root: Path) -> dict:
         lock.release()
 
 
-def _owed_steps(known: dict) -> list[str]:
-    """Steps of this revision still owed: a config migration that stopped at a failing step, and any
-    step whose result says ``owed`` (default plugins a failed fetch left uninstalled)."""
+def _owed_steps(known: dict, identity: str) -> list[str]:
+    """Steps of this revision still owed: a config migration that stopped at a failing step, any
+    step whose result says ``owed`` (default plugins a failed fetch left uninstalled), and the
+    default-plugin step while its own provisioning state says the obligation is outstanding -- a
+    foreground pass that came back owed clears that state, while this record's earlier
+    ``{"ok": True}`` would otherwise keep every later start from retrying the step."""
     results = known.get("results") or {}
     owed = [name for name, result in results.items() if isinstance(result, dict) and result.get("owed")]
+    if ("install_default_plugins" in results and "install_default_plugins" not in owed
+            and _default_plugins_owed(identity)):
+        owed.append("install_default_plugins")
     return owed + (["migrate_config"] if owed_config_migration(known) is not None else [])
+
+
+def _default_plugins_owed(identity: str) -> bool:
+    """The default-plugin step's own settlement state for this revision
+    (:func:`hermes_cli.default_plugins.provisioning_owed`), not this record's cached verdict."""
+    from hermes_cli import default_plugins
+
+    return default_plugins.provisioning_owed(identity)
 
 
 def _retry_owed_migration(record: Path, identity: str, known: dict):
@@ -265,14 +279,14 @@ def _retry_owed_migration(record: Path, identity: str, known: dict):
     to one attempt per revision."""
     from hermes_cli import post_update
 
-    if not _owed_steps(known):
+    if not _owed_steps(known, identity):
         return "skipped"
     lock = _RecordLock(record)
     if not lock.acquire():
         return "lost-race"
     try:
         known = read_last_known(record)
-        names = _owed_steps(known)
+        names = _owed_steps(known, identity)
         if not names or known.get("identity") != identity:
             return "skipped"
         owed = owed_config_migration(known)
