@@ -72,6 +72,10 @@ class BudgetConfig:
         registry_value = registry.get_max_result_size(tool_name, default=self.default_result_size)
         if registry_value == float("inf"):
             return registry_value
+        if tool_name == "clarify":
+            # A schema-valid clarify result (raw + display copy) can exceed the generic
+            # default; its declared cap keeps the stored history structured on reload.
+            return registry_value
         return min(registry_value, self.default_result_size)
 
 

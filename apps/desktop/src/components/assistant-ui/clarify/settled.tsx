@@ -28,7 +28,8 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
   }
 
   const showsOptions =
-    !cancelled && responses.some(row => !answerText(row.answer).trim() && row.unanswered && row.choices.length > 0)
+    !cancelled &&
+    responses.some(row => !answerText(row.answer).trim() && row.unanswered && row.presented && row.choices.length > 0)
 
   return (
     <ClarifyShell className="my-1.5 grid gap-2.5" data-clarify-settled="">
@@ -36,6 +37,7 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
         const answer = answerText(row.answer)
         const blank = !answer.trim()
         const unanswered = blank && row.unanswered && !cancelled
+        const listed = unanswered && row.presented
 
         return (
           <div className="grid gap-1" key={`${index}-${row.question ?? ''}`}>
@@ -58,7 +60,7 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
               </p>
             </ClarifyLine>
             {/* Nobody picked, so the options and the recommendation stay readable. Plain text: the wait is over. */}
-            {unanswered && row.choices.length > 0 ? (
+            {listed && row.choices.length > 0 ? (
               <ol className="grid gap-1 text-(--ui-text-secondary)" data-clarify-offered="">
                 {row.choices.map((choice, choiceIndex) => (
                   <li

@@ -1112,18 +1112,23 @@ describe('ClarifyTool batch card', () => {
         {...settledClarifyProps(
           batchArgs(),
           JSON.stringify({
-            choices_display: true,
             outcome: 'submitted',
             responses: [
               {
-                choices_offered: ['red (Recommended)', 'blue'],
+                choices_offered: ['red', 'blue'],
+                choices_shown: ['red (Recommended)', 'blue'],
+                presented: true,
                 question: 'Color?',
+                question_shown: 'Color?',
                 status: 'answered',
                 user_response: 'red'
               },
               {
-                choices_offered: ['red (Recommended)', 'blue'],
+                choices_offered: ['red', 'blue'],
+                choices_shown: ['red (Recommended)', 'blue'],
+                presented: true,
                 question: 'Name?',
+                question_shown: 'Name?',
                 status: 'skipped',
                 user_response: null
               }
@@ -1141,16 +1146,29 @@ describe('ClarifyTool batch card', () => {
     expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
 
-  const renderUnanswered = (outcome: string, choices: null | string[] = null, truncated = false, display = true) =>
+  const renderUnanswered = (
+    outcome: string,
+    shown: null | string[] = null,
+    raw: null | string[] = shown,
+    opts: { legacy?: boolean; presented?: boolean; truncated?: boolean } = {}
+  ) =>
     renderClarify(
       <ClarifyTool
         {...settledClarifyProps(
-          { questions: [{ choices, question: 'Close it?' }] },
+          { questions: [{ choices: raw, question: 'Close it?' }] },
           JSON.stringify({
-            ...(display ? { choices_display: true } : {}),
             outcome,
-            responses: [{ choices_offered: choices, question: 'Close it?', status: 'unanswered', user_response: null }],
-            ...(truncated ? { truncated: true } : {})
+            responses: [
+              {
+                choices_offered: raw,
+                ...(opts.legacy ? {} : { choices_shown: shown, presented: opts.presented ?? true }),
+                question: 'Close it?',
+                ...(opts.legacy ? {} : { question_shown: 'Close it?' }),
+                status: 'unanswered',
+                user_response: null
+              }
+            ],
+            ...(opts.truncated ? { truncated: true } : {})
           }),
           `clarify-${outcome}`
         )}
@@ -1168,8 +1186,8 @@ describe('ClarifyTool batch card', () => {
     expect(screen.queryAllByRole('button')).toEqual([])
   })
 
-  it('shows the display copy the card showed', () => {
-    renderUnanswered('timed_out', ['password: *** (Recommended)', 'Keep it'])
+  it('shows the display copy the live card showed, not the raw options', () => {
+    renderUnanswered('timed_out', ['password: *** (Recommended)', 'Keep it'], ['password: hunter2hunter2', 'Keep it'])
 
     expect(offered()).toEqual(['A.password: *** (Recommended)', 'B.Keep it'])
   })
@@ -1196,14 +1214,15 @@ describe('ClarifyTool batch card', () => {
     expect(rows[1].className).not.toContain('text-(--ui-text-primary)')
     cleanup()
 
-    renderUnanswered('timed_out', ['', 'Later (recommended)'])
-    expect(offered()).toEqual(['A.Later (recommended)'])
-    expect(document.querySelector('[data-clarify-offered] li')?.className).not.toContain('text-(--ui-text-primary)')
-    cleanup()
-
     renderUnanswered('timed_out', ['', 'One', 'Two (recommended)'])
     expect(offered()).toEqual(['A.One', 'B.Two (recommended)'])
     expect(document.querySelector('[data-clarify-offered] li')?.className).not.toContain('text-(--ui-text-primary)')
+  })
+
+  it('lists no options for a row after a sequential card stopped asking', () => {
+    renderUnanswered('timed_out', ['Close it (Recommended)', 'Keep it'], undefined, { presented: false })
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
 
   it('adds no shortened notice when no options are listed', () => {
@@ -1213,12 +1232,14 @@ describe('ClarifyTool batch card', () => {
           {...settledClarifyProps(
             { questions: [{ choices: ['Close it', 'Keep it'], question: 'Close it?' }] },
             JSON.stringify({
-              choices_display: true,
               outcome,
               responses: [
                 {
-                  choices_offered: ['Close it (Recommended)', 'Keep it'],
+                  choices_offered: ['Close it', 'Keep it'],
+                  choices_shown: ['Close it (Recommended)', 'Keep it'],
+                  presented: true,
                   question: 'Close it?',
+                  question_shown: 'Close it?',
                   status,
                   user_response
                 }
@@ -1238,7 +1259,7 @@ describe('ClarifyTool batch card', () => {
   })
 
   it('says the options were shortened when the gateway cut the result', () => {
-    renderUnanswered('timed_out', ['Close it… (Recommended)', 'Keep it…'], true)
+    renderUnanswered('timed_out', ['Close it… (Recommended)', 'Keep it…'], undefined, { truncated: true })
     expect(screen.getByText('Options shortened — the full text is in the session history.')).toBeTruthy()
     cleanup()
 
@@ -1247,7 +1268,7 @@ describe('ClarifyTool batch card', () => {
   })
 
   it('lists nothing on a timeout result stored before the card recorded its display copy', () => {
-    renderUnanswered('timed_out', ['password: hunter2hunter2', 'Keep it'], false, false)
+    renderUnanswered('timed_out', ['password: hunter2hunter2', 'Keep it'], undefined, { legacy: true })
     expect(screen.getByText('No answer')).toBeTruthy()
     expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
@@ -1266,6 +1287,32 @@ describe('ClarifyTool batch card', () => {
     renderUnanswered('cancelled', ['Close it (Recommended)', 'Keep it'])
     expect(screen.getByText('Skipped')).toBeTruthy()
     expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
+  it('survives a malformed stored answer array', () => {
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          batchArgs(),
+          JSON.stringify({
+            outcome: 'submitted',
+            responses: [
+              {
+                choices_offered: ['red', 'blue'],
+                choices_shown: ['red (Recommended)', 'blue'],
+                presented: true,
+                question: 'Color?',
+                question_shown: 'Color?',
+                status: 'answered',
+                user_response: [null, 7, { toString: null }, 'red']
+              }
+            ]
+          }),
+          'clarify-malformed-answer'
+        )}
+      />
+    )
+    expect(screen.getByText('red')).toBeTruthy()
   })
 })
 

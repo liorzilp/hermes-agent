@@ -96,20 +96,24 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     """Result JSON from a callback reply ``{"answers": {qid: raw | None}, "outcome", "notice"?}``:
     every response carries ``status`` and ``user_response`` (null unless answered); ``outcome``
     says how the wait ended and ``notice`` (surface-supplied) says why. A picked display-copy
-    choice (from ``shown``) maps back to the raw choice by position. Each response's
-    ``choices_offered`` is the display copy the card showed (prose copy: masked secrets,
-    escaped control bytes, the first option of two or more labelled), echoed once, and
-    ``choices_display`` marks that meaning for surfaces reading a stored result."""
+    choice (from ``shown``) maps back to the raw choice by position. ``choices_offered`` and
+    ``question`` echo the raw text; ``choices_shown``/``question_shown`` are the display copy
+    the card rendered (prose copy: masked secrets, escaped control bytes, first of two or
+    more labelled) for settled surfaces. ``presented`` is false for a row after the card
+    stopped asking (a sequential callback lists the qids it put in front of the user)."""
     answers = reply.get("answers") or {}
+    presented = reply.get("presented")
     responses = []
     for entry, seen in zip(normalized, shown or normalized):
         status, value = _response_status(entry["qid"], answers, entry["multi_select"])
         back = dict(zip(seen["choices_offered"] or [], entry["choices_offered"] or []))
         if back and value:
             value = [back.get(v, v) for v in value] if isinstance(value, list) else back.get(value, value)
-        responses.append({"question": entry["question"], "choices_offered": seen.get("choices"),
+        responses.append({"question": entry["question"], "question_shown": seen.get("question"),
+                          "choices_offered": entry["choices_offered"], "choices_shown": seen.get("choices"),
+                          "presented": presented is None or entry["qid"] in presented,
                           "status": status, "user_response": value})
-    result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"], "choices_display": True}
+    result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])
     return json.dumps(result, ensure_ascii=False)
@@ -217,6 +221,11 @@ CLARIFY_SCHEMA = {
 # --- Registry ---
 from tools.registry import registry, tool_error
 
+# Schema-valid clarify output is up to 5 questions x 4 choices x 8000 chars (raw + display copy)
+# plus labels, so the generic 100,000-char spill threshold is too low for it: past it the stored
+# history would keep only a spill reference and a reloaded card would lose its answers.
+MAX_RESULT_CHARS = 400_000
+
 registry.register(
     name="clarify",
     toolset="clarify",
@@ -225,4 +234,5 @@ registry.register(
     check_fn=check_clarify_requirements,
     emoji="❓",
     self_checked_args=("questions",),
+    max_result_size_chars=MAX_RESULT_CHARS,
 )

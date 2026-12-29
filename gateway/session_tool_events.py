@@ -24,9 +24,10 @@ def _shrink_text(value):
 
 
 def _clarify_event(text, limit):
-    """Clarify result for a viewer event: if it exceeds the viewer budget, only the longest
-    display options are shortened (answers and questions stay whole) and the result is
-    marked ``truncated``."""
+    """Clarify result for a viewer event. The card reads the display copy, so the raw echoes
+    (``choices_offered``, ``question`` when a display copy exists) are dropped first; if it
+    still exceeds the viewer budget, only the longest display options are shortened (answers
+    and questions stay whole) and the result is marked ``truncated``."""
     try:
         data = json.loads(text)
     except (TypeError, ValueError):
@@ -35,6 +36,10 @@ def _clarify_event(text, limit):
     if not isinstance(responses, list):
         return None
     rows = [row for row in responses if isinstance(row, dict)]
+    for row in rows:
+        row.pop("choices_offered", None)
+        if "question_shown" in row:
+            row.pop("question", None)
     encoded = json.dumps(data, ensure_ascii=False, default=str)
     if len(encoded) <= limit:
         return encoded
@@ -43,9 +48,9 @@ def _clarify_event(text, limit):
         encoded = json.dumps(data, ensure_ascii=False, default=str)
         if len(encoded) <= limit:
             return encoded
-        slots = [(row["choices_offered"], index, value)
-                 for row in rows if isinstance(row.get("choices_offered"), list)
-                 for index, value in enumerate(row["choices_offered"]) if isinstance(value, str)]
+        slots = [(row["choices_shown"], index, value)
+                 for row in rows if isinstance(row.get("choices_shown"), list)
+                 for index, value in enumerate(row["choices_shown"]) if isinstance(value, str)]
         if not slots:
             return None
         options, index, value = max(slots, key=lambda slot: len(slot[2]))

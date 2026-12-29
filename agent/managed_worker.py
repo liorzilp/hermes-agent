@@ -312,8 +312,10 @@ class WorkerControls:
         if finite_turn_required() is True:
             return finite_clarify_reply()
         answers = {}
-        reply = {'answers': answers, 'outcome': 'submitted'}
+        presented = []
+        reply = {'answers': answers, 'outcome': 'submitted', 'presented': presented}
         for entry in questions:
+            presented.append(entry['qid'])
             answer = self._ask(entry['question'], entry['choices'], entry['multi_select'])
             if answer is _INTERRUPTED:
                 reply['outcome'] = 'cancelled'

@@ -47,17 +47,18 @@ export interface ClarifyResponse {
   answer?: string | string[]
   /** The options as the live card showed them, the agent's preferred one labelled. */
   choices: string[]
+  /** False for a row after a sequential card stopped asking. */
+  presented: boolean
   unanswered: boolean
 }
 
 /**
- * The result's `choices_offered` is the display copy the card showed (masked
- * secrets, escaped control bytes, the first option of two or more labelled), and
- * the top-level `choices_display` flag marks that meaning. A result stored
- * without the flag lists no options rather than echo raw text the live card hid.
- * Only the first offered option is the recommendation: canonicalize its label
- * however the model spelled it so `ChoiceLabel` emphasizes it; every other
- * option keeps its shown text.
+ * The card's display copy travels beside the raw echo: `question_shown` is the
+ * prose question, `choices_shown` the prose options with the first of two or
+ * more labelled. A stored row without `choices_shown` lists no options rather
+ * than echo raw text the live card hid. Only the first offered option is the
+ * recommendation: canonicalize its label however the model spelled it so
+ * `ChoiceLabel` emphasizes it; every other option keeps its shown text.
  */
 function canonicalLabel(choice: string): string {
   const trimmed = choice.trimEnd()
@@ -70,15 +71,16 @@ function canonicalLabel(choice: string): string {
 }
 
 /**
- * A gateway batch card stops at the first unanswered question, so rows after it
- * were never presented; their display copy still describes what was offered.
+ * A sequential gateway card stops at the first unanswered question, so rows
+ * after it (``presented: false``) were never put in front of the user; their
+ * display copy still describes what was offered.
  */
-function shownChoices(item: Record<string, unknown>, display: boolean): string[] {
-  if (!display || !Array.isArray(item.choices_offered)) {
+function shownChoices(item: Record<string, unknown>): string[] {
+  if (!Array.isArray(item.choices_shown)) {
     return []
   }
 
-  const raw = item.choices_offered
+  const raw = item.choices_shown
   const offered = raw.filter((choice): choice is string => typeof choice === 'string' && choice.trim().length > 0)
   const kept = normalizeChoices(offered)
   const recommended = offered.length >= 2 && typeof raw[0] === 'string' && kept[0] === raw[0]
@@ -99,16 +101,20 @@ export function readClarifyResult(result: unknown): {
   }
 
   const outcome = typeof row.outcome === 'string' ? row.outcome : undefined
-  const display = row.choices_display === true
 
   const responses = row.responses.map((entry): ClarifyResponse => {
     const item = parseMaybeObject(entry)
     const answer = item.user_response
 
     return {
-      answer: Array.isArray(answer) ? answer.map(String) : typeof answer === 'string' ? answer : undefined,
-      choices: shownChoices(item, display),
-      question: stringField(item, 'question'),
+      answer: Array.isArray(answer)
+        ? answer.filter((value): value is string => typeof value === 'string')
+        : typeof answer === 'string'
+          ? answer
+          : undefined,
+      choices: shownChoices(item),
+      presented: item.presented !== false,
+      question: stringField(item, 'question_shown') ?? stringField(item, 'question'),
       unanswered: item.status === 'unanswered'
     }
   })

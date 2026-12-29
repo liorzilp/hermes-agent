@@ -1,6 +1,6 @@
-"""Viewer tool-event budget and clarify result size: the clarify result carries one copy of
-its options (the display copy the card showed), and an oversized clarify event trims only
-the longest display options instead of losing every field to the generic wrapper."""
+"""Viewer tool-event budget and clarify history size: the canonical result keeps the raw
+echo plus the display copy; a viewer event drops the raw echo and shortens only the longest
+display options; clarify gets a spill threshold that fits its schema-valid output."""
 import json
 
 from gateway.session_tool_events import MAX_TOOL_EVENT_CHARS, _shrink_text, bounded_result
@@ -40,20 +40,35 @@ def _maximal_batch(answer, outcome=None):
                     if outcome else {"answers": {"q0": answer}, "outcome": "submitted"})
 
 
-def test_result_carries_the_display_copy_once():
+def test_result_keeps_the_raw_echo_and_adds_the_display_copy():
     result = json.loads(_clarify([{"question": "Pick", "choices": ["password: hunter2hunter2", "Keep it"]}],
                                  lambda qs: {"answers": {}, "outcome": "timed_out"}))
-    assert result["choices_display"] is True
     row = result["responses"][0]
-    assert "choices_shown" not in row
-    assert row["choices_offered"] == ["password: *** (Recommended)", "Keep it"]
+    assert row["choices_offered"] == ["password: hunter2hunter2", "Keep it"]
+    assert row["choices_shown"] == ["password: *** (Recommended)", "Keep it"]
+    assert row["question"] == row["question_shown"] == "Pick"
+    assert row["presented"] is True
 
 
-def test_big_submitted_batch_stays_under_the_persistence_threshold():
+def test_presented_marks_rows_a_sequential_callback_never_asked():
+    result = json.loads(_clarify(
+        [{"question": "Q0?", "choices": ["a", "b"]}, {"question": "Q1?", "choices": ["c", "d"]}],
+        lambda qs: {"answers": {}, "outcome": "timed_out", "presented": ["q0"]}))
+    assert [row["presented"] for row in result["responses"]] == [True, False]
+
+
+def test_clarify_spill_threshold_fits_its_schema():
+    from tools.clarify_tool import MAX_CHOICES, MAX_QUESTIONS, MAX_CHOICE_CHARS, MAX_RESULT_CHARS
+    from tools.registry import registry
+    assert registry.get_max_result_size("clarify") == MAX_RESULT_CHARS
+    assert MAX_RESULT_CHARS >= MAX_QUESTIONS * MAX_CHOICES * MAX_CHOICE_CHARS * 2
+
+
+def test_big_submitted_batch_stays_structured_past_the_generic_threshold():
     from tools.tool_result_storage import maybe_persist_tool_result
-    batch = [{"question": f"Q{i}?", "choices": ["x" * 7000, "y" * 7000, "z" * 7000, "w" * 7000]} for i in range(2)]
-    result = _clarify(batch, lambda qs: {"answers": {"q0": "x" * 7000}, "outcome": "submitted"})
-    assert len(result) < 100_000
+    batch = [{"question": f"Q{i}?", "choices": ["x" * 8000, "y" * 8000, "z" * 8000, "w" * 8000]} for i in range(2)]
+    result = _clarify(batch, lambda qs: {"answers": {"q0": "x" * 8000}, "outcome": "submitted"})
+    assert 100_000 < len(result) < 400_000
     assert maybe_persist_tool_result(content=result, tool_name="clarify", tool_use_id="call-1") == result
 
 
@@ -67,8 +82,9 @@ def test_big_submitted_batch_keeps_the_answer_whole_and_shortens_options_only():
     event = json.loads(bounded)
     assert event["truncated"] is True
     assert event["responses"][0]["user_response"] == answer
-    assert event["responses"][0]["choices_offered"][0].endswith(" (Recommended)")
-    assert any("…" in choice for row in event["responses"] for choice in row["choices_offered"])
+    assert "choices_offered" not in event["responses"][0] and "question" not in event["responses"][0]
+    assert event["responses"][0]["choices_shown"][0].endswith(" (Recommended)")
+    assert any("…" in choice for row in event["responses"] for choice in row["choices_shown"])
 
 
 def test_emoji_answer_is_kept_whole_when_the_event_is_trimmed():
@@ -97,7 +113,7 @@ def test_no_space_label_survives_shrinking_through_the_completion_path():
     payload = _tool_complete_payload("call-1", "clarify", {"questions": []}, result)
     event = json.loads(payload["result"])
     assert event["truncated"] is True
-    assert all(row["choices_offered"][0].endswith("(recommended)") for row in event["responses"])
+    assert all(row["choices_shown"][0].endswith("(recommended)") for row in event["responses"])
 
 
 def test_clarify_tool_complete_event_keeps_responses():
@@ -106,4 +122,4 @@ def test_clarify_tool_complete_event_keeps_responses():
     assert len(payload["result"]) <= MAX_TOOL_EVENT_CHARS
     event = json.loads(payload["result"])
     assert event["responses"][1]["status"] == "unanswered"
-    assert event["responses"][1]["choices_offered"][0].endswith(" (Recommended)")
+    assert event["responses"][1]["choices_shown"][0].endswith(" (Recommended)")
