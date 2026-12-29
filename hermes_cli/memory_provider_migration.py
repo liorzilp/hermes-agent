@@ -40,6 +40,10 @@ _LEFT_CORE = frozenset({"hindsight", "honcho", "mem0", "supermemory", "openvikin
 # fail once an hour for good, while an offline laptop still gets its plugin within the hour.
 STARTUP_RETRY_SECONDS = 3600.0
 STARTUP_RETRY_MAX_SECONDS = 7 * 24 * 3600.0
+#: Most consecutive failures the start-up backoff distinguishes: the retry window is already at its
+#: week-long cap by then, and a counter that cannot be converted (more ASCII digits than the
+#: interpreter's int-string limit) counts as this many failures rather than raising.
+_MAX_FAILURES = 32
 
 
 def _failure_stamp(home: Path, plugin: str) -> Path:
@@ -50,14 +54,20 @@ def _failure_stamp(home: Path, plugin: str) -> Path:
 def _failure_count(stamp: Path) -> int:
     """Consecutive failures recorded in *stamp*; the empty stamp an older Hermes touched counts once,
     and so does a counter that cannot be read as a number (a malformed stamp is one failure, never a
-    raise that would mask the attempt that wrote it)."""
+    raise that would mask the attempt that wrote it). An ASCII digit string too long for ``int()``
+    -- past the interpreter's int-string digit limit -- is a long failure run: :data:`_MAX_FAILURES`."""
     try:
         text = stamp.read_text(encoding="utf-8-sig").strip()
     except OSError:
         return 0
     except ValueError:  # not UTF-8: a counter we cannot decode counts once
         return 1
-    return int(text) if text.isascii() and text.isdigit() else 1
+    if not (text.isascii() and text.isdigit()):
+        return 1
+    try:
+        return int(text)
+    except ValueError:  # over the int-string digit limit: more failures than the backoff distinguishes
+        return _MAX_FAILURES
 
 
 def _note_failure(home: Path, plugin: str) -> None:
@@ -65,7 +75,7 @@ def _note_failure(home: Path, plugin: str) -> None:
     try:
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(str(_failure_count(stamp) + 1), encoding="utf-8")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # a counter that cannot be read or written is bookkeeping only
         logger.debug("left-core retry stamp not written for %s: %s", home, exc)
 
 
@@ -75,7 +85,7 @@ def _failed_recently(home: Path, plugin: str) -> bool:
         age = time.time() - stamp.stat().st_mtime
     except OSError:
         return False
-    failures = min(_failure_count(stamp), 32)
+    failures = min(_failure_count(stamp), _MAX_FAILURES)
     return age < min(STARTUP_RETRY_SECONDS * 2 ** (failures - 1), STARTUP_RETRY_MAX_SECONDS)
 
 
