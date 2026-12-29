@@ -501,23 +501,86 @@ def _loop_lag_dump_id() -> str:
             f"-pid{os.getpid()}-{next(_LOOP_LAG_DUMP_SEQ)}")
 
 
+def _loop_lag_instrument_header() -> dict[str, Any]:
+    """Stage I I1/I7 header extras: monotonic start, requests in flight by route, last GC
+    start/end/duration, thread count, ws clients, RSS/swap.  Best effort and BOUNDED: the snapshot
+    runs on a helper thread and is abandoned after 0.25 s, so a registry lock held by the stalled
+    loop (or a slow memory read) can never hold the watchdog thread."""
+    out: dict[str, Any] = {}
+    def _run() -> None:
+        try:
+            from gateway.stall_instruments import snapshot
+            out.update(snapshot())
+        except Exception:
+            out.update({"monotonic_start": time.monotonic(),
+                        "thread_count": threading.active_count()})
+    worker = threading.Thread(target=_run, name="loop-lag-snapshot", daemon=True)
+    try:
+        worker.start()
+        worker.join(0.25)
+    except Exception:
+        pass
+    return out if worker.is_alive() is False else {}
+
+
+def _format_loop_thread_section_for(header: dict[str, Any]) -> str:
+    """I1: the dump writes the LOOP thread's stack FIRST.  ``_loop_traceback_dump``
+    (faulthandler, all threads) stops after 100 threads, newest first, so on a 100+ thread
+    gateway the loop thread — the one that matters — is the thread it drops."""
+    loop_thread_id = header.get("loop_thread_id")
+    if not isinstance(loop_thread_id, int):
+        return ""
+    return _format_loop_thread_section(loop_thread_id)
+
+
+def _append_loop_lag_recovery(dump_file: Any, *, recovered_monotonic: float,
+                              lag_ms: float) -> None:
+    """I1 'monotonic recovery': the probe that fired the dump runs when the loop breathes
+    again; that instant closes the block in the same dump file."""
+    if not dump_file:
+        return
+    with contextlib.suppress(Exception), open(str(dump_file), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": "loop_lag_recovered", "pid": os.getpid(),
+                             "recovered_monotonic": recovered_monotonic,
+                             "lag_ms": round(lag_ms, 3),
+                             "recovered_at": datetime.now(UTC).isoformat()}, default=str) + "\n")
+        fh.flush()
+
+
 def _write_loop_lag_dump(dump_dir: Path, header: dict[str, Any]) -> Path:
     """Best-effort named-thread dump under the loop-lag sink: a JSON header naming the blocked
-    loop thread and the law values, then an all-thread faulthandler stack dump (the blocked
-    thread's frames are the diagnostic payload). Mirrors ``_write_watchdog_dump``'s file format so
-    stack-dump readers parse both; never raises past the caller's own suppression."""
+    loop thread and the law values, the LOOP thread's stack first (I1), then an all-thread
+    faulthandler dump.  Mirrors ``_write_watchdog_dump``'s file format so stack-dump readers
+    parse both; never raises past the caller's own suppression."""
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     path = dump_dir / f"loop-lag-{ts}-pid{os.getpid()}-{next(_LOOP_LAG_DUMP_SEQ)}.log"
+    # I1: the loop-thread section is captured FIRST, before the snapshot (which may take a lock
+    # or run the bounded sysctl fallback), so the stack is as close to the stall as possible.
+    loop_section = ""
+    with contextlib.suppress(Exception):  # a section failure must not cost the all-thread dump
+        loop_section = _format_loop_thread_section_for(header)
     with contextlib.suppress(OSError):  # unwritable dir: skip only the file copy
         dump_dir.mkdir(parents=True, exist_ok=True)
+    # The payload header + loop-thread stack + all-thread dump are persisted FIRST: the optional
+    # instrument extras (snapshot(): registry locks, memory read) are appended AFTER, so a held
+    # instrument lock can never delay the stack dump while the stall is live.
     with contextlib.suppress(Exception), open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(header, default=str) + "\n--- faulthandler dump (all threads) ---\n")
+        fh.write(json.dumps(header, default=str) + "\n")
+        if loop_section:
+            fh.write(loop_section)
+            fh.flush()
+        fh.write("--- faulthandler dump (all threads) ---\n")
         fh.flush()
         try:
             faulthandler.dump_traceback(file=fh, all_threads=True)
         except Exception:
             fh.write("(faulthandler.dump_traceback failed)\n")
         fh.write("--- end dump ---\n")
+        with contextlib.suppress(Exception):
+            _extras = _loop_lag_instrument_header()
+            fh.write(json.dumps({"event": "loop_lag_dump_extras", "pid": os.getpid(), **_extras},
+                                default=str) + "\n")
+            fh.flush()
         fh.flush()
     return path
 
@@ -633,8 +696,11 @@ def start_loop_lag_watchdog(
     threshold_ms = _coerce_float(lag_dump_threshold_ms, DEFAULT_LOOP_LAG_DUMP_THRESHOLD_MS, floor=1.0)
     poll_s = _coerce_float(probe_poll_s, 0.05, floor=0.005)
     stop_event = threading.Event()
+    _loop_thread_id = getattr(loop, "_thread_id", None)
     state: dict[str, Any] = {"lock": threading.Lock(), "probes": [], "dumps": [],
-                             "loop_thread_name": threading.current_thread().name}
+                             "loop_thread_name": threading.current_thread().name,
+                             "loop_thread_id": _loop_thread_id if isinstance(_loop_thread_id, int)
+                             else threading.get_ident()}
     dump_root = dump_dir if dump_dir is not None else get_loop_lag_dump_dir(home)
 
     def _probe(ran: dict[str, Any]) -> None:  # ON the loop thread: its dispatch IS the measurement
@@ -645,10 +711,14 @@ def start_loop_lag_watchdog(
     def _fire(scheduled_wall: str, elapsed_s: float) -> None:
         named = state["loop_thread_name"]
         lag = _as_int_ms(elapsed_s * 1000.0)  # crossed the threshold already: strictly above it
+        fired_monotonic = time.monotonic()
         payload = {"event": "loop_lag_dump", "pid": os.getpid(), "named_thread": named,
                    "lag_ms": lag, "lag_threshold_ms": _as_int_ms(threshold_ms),
                    "heartbeat_period_ms": period_ms, "probe": "schedule-vs-run",
                    "window_start": scheduled_wall, "fired_at": datetime.now(UTC).isoformat(),
+                   "loop_thread_id": state.get("loop_thread_id"),
+                   "block_started_monotonic": fired_monotonic - elapsed_s,
+                   "fired_monotonic": fired_monotonic,
                    "process_exited": 0}
         try:
             payload["dump_file"] = str(_write_loop_lag_dump(dump_root, payload))
@@ -693,6 +763,18 @@ def start_loop_lag_watchdog(
                         _fire(scheduled_wall, elapsed)
             if stop_event.is_set():
                 return
+            if dumped:
+                # I1 monotonic recovery: the probe ran, so the loop is breathing again -- the wait
+                # above only returns once ran["done"] is set, i.e. ran["ran_at"] is the loop's own
+                # monotonic clock at dispatch.  One recovery line per dump.
+                recovered_monotonic = ran.get("ran_at")
+                if recovered_monotonic is not None:
+                    with state["lock"]:
+                        last_dump = state["dumps"][-1] if state["dumps"] else None
+                    if last_dump is not None:
+                        _append_loop_lag_recovery(
+                            last_dump.get("dump_file"), recovered_monotonic=recovered_monotonic,
+                            lag_ms=(recovered_monotonic - scheduled_mono) * 1000.0)
             with state["lock"]:  # probes refine the loop-thread name (arm-time capture is the fallback)
                 if "thread_name" in ran:
                     state["loop_thread_name"] = ran["thread_name"]

@@ -712,6 +712,13 @@ class GatewayStartupMixin:
         # (``gateway.loop_watchdog: false`` returns early inside the guard stack).
         config = getattr(self, "config", None)
         self._start_loop_lag_watchdog(loop, config)
+        # Stage I instruments (plan Rev 38): I2 gc.callbacks, I6 ResourceWarning logging, I8
+        # loop-tick probe.  Observation only; each part is independently guarded.
+        try:
+            from gateway.stall_instruments import install_all as _install_stall_instruments
+            _install_stall_instruments(loop)
+        except Exception:
+            logger.debug("Stall instruments install failed", exc_info=True)
         from gateway.run_startup_liveness import start_loop_liveness_guards
         start_loop_liveness_guards(self, loop)
 

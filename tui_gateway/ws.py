@@ -14,6 +14,7 @@ import logging
 import socket
 import threading
 import time
+import uuid
 from typing import Any, Callable
 
 from tui_gateway import server
@@ -129,6 +130,20 @@ def _answers_open_request(req: Any) -> bool:
 # ordering is preserved. _TOKEN_COALESCE_S: max buffer wait (~30 fps; imperceptible).
 _STREAMING_EVENT_TYPES = frozenset({"message.delta", "reasoning.delta", "thinking.delta"})
 _TOKEN_COALESCE_S = 0.033
+# I9: the RPCs a desktop control/session-switch failure rides on (session.switch is not a method on
+# this tree: the desktop opens/switches with session.activate and session.resume).
+_DX_RPC_METHODS = frozenset({"session.control.read", "session.activate", "session.resume",
+                             "session.create"})
+# I1 'ws clients' registry: counted from `ws accepted` to `ws closed` (peers in setup included).
+try:
+    from gateway.stall_instruments import (register_ws_peer as _dx_ws_peer_up,
+                                           unregister_ws_peer as _dx_ws_peer_down)
+except Exception:  # pragma: no cover - instrument only
+    def _dx_ws_peer_up(_t: Any) -> None:
+        return None
+
+    def _dx_ws_peer_down(_t: Any) -> None:
+        return None
 
 # starlette stays optional at import time; fall back to a generic sentinel.
 try:
@@ -147,6 +162,13 @@ class WSTransport:
         self._ws = ws
         self._loop = loop
         self._peer = peer
+        #: I9: stable id for this WebSocket connection; every stall-dx line (RPC arrival /
+        #: outcome, slow write, disconnect) carries it so the desktop's own failure line can be
+        #: joined to the gateway's arrival/outcome line.
+        self.conn_id = uuid.uuid4().hex[:12]
+        #: I9: watched RPC ids whose handler is pooled (the worker writes the reply itself); the
+        #: outcome line is emitted from write() when that reply goes out.
+        self._dx_watch: dict = {}
         #: Server-verified identity from the WS-upgrade credential, stamped by ``web_server_chat._ws_auth_reason``; None
         #: for legacy-token/stdio. RPC params can never populate it: sole identity authority for relay authorship
         #: and for the ``user_id`` the agent is built with (``server._session_auth_user_id``).
@@ -174,8 +196,22 @@ class WSTransport:
         except RuntimeError:
             return False
 
+    def _log_dx_sent(self, obj: dict, ent: tuple, delivered: str) -> None:
+        """I9 terminal line for a watched RPC whose reply was written through write(): the handler
+        outcome (ok/error) and the DELIVERY result are logged together, after the send result is
+        known (so a failed send is never reported as ok)."""
+        _log.info("stall-dx rpc id=%s method=%s conn=%s handler_ms=%.1f outcome=%s delivered=%s",
+                  obj.get("id"), ent[0], self.conn_id,
+                  (time.monotonic() - ent[1]) * 1000.0,
+                  "error" if isinstance(obj.get("error"), dict) else "ok", delivered)
+
     def write(self, obj: dict) -> bool:
+        _dx = None
+        if isinstance(obj, dict) and self._dx_watch:
+            _dx = self._dx_watch.pop(obj.get("id"), None)
         if self._closed:
+            if _dx is not None:
+                self._log_dx_sent(obj, _dx, "transport_closed")
             return False
         line = serialize_frame(obj, self._peer, _log)
         on_loop = self._on_loop()
@@ -193,29 +229,108 @@ class WSTransport:
         # can never overtake them. The send is scheduled INSIDE the lock so wire order matches buffer
         # order even if the coalesce timer fires on the loop at the same moment.
         from agent.async_utils import safe_schedule_threadsafe
+        # I1: schedule a bare loop probe BEFORE waiting, so the slow-write class measures the
+        # loop's responsiveness DURING the wait (a GIL-held block that ends before we look counts).
+        _lp = {"t": time.monotonic(), "ran": None}
+        with contextlib.suppress(Exception):
+            self._loop.call_soon_threadsafe(lambda: _lp.__setitem__("ran", time.monotonic()))
         with self._token_lock:
             self._pending_tokens.append(line)
             batch, self._pending_tokens = self._pending_tokens, []
             if on_loop:
-                self._loop.create_task(self._safe_send_many(batch))
+                _task = self._loop.create_task(self._safe_send_many(batch))
+                if _dx is not None:
+                    def _done(_t, _o=obj, _e=_dx):
+                        # delivered comes from THIS batch's own result (True only when every frame
+                        # of the batch went out), never from the transport's later state.
+                        try:
+                            _ok = (not _t.cancelled()) and _t.exception() is None and _t.result() is True
+                        except Exception:
+                            _ok = False
+                        self._log_dx_sent(_o, _e, "ok" if _ok else "send_failed")
+                    _task.add_done_callback(_done)
                 return True
             fut = safe_schedule_threadsafe(self._safe_send_many(batch), self._loop)
             if fut is None:
+                if _dx is not None:
+                    self._log_dx_sent(obj, _dx, "loop_closed")
                 self._closed = True
                 return False
         try:
-            fut.result(timeout=_WS_WRITE_TIMEOUT_S)
+            # I1: wait in ~50 ms slices and probe the loop after each expired slice, so a stall
+            # that begins and recovers BETWEEN the pre-wait probe and the timeout probe is still
+            # seen (a single end-of-wait read could miss it and call a stalled send SOCKET_DRAIN).
+            _slice = 0.05
+            _deadline = time.monotonic() + _WS_WRITE_TIMEOUT_S
+            _mid_stall = False
+            while True:
+                _left = _deadline - time.monotonic()
+                if _left <= 0:
+                    raise concurrent.futures.TimeoutError()
+                try:
+                    _sent = fut.result(timeout=min(_slice, _left))
+                    break
+                except concurrent.futures.TimeoutError:
+                    _mid_stall = _mid_stall or self._loop_response_late(_slice)
+            if _dx is not None:
+                self._log_dx_sent(obj, _dx, "ok" if _sent is True else "send_failed")
             return not self._closed
         except concurrent.futures.TimeoutError:  # builtin TimeoutError on 3.11+
+            if _dx is not None:
+                self._log_dx_sent(obj, _dx, "slow_timeout")
             # The loop is stalled (GIL-heavy turn, delegation), NOT the socket dead: the send is already
             # scheduled and flushes once the loop breathes. Latching _closed here permanently silenced
             # live windows after one slow write; _safe_send_many latches on a real error.
-            _log.warning("ws write slow (loop stalled >%ss) peer=%s — frame left in flight", _WS_WRITE_TIMEOUT_S, self._peer)
+            # I1: split the old "ws write slow (loop stalled)" line into LOOP_DELAY (the loop
+            # did not run a callback during the wait) vs SOCKET_DRAIN (the loop dispatches; the
+            # time is in the socket write / batch queue).  Measured by asking the loop itself
+            # to run a bare callback right now.
+            delay = self._classify_slow_write(_lp, mid_stall=_mid_stall)
+            # The historical phrase `ws write slow (loop stalled >%ss)` stays verbatim FIRST
+            # (scripts/iso-certify.py matches it); class= and conn= follow for the I1 split.
+            _log.warning("ws write slow (loop stalled >%ss) class=%s peer=%s conn=%s stall-dx "
+                         "— frame left in flight", _WS_WRITE_TIMEOUT_S, delay, self._peer, self.conn_id)
             return not self._closed
         except Exception as exc:
             self._closed = True
+            if _dx is not None:
+                self._log_dx_sent(obj, _dx, "send_failed")
             _log.warning("ws write failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
             return False
+
+    def _loop_response_late(self, budget: float = 0.05) -> bool:
+        """True when the loop took longer than ``budget`` to run a bare callback scheduled NOW."""
+        done = threading.Event()
+        stamp: dict = {"t": time.monotonic(), "ran": None}
+
+        def _cb() -> None:
+            stamp["ran"] = time.monotonic()
+            done.set()
+
+        try:
+            self._loop.call_soon_threadsafe(_cb)
+            done.wait(budget)
+        except Exception:
+            return False
+        ran = stamp["ran"]
+        return ran is None or (ran - stamp["t"]) > budget
+
+    def _classify_slow_write(self, probe: dict | None = None, mid_stall: bool = False) -> str:
+        """LOOP_DELAY if the loop was unresponsive at ANY point of the wait — sampled by a bare
+        callback BEFORE the wait, after every ~50 ms wait slice, and AT the timeout (that
+        callback must run within 50 ms too).  SOCKET_DRAIN only when the loop answered promptly
+        at EVERY sample: the send was waiting on the socket.  Reached only from ``write()``'s
+        timeout path, i.e. from a worker thread: an on-loop ``write()`` returns before the wait."""
+        if mid_stall:
+            return "LOOP_DELAY"
+        if probe is not None:
+            ran = probe.get("ran")
+            if ran is None or (ran - probe["t"]) > 0.05:
+                return "LOOP_DELAY"
+        try:
+            return "LOOP_DELAY" if self._loop_response_late(0.05) else "SOCKET_DRAIN"
+        except Exception:
+            return "UNKNOWN"
 
     def _arm_token_flush(self) -> None:  # loop thread
         if not self._closed:
@@ -267,16 +382,19 @@ class WSTransport:
         return not self._closed
 
     async def _safe_send_many(self, lines: list[str], *, is_current: Callable[[], bool] | None = None,
-                              unguarded_prefix: int = 0) -> None:
-        """Send one indivisible batch of pre-serialized frames in wire order."""
+                              unguarded_prefix: int = 0) -> bool:
+        """Send one indivisible batch of pre-serialized frames in wire order.  Returns True only
+        when EVERY frame of the batch went out (the send result is the batch's own, not the
+        transport's later state); callers that ignore the value are unaffected."""
+        _all = True
         async with self._send_lock:
             if self._closed:
-                return
+                return False
             for index, line in enumerate(lines):
                 if self._closed:
-                    return
+                    return False
                 if is_current is not None and index >= unguarded_prefix and not is_current():
-                    return
+                    return False
                 payload = _sanitize_ws_text(line)
                 try:
                     await asyncio.wait_for(self._ws.send_text(payload), timeout=_WS_SEND_DEADLINE_S)
@@ -289,16 +407,18 @@ class WSTransport:
                     _log.warning("ws send deadline exceeded (socket stalled, loop responsive) peer=%s deadline=%ss — closing",
                                  self._peer, _WS_SEND_DEADLINE_S)
                     self._loop.create_task(self._close_socket(1011, "send deadline"))
-                    return
+                    return False
                 except UnicodeEncodeError as exc:
                     # A single illegal UTF-8 frame (lone surrogate) must not tear down the socket.
+                    _all = False   # ... but the batch did not go out whole
                     _log.warning("ws send skipped invalid utf-8 frame peer=%s error=%s", self._peer, exc)
                     continue
                 except Exception as exc:
                     # Latch while holding the writer lock so queued batches observe the failure first.
                     self._closed = True
                     _log.warning("ws send failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
-                    return
+                    return False
+            return _all
 
     def close(self) -> None:  # loop thread (handle_ws finally), so the TimerHandle is safe
         self._closed = True
@@ -487,21 +607,68 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         nonlocal dispatch_crashes
         req_id = req.get("id") if isinstance(req, dict) else None
         req_method = req.get("method") if isinstance(req, dict) else None
+        # I9: the control read and the session switch calls are logged with their RPC id and
+        # connection id (arrival time + outcome), so the desktop's banner/failure line joins.
+        dx_watch = isinstance(req_method, str) and req_method in _DX_RPC_METHODS
+        dx_t0 = time.monotonic() if dx_watch else 0.0
+        # I9: register BEFORE dispatch (a pooled worker can write its reply before we resume).
+        # Only a watched RPC with an id is registered; WSTransport.write pops the entry and logs
+        # the terminal outcome when the worker's reply goes out.
+        if dx_watch and req_id is not None:
+            with contextlib.suppress(Exception):
+                transport._dx_watch[req_id] = (req_method, dx_t0)
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
+        outcome = "cancelled"   # what the finally logs if the dispatch never completes normally
         try:
-            resp = await _dispatch_request(authority_connection, req, req_method, transport)
-        # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
-        except Exception:
-            dispatch_crashes += 1
-            _log.exception("ws dispatch crash peer=%s id=%s method=%s", peer, req_id, req_method)
-            await _reply(_error(-32603, "internal error", req_id), "send_failed_after_dispatch_crash",
-                         "ws dispatch-crash reply send failed peer=%s id=%s method=%s", peer, req_id, req_method)
-            return
-        if resp is not None:
-            await _reply(resp, "send_failed_after_response",
-                         "ws response send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+            try:
+                resp = await _dispatch_request(authority_connection, req, req_method, transport)
+            # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
+            except Exception:
+                dispatch_crashes += 1
+                _log.exception("ws dispatch crash peer=%s id=%s method=%s", peer, req_id, req_method)
+                outcome = "dispatch_crash"
+                await _reply(_error(-32603, "internal error", req_id), "send_failed_after_dispatch_crash",
+                             "ws dispatch-crash reply send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+                return
+            if resp is None:  # a pooled handler (or a pinned sidecar answer): no inline reply here
+                outcome = "pending-worker"
+            elif isinstance(resp, dict) and resp.get("error"):
+                outcome = "error"
+            else:
+                outcome = "ok"
+            if resp is not None:
+                try:
+                    await _reply(resp, "send_failed_after_response",
+                                 "ws response send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+                except _SendFailed:
+                    outcome = "send_failed"
+                    raise
+        finally:
+            # I9: the outcome line is emitted on EVERY exit, cancellation included, so the
+            # stall-dx rpc-recv arrival line always has a matching outcome carrying the same id.
+            # A pooled reply keeps its registry entry for WSTransport.write (which logs the
+            # terminal ok/error there); every other exit retires the entry here.
+            if dx_watch:
+                # Dedupe on the registry entry: whoever pops it logs the terminal outcome.  A
+                # pooled reply leaves it for WSTransport.write; an inline reply that the authority
+                # already wrote through write() has it popped already (no second line here).
+                _had = False
+                with contextlib.suppress(Exception):
+                    _had = req_id in transport._dx_watch
+                if outcome == "pending-worker":
+                    if _had:
+                        _log.info("stall-dx rpc id=%s method=%s conn=%s handler_ms=%.1f outcome=%s",
+                                  req_id, req_method, getattr(transport, "conn_id", "?"),
+                                  (time.monotonic() - dx_t0) * 1000.0, outcome)
+                elif _had or req_id is None:
+                    if _had:
+                        with contextlib.suppress(Exception):
+                            transport._dx_watch.pop(req_id, None)
+                    _log.info("stall-dx rpc id=%s method=%s conn=%s handler_ms=%.1f outcome=%s",
+                              req_id, req_method, getattr(transport, "conn_id", "?"),
+                              (time.monotonic() - dx_t0) * 1000.0, outcome)
 
     async def _dispatch_concurrent_read(req: Any) -> None:
         async with concurrent_read_slots:
@@ -538,6 +705,13 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             del held_waiting[key]  # dispatching from here on: a later disconnect lets these frames finish
             frames = held[key]
             if key in held_dropped:
+                for _fr in frames:
+                    # I9: a watched frame dropped with the client still gets its outcome line.
+                    if (isinstance(_fr, dict) and isinstance(_fr.get("method"), str)
+                            and _fr.get("method") in _DX_RPC_METHODS):
+                        _log.info("stall-dx rpc id=%s method=%s conn=%s handler_ms=%.1f "
+                                  "outcome=dropped_client_gone", _fr.get("id"), _fr.get("method"),
+                                  getattr(transport, "conn_id", "?"), 0.0)
                 for _ in frames:
                     held_room.release()
                 frames.clear()
@@ -551,7 +725,14 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         finally:
             held_waiting.pop(key, None)  # cancelled while waiting (server shutdown)
             held_dropped.discard(key)
-            del held[key]
+            # I9: frames still parked in the lane when it is torn down (a reply that failed mid-lane,
+            # cancellation) get their terminal outcome line here instead of vanishing.
+            for _fr in held.pop(key, ()):
+                if (isinstance(_fr, dict) and isinstance(_fr.get("method"), str)
+                        and _fr.get("method") in _DX_RPC_METHODS):
+                    _log.info("stall-dx rpc id=%s method=%s conn=%s handler_ms=%.1f outcome=%s",
+                              _fr.get("id"), _fr.get("method"),
+                              getattr(transport, "conn_id", "?"), 0.0, "lane_closed")
 
     async def _hold_for_profile_start(req: Any) -> bool:
         if authority_connection is None or authority_connection.awaits_profile_start(req, held) is None:
@@ -609,14 +790,27 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             await _dispatch_one(req)
 
     async def _queue_request(req: Any) -> None:
-        if _answers_open_request(req):
-            await _dispatch_one(req)
-            return
-        if isinstance(req, dict) and req.get("method") in _WS_CONCURRENT_READ_METHODS:
-            # A read past the waiting cap parks the reader, as the serial lane did; released
-            # when its task ends (a read cancelled before it ran releases it too).
-            await _unless_dispatch_failed(read_admission.acquire())
-        await _unless_dispatch_failed(pending.put(req))
+        _dx_open = (isinstance(req, dict) and isinstance(req.get("method"), str)
+                    and req.get("method") in _DX_RPC_METHODS)
+        _dx_done = False
+        try:
+            if _answers_open_request(req):
+                _dx_done = True   # _dispatch_one logs this frame's outcome itself (its finally)
+                await _dispatch_one(req)
+                return
+            if isinstance(req, dict) and req.get("method") in _WS_CONCURRENT_READ_METHODS:
+                # A read past the waiting cap parks the reader, as the serial lane did; released
+                # when its task ends (a read cancelled before it ran releases it too).
+                await _unless_dispatch_failed(read_admission.acquire())
+            await _unless_dispatch_failed(pending.put(req))
+        except BaseException:
+            # The frame never reached _dispatch_one (full queue, cancelled while waiting for room,
+            # failing reply): still close its receipt with a terminal outcome line.
+            if _dx_open and not _dx_done:
+                _log.info("stall-dx rpc id=%s method=%s conn=%s handler_ms=%.1f outcome=%s",
+                          req.get("id"), req.get("method"),
+                          getattr(transport, "conn_id", "?"), 0.0, "connection_closed")
+            raise
 
     async def _end_reads() -> None:
         """Reads that never started are dropped (their client is gone); started ones finish before the
@@ -647,8 +841,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         # Mark the client attached before the (possibly slow) ready/skin setup so scale-to-zero sees it.
         _note_dashboard_client_activity(force=True)
         _disable_nagle(ws)
-        _log.info("ws accepted peer=%s", peer)
         transport = WSTransport(ws, asyncio.get_running_loop(), peer=peer, auth_identity=auth_identity)
+        _dx_ws_peer_up(transport)
+        _log.info("ws accepted peer=%s conn=%s", peer, transport.conn_id)
         authority_connection = _authority_connection(ws, transport, auth_identity, operator)
         # resolve_skin() is sync I/O + CPU; pooled so the read loop can drain the frontend's initial RPC burst.
         skin_payload = await asyncio.to_thread(server.resolve_skin)
@@ -659,6 +854,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             "jsonrpc": "2.0", "method": "event",
             "params": {"type": "gateway.ready", "payload": {
                 "skin": skin_payload, "change_events": True, "heartbeat": True, "replay_epoch": replay_epoch(),
+                # I9: the connection id this socket's gateway lines carry (stall-dx rpc/ws), so a
+                # desktop failure/banner line can name the connection it lost.
+                "conn_id": transport.conn_id,
                 **({"session_authority": True} if authority_connection is not None else {}),
             }},
         })
@@ -712,6 +910,13 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 await _reply({"jsonrpc": "2.0", "result": {"ok": True}, "id": req_id}, "send_failed_after_heartbeat",
                              "ws heartbeat reply send failed peer=%s id=%s", peer, req_id)
                 continue
+            _dx_m = req.get("method") if isinstance(req, dict) else None
+            if isinstance(_dx_m, str) and _dx_m in _DX_RPC_METHODS:
+                # I9 arrival stamp at RECEIPT (before admission/queueing): the outcome line joins
+                # on the same id, and a frame cancelled in the queue still has its arrival logged.
+                _log.info("stall-dx rpc-recv id=%s method=%s conn=%s arrived_mono=%.6f",
+                          req.get("id"), _dx_m, getattr(transport, "conn_id", "?"),
+                          time.monotonic())
             await _queue_request(req)
     except _SendFailed:
         pass
@@ -728,6 +933,18 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 with contextlib.suppress(_SendFailed):
                     await _unless_dispatch_failed(pending.put(stop))
             await asyncio.wait({dispatcher})
+            # I9: a watched frame still queued when the connection ends gets its outcome line here
+            # (it never reached _dispatch_one), so every receipt line has a terminal line.
+            while True:
+                try:
+                    _fr = pending.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if (isinstance(_fr, dict) and isinstance(_fr.get("method"), str)
+                        and _fr.get("method") in _DX_RPC_METHODS):
+                    _log.info("stall-dx rpc id=%s method=%s conn=%s handler_ms=%.1f outcome=%s",
+                              _fr.get("id"), _fr.get("method"),
+                              getattr(transport, "conn_id", "?"), 0.0, "connection_closed")
             failure = None if dispatcher.cancelled() else dispatcher.exception()
             if failure is not None and not isinstance(failure, _SendFailed):
                 _log.error("ws dispatcher failed peer=%s", peer, exc_info=failure)
@@ -739,6 +956,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         reaped_sessions = detached_sessions = 0
         if transport is not None:
             server.unregister_live_transport(transport)
+            _dx_ws_peer_down(transport)
             transport.close()
             try:
                 await asyncio.to_thread(server._release_wake_for_transport, transport)
@@ -759,7 +977,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         except Exception as exc:
             _log.debug("ws close failed peer=%s error=%s", peer, exc)
         _log.info(
-            "ws closed peer=%s reason=%s messages=%d parse_errors=%d "
+            "ws closed peer=%s conn=%s reason=%s messages=%d parse_errors=%d "
             "dispatch_crashes=%d send_failures=%d reaped_sessions=%d detached_sessions=%d",
-            peer, disconnect_reason, messages, parse_errors, dispatch_crashes, send_failures, reaped_sessions, detached_sessions,
+            peer, getattr(transport, "conn_id", "?"), disconnect_reason, messages, parse_errors, dispatch_crashes, send_failures, reaped_sessions, detached_sessions,
         )

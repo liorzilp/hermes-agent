@@ -397,8 +397,18 @@ class GatewayRuntimeAPI:
     """
     def __init__(self, app, runner, web_app):
         self.app, self.runner, self.web_app = app, runner, web_app
+        # Stage I I9/I1: instrument every gateway HTTP request at ingress (readiness 503s and the
+        # dashboard-mount wait included).  The dashboard app registers the same middleware for a
+        # standalone server; the scope flag set here makes that inner instance pass through.
+        try:
+            from gateway.stall_instruments import StallDxHttpMiddleware
+            self._stall_dx_http = StallDxHttpMiddleware(self._serve)
+        except Exception:  # pragma: no cover - instrument only
+            self._stall_dx_http = None
 
     async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http' and self._stall_dx_http is not None:
+            return await self._stall_dx_http(scope, receive, send)
         if scope['type'] != 'websocket' or scope.get('path') != '/api/ws':
             return await self._serve(scope, receive, send)
         started = accepted = False

@@ -588,6 +588,17 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
 # *outermost* middleware (Starlette's onion: last-added runs first).
 # Without this, an OPTIONS preflight from a cross-origin SPA hits the auth
 # middlewares before CORS can answer, producing 401 instead of 204 + headers.
+# Stage I I9/I1: HTTP correlation (X-Hermes-Request-Id logged with arrival, first-byte/total ms,
+# status/error, outcome and whether the client had already given up) and the in-flight-per-route counter the
+# loop-lag dump reads.  Added after every @app.middleware("http") decorator and BEFORE the CORS
+# add_middleware below (Starlette's onion: last-added runs first) -> inner to CORS, outer to
+# auth.  Importable guard: an older tree without the module just skips it.
+try:
+    from gateway.stall_instruments import StallDxHttpMiddleware as _StallDxHttpMiddleware
+    app.add_middleware(_StallDxHttpMiddleware)
+except Exception:  # pragma: no cover - instrument only
+    pass
+
 app.add_middleware(_LocalOriginCORSMiddleware, allow_methods=["*"], allow_headers=["*"])
 
 
