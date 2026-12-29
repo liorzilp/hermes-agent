@@ -28,17 +28,21 @@ settled stamp it supersedes stops deferring the default, even one it cannot unli
 record, a transient permission failure), and the retry a failed pass leaves reaches the installer. A
 request a settlement does name is stale (left behind by a clear that failed) and supersedes nothing,
 so a newer repair settlement keeps its deferral. A request is retired -- unlinked -- only by the
-settlement that names its token, in the machine-lock section that also read the token it compared --
-and every mint of a request record either takes that same lock or creates a record only where none
-stands (:func:`_mint_request_if_absent`) -- so the record a retirement compared is never replaced
-under it: an older pass settling after a newer pass minted its own request leaves that newer request
-and the failure backoff it recorded standing. A request record whose bytes cannot be read at all,
-when it also cannot be removed, leaves the settlement records marked :data:`_REQUEST_UNDECIDED` and
-the repair owed (:data:`SETTLE_OBSTRUCTED`): its precedence over the settlement is undecided, so the
-boot step defers the default rather than spawn an installer over it -- but only while the request
-record the settlement could not read is still the record that is there (:func:`_undecided_standing`:
-the flag carries the observed inode, modification time and size of that record, an atomic mint gives
-a newer request a new inode, and a record that is gone resolves the flag). A record whose bytes are
+settlement that names its token, or by a repair settlement that could not read its token and removed
+it, in the machine-lock section that also read the token it compared -- and every mint of a request
+record either takes that same lock or creates a record only where none stands
+(:func:`_mint_request_if_absent`: a hard link, an exclusive create where the filesystem has no hard
+links, and no record at all where neither publication is available) -- so the record a retirement
+compared is never replaced under it: an older pass settling after a newer pass minted its own
+request leaves that newer request and the failure backoff it recorded standing. A request record
+whose bytes cannot be read at all, when it also cannot be removed, leaves the settlement records
+marked :data:`_REQUEST_UNDECIDED` and the repair owed (:data:`SETTLE_OBSTRUCTED`): its precedence
+over the settlement is undecided, so the boot step defers the default rather than spawn an installer
+over it -- but only while the request record the settlement could not read is still the record that
+is there (:func:`_undecided_standing`: the flag carries the observed inode, modification time and
+size of that record as a change detector, an atomic mint gives a newer request a new inode, and a
+record that is gone resolves the flag; a bare flag, recorded when not even the stat could be taken,
+stands only while the record still cannot be read). A record whose bytes are
 readable but not UTF-8 is named by a token derived from those bytes. While the repair tail is itself
 still owed --
 the launcher's ``source-completion-pending`` marker is armed until a tail completes, including when
@@ -435,8 +439,10 @@ def _undecided_of(extras: list[str]) -> Optional[str]:
 def _request_fingerprint(path: Path) -> Optional[str]:
     """What a settlement can still observe of a request record it could not read: its inode,
     modification time and size. A mint replaces the record atomically, so a newer request has a
-    different inode (and a fresh modification time), and a record that is gone has none at all.
-    None when the path cannot even be stat-ed."""
+    different inode (and a fresh modification time), and a record that is gone has none at all. A
+    change detector, not proof of a newer generation: any observed change -- an inode, a bump of the
+    modification time or a new size -- resolves the undecided flag (:func:`_undecided_holds`). None
+    when the path cannot even be stat-ed."""
     try:
         observed = os.stat(path)
     except OSError:
@@ -446,10 +452,12 @@ def _request_fingerprint(path: Path) -> Optional[str]:
 
 def _undecided_holds(root: Path, fingerprint: str) -> bool:
     """Whether an undecided-precedence flag recorded with *fingerprint* still stands: only while the
-    request record the settlement could not read is still that same record. The record gone, or
-    replaced by a newer request (an atomic mint: a new inode), resolves the flag -- the newer
+    request record the settlement could not read is still the record that is there. The record gone,
+    or replaced by a newer request (an atomic mint: a new inode), resolves the flag -- the newer
     obligation stands over the settlement. A bare flag (``""``: the settlement could not observe the
-    record) stands while any request record exists at all."""
+    record at all) stands only while that request record still cannot be read; once its bytes are
+    readable the record itself decides its precedence (an unnamed request stands over the settlement,
+    a named one is stale), and a record gone resolves the flag too."""
     path = _state(root, _PROVISION_REQUESTED)
     try:
         observed = os.stat(path)
@@ -458,7 +466,11 @@ def _undecided_holds(root: Path, fingerprint: str) -> bool:
     except OSError:  # cannot tell whether the record is still there: keep the deferral
         return True
     if not fingerprint:
-        return True
+        try:
+            _request_state(root)
+        except OSError:  # still unreadable: its precedence over the settlement is still undecided
+            return True
+        return False  # readable (or gone): the request record itself decides its precedence
     return fingerprint == f"{observed.st_ino}:{observed.st_mtime_ns}:{observed.st_size}"
 
 
@@ -467,10 +479,15 @@ def _undecided_standing(root: Path, identity: str) -> bool:
     them undecided for this revision: a record carrying :data:`_REQUEST_UNDECIDED` names this revision
     (or names none -- the empty record is scoped to the first readable boot, as the marker is), and
     the request record it could not read is still the record that is there (:func:`_undecided_holds`).
-    The boot step and :func:`provisioning_owed` both ask this, so the two readers answer the same
-    state the same way."""
+    Each settlement record is read on its own: one that cannot be read is skipped rather than raising
+    over the other. The boot step and :func:`provisioning_owed` both ask this, so the two readers
+    answer the same state the same way."""
     for name in _SETTLEMENTS:
-        record_identity, extras = _split_record(_state_text(_state(root, name)))
+        try:
+            record_identity, extras = _split_record(_state_text(_state(root, name)))
+        except OSError:  # a record that cannot be read decides nothing here
+            logger.debug("default plugins: could not read the %s record", name, exc_info=True)
+            continue
         flag = _undecided_of(extras)
         if flag is None or (record_identity or "") not in ("", identity):
             continue
@@ -566,10 +583,12 @@ def _mint_request(root: Path) -> str:
 def _mint_request_if_absent(root: Path) -> Optional[str]:
     """Mint this installation's provisioning request only where no request record stands, without the
     machine lock (another installer holds it), and return the token it minted -- or None when a record
-    already stands, which is the holder's to retire. The record is created by hard-linking a fully
-    written file into place (``os.link`` fails with ``FileExistsError`` rather than replacing one), so
-    a record a settlement is comparing and about to retire is never replaced under it; falling back
-    to a presence check where the filesystem cannot hard-link."""
+    already stands (the holder's to retire) or when no non-replacing publication is available. The
+    record is created by hard-linking a fully written file into place (``os.link`` fails with
+    ``FileExistsError`` rather than replacing one); where the filesystem cannot hard-link it is
+    published with an exclusive create (``os.open(O_CREAT | O_EXCL)``), which fails rather than
+    replacing too, and where even that is unavailable the mint declines (None). A record a settlement
+    is comparing and about to retire is therefore never replaced under it."""
     path = _state(root, _PROVISION_REQUESTED)
     try:
         identity = _identity()
@@ -587,7 +606,7 @@ def _mint_request_if_absent(root: Path) -> Optional[str]:
             return token
         except FileExistsError:
             return None
-        except OSError:  # no hard links here: check presence instead of creating
+        except OSError:  # no hard links here: publish with an exclusive create instead
             logger.debug("default plugins: could not link the provisioning request into place", exc_info=True)
     finally:
         try:
@@ -595,11 +614,26 @@ def _mint_request_if_absent(root: Path) -> Optional[str]:
         except OSError:
             pass
     try:
-        if _request_state(root).state != "absent":
-            return None
-    except OSError:  # exists but unreadable: it stands
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
         return None
-    _write_atomic(path, abstract)
+    except OSError:  # no exclusive create here either: decline rather than replace a standing record
+        logger.debug("default plugins: could not exclusively create the provisioning request", exc_info=True)
+        return None
+    try:
+        payload = abstract.encode("utf-8")
+        written = 0
+        while written < len(payload):
+            written += os.write(fd, payload[written:])
+    except OSError:
+        logger.debug("default plugins: could not write the provisioning request", exc_info=True)
+        try:  # the record is ours alone: withdraw it rather than leave a torn one standing
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    finally:
+        os.close(fd)
     return token
 
 
@@ -617,11 +651,11 @@ def _unlink_request(root: Path) -> bool:
 
 def _retire_request(root: Path, request: str) -> bool:
     """Retire this installation's provisioning request while it is still the request *request* minted,
-    and report whether the caller's request is retired: True when the record named *request*'s token
-    and was unlinked (or is already gone), False when a newer pass's request stands in its place --
-    or the record cannot be read at all, or its unlink failed. Runs in a machine-lock section, and
-    the only other write of a request record either takes that lock (:func:`_mint_request`) or creates
-    a record only where none stands (:func:`_mint_request_if_absent`, an atomic link), so no newer
+    and report whether it was retired: True when the record named *request*'s token and was unlinked
+    (or is already gone), False when a newer pass's request stands in its place -- or the record cannot
+    be read at all, or its unlink failed. Runs in a machine-lock section, and the only other write of
+    a request record either takes that lock (:func:`_mint_request`) or creates a record only where
+    none stands (:func:`_mint_request_if_absent`, an atomic link or exclusive create), so no newer
     request can land between the read and the unlink and a retirement never removes another
     generation's record. Never raises."""
     try:
@@ -636,14 +670,57 @@ def _retire_request(root: Path, request: str) -> bool:
     return _unlink_request(root)
 
 
+def _request_is_current(root: Path, request: str) -> bool:
+    """Whether the provisioning-request record is still this pass's to answer: it names *request*'s
+    token (a retirement whose unlink failed leaves it standing for the settlement that names it) or is
+    already gone. Ownership confirmation, reported apart from whether the physical unlink succeeded."""
+    try:
+        current = _request_state(root)
+    except OSError:
+        logger.debug("default plugins: could not verify the provisioning request", exc_info=True)
+        return False
+    if current.state == "absent":
+        return True
+    return (current.token or "") == request
+
+
 def _request_superseded(root: Path, token: str) -> bool:
     """Whether a settlement record of this installation names *token* as the provisioning request it
-    superseded -- the record of a settlement newer than that request."""
+    superseded -- the record of a settlement newer than that request. Each settlement record is read
+    on its own: one that cannot be read is skipped rather than hiding the other."""
     for name in _SETTLEMENTS:
-        _identity_text, extras = _split_record(_state_text(_state(root, name)))
+        try:
+            _identity_text, extras = _split_record(_state_text(_state(root, name)))
+        except OSError:
+            logger.debug("default plugins: could not read the %s record", name, exc_info=True)
+            continue
         if _consumed_of(extras) == token:
             return True
     return False
+
+
+def _settlement_record_exists(root: Path) -> bool:
+    """Whether either settlement record of this installation is present; an unreadable one counts: it
+    is a settlement's record all the same."""
+    for name in _SETTLEMENTS:
+        try:
+            if _state_text(_state(root, name)) is not None:
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _request_outstanding(root: Path) -> bool:
+    """Whether this installation has a provisioning request no settlement record of it names as
+    superseded: a record that is readable and unnamed, or one whose state cannot be read (a request
+    that is there but unreadable still stands). False when no request record is there, or the only one
+    is a stale leftover a settlement already named."""
+    try:
+        request = _request_state(root)
+        return request.state != "absent" and not _request_superseded(root, request.token or "")
+    except OSError:
+        return True
 
 
 def _provisioning_requested(root: Path, identity: str) -> bool:
@@ -652,9 +729,11 @@ def _provisioning_requested(root: Path, identity: str) -> bool:
     from its bytes), it names *identity* or is empty -- then scoped to this revision now that it is
     readable, as the marker is -- and no settlement record of this installation names its token as
     superseded (:func:`_request_superseded`). An outstanding request supersedes a repair-settled
-    marker and a settled stamp alike, even ones that could not be unlinked; a request a settlement
-    superseded is stale (left behind by a clear that failed) and supersedes nothing. A record that
-    exists but cannot be read raises ``OSError``: its state is reported, never settled."""
+    marker and a settled stamp alike, even ones that could not be unlinked, except where a settlement
+    record's still-standing undecided flag is asked first (:func:`_undecided_standing`: the boot step
+    then defers over the undecided precedence rather than spawn); a request a settlement superseded is
+    stale (left behind by a clear that failed) and supersedes nothing. A record that exists but cannot
+    be read raises ``OSError``: its state is reported, never settled."""
     request = _request_state(root)
     if request.state == "absent":
         return False
@@ -793,41 +872,55 @@ def _clear_backoff(root: Path) -> None:
         logger.debug("default plugins: could not clear the failure backoff", exc_info=True)
 
 
-def _newer_outcome_stands(root: Path, request: str) -> bool:
-    """Whether a newer outcome of this installation stands over the pass that minted *request*: a
-    newer pass has minted its own request since (the record names a different token), or a settlement
-    record names *request*'s token as superseded (:func:`_request_superseded`) -- a settlement newer
-    than that request, which has already consumed it, so its retirement of the record leaves no
-    trace of it in the request record. Then the older pass's outcome is older news and changes
-    nothing. A request record that cannot be read says nothing, so the older pass's own outcome
-    governs."""
-    try:
-        if _request_superseded(root, request):
-            return True
-    except OSError:  # an unreadable settlement record decides nothing here
-        logger.debug("default plugins: could not read a settlement record for the superseded token",
-                     exc_info=True)
+def _newer_outcome_stands(root: Path, request: Optional[str]) -> bool:
+    """Whether a newer outcome of this installation stands over the pass that minted *request* -- or,
+    for None, over a pass that minted nothing. Established from positive evidence, never from the
+    absence of contrary evidence:
+
+    * a settlement record names *request*'s token as superseded (:func:`_request_superseded`): a
+      settlement newer than that request, which consumed and retired it, so the record's absence
+      leaves no trace of it (each settlement record is checked on its own, so an unreadable one never
+      hides the other);
+    * the request record is readable and names another token: a newer pass minted its own request;
+    * the request record is gone or cannot be read and a settlement record stands: a request this
+      pass minted is retired only by a settlement that named it, or by a repair settlement that could
+      not read it and removed it -- either way a settlement newer than this pass left records; and a
+      pass that minted nothing owns nothing, its standing request being another pass's, so any
+      settlement record stands over its publication too.
+
+    Only a readable request record naming *request*'s own token, with no settlement naming it, says
+    this pass still owns its publication; then its outcome is the current one."""
+    if request is not None and _request_superseded(root, request):
+        return True
+    if request is None and _settlement_record_exists(root):
+        return True
     try:
         current = _request_state(root)
-    except OSError:
-        return False
-    return current.state == "readable" and (current.token or "") != request
+    except OSError:  # unreadable: leave a standing settlement alone
+        return _settlement_record_exists(root)
+    if current.state == "absent":
+        return _settlement_record_exists(root)
+    if request is None:
+        return True  # a standing request is another pass's obligation, not this pass's to settle
+    return (current.token or "") != request
 
 
 def _end_failed_pass(root: Path, request: Optional[str] = None, *, wait: float = _STATE_LOCK_WAIT) -> None:
     """The settlement a failed pass leaves: its previous settlement invalidated and the failure
     backoff recorded, in one machine-lock section -- unless a newer outcome stands over this pass
-    (:func:`_newer_outcome_stands`: a newer pass has minted its own request since *request*, or a
-    settlement record names *request*'s token as the request it superseded -- the settlement is newer
-    and has already consumed and retired it, and the absence of the request record is not this pass's
-    ownership): then that newer state stands and this older pass changes nothing. The pass's
-    provisioning request still stands outstanding over whatever record survives. Never raises, so the
-    pass's own exception is the one that propagates."""
+    (:func:`_newer_outcome_stands`, from positive evidence: a newer pass has minted its own request
+    since *request*, a settlement record names *request*'s token as the request it superseded, or a
+    settlement record stands over a request that is gone -- the settlement is newer and has already
+    consumed and retired it, and the absence of the request record is not this pass's ownership; a
+    pass that minted nothing owns nothing, so any settlement record stands over it): then that newer
+    state stands and this older pass changes nothing. The pass's provisioning request still stands
+    outstanding over whatever record survives. Never raises, so the pass's own exception is the one
+    that propagates."""
     try:
         with _settle_lock(wait) as locked:
             if not locked:
                 logger.debug("default plugins: machine lock busy; recording the failed pass unserialized")
-            if request is not None and _newer_outcome_stands(root, request):
+            if _newer_outcome_stands(root, request):
                 return
             _invalidate_settlement(root)
             _record_failure(root)
@@ -847,19 +940,26 @@ def _settle_clean(root: Path, request: Optional[str], *, wait: float) -> None:
     """Settle this revision after a clean pass: publish the stamp naming *request* (the token this pass
     minted; no token at all when the pass minted none, a standing request being another pass's), then
     -- in the machine-lock section that serializes retirement -- retire the request and clear the
-    failure backoff only while the request record is still this pass's. A newer pass that has minted
-    its own request since (the record names another token) is left standing, with the backoff it
-    recorded: what the boot step must gate on is the newer pass's obligation, not this pass's older
-    clean outcome. A record that cannot be read or whose unlink fails is left standing too -- a
-    settlement naming this pass's token decides its precedence. The stamp is published before the lock
-    is taken: it names only this pass's token, so it supersedes nothing else, and a publication is
-    atomic on its own."""
+    failure backoff only while this pass's own outcome is the current one. A pass that minted a token
+    owns the record that names it: a retirement whose unlink fails still leaves a record the stamp
+    names, so the backoff is cleared (ownership is confirmed apart from the unlink's answer), while a
+    newer pass's record (another token) and the backoff it recorded are left standing. A pass that
+    minted nothing owns nothing: it clears the backoff only when no provisioning request is
+    outstanding (:func:`_request_outstanding`), so a newer generation's retry protection stands. A
+    record that cannot be read is left standing too. The stamp is published before the lock is taken:
+    it names only this pass's token, so it supersedes nothing else, and a publication is atomic on its
+    own."""
     _write_settled(root, request)
     with _settle_lock(wait) as locked:
         if not locked:  # another installer holds the lock: the request stands until its own pass settles
             logger.debug("default plugins: machine lock busy; leaving the provisioning request standing")
             return
-        if request is None or _retire_request(root, request):
+        if request is None:
+            if not _request_outstanding(root):
+                _clear_backoff(root)
+            return
+        _retire_request(root, request)
+        if _request_is_current(root, request):
             _clear_backoff(root)
 
 
@@ -1067,7 +1167,9 @@ def settle_revision() -> str:
     request record -- and the answer is :data:`SETTLE_OBSTRUCTED`. The records defer the boot step
     over that flag only while that same request record is still there
     (:func:`_undecided_standing`): a newer request (an atomic mint, so a new inode) outranks it, and
-    the record gone resolves it.
+    the record gone resolves it; a bare flag, written when not even the stat could be taken, stands
+    only while that request record still cannot be read. An empty-identity record carrying the flag
+    is scoped to the first readable boot before the flag is read (:func:`step_install_default_plugins`).
 
     Returns :data:`SETTLE_RECORDED` when both records were written and no request's precedence is
     undecided, :data:`SETTLE_PARTIAL` when only one was (a durable deferral all the same: the boot
@@ -1100,7 +1202,8 @@ def provisioning_owed(identity: Optional[str] = None) -> bool:
     no stamp, one naming another revision, a repair-owed one, an undecided flag that still stands, an
     outstanding provisioning request (a pass that took provisioning over and has not settled, which
     supersedes a repair-settled marker and a settled stamp alike, even one that could not be
-    unlinked), an unreadable state, or an owed repair tail.
+    unlinked; the undecided flag above is asked first, so a standing flag reads owed too), an
+    unreadable state, or an owed repair tail.
 
     The boot bootstrap asks this besides trusting its own per-revision record of the step: a
     foreground pass that comes back owed -- or raises -- leaves this installation's provisioning
@@ -1130,10 +1233,12 @@ def step_install_default_plugins() -> dict:
     while the repair tail is owed (:func:`_repair_tail_owed`: the launcher's pending-completion
     marker keeps the repair owing provisioning, whatever this installation's settlement records say),
     while this installation's repair-settled marker names this revision (or is empty, scoped here to
-    this readable identity), while its settled stamp carries its :data:`_REPAIR_OWED` line, or while a
-    settlement record leaves a provisioning request's precedence over it undecided and that request
-    record is still there (:func:`_undecided_standing` -- a newer request, or the record gone, resolves
-    the flag); a plain settled stamp of this installation naming this revision returns ``{"ok": True}``.
+    this readable identity before the undecided flag is read, so an undecided empty marker names this
+    revision from the first readable boot on), while its settled stamp carries its :data:`_REPAIR_OWED`
+    line, or while a settlement record leaves a provisioning request's precedence over it undecided
+    and that request record is still there (:func:`_undecided_standing`, asked before an outstanding
+    request: a newer request or a readable request record, or the record gone, resolves the flag); a
+    plain settled stamp of this installation naming this revision returns ``{"ok": True}``.
     An outstanding provisioning request (:func:`_provisioning_requested`: a pass that took provisioning
     over and has not settled) supersedes either record -- a repair-settled marker or a settled stamp,
     even one that could not be unlinked -- so the step falls through to the installer. An owed start
@@ -1148,23 +1253,31 @@ def step_install_default_plugins() -> dict:
         root = Path(dependency_home_root())
         identity = _identity()
         settled, owed, _consumed, _undecided = _read_settled(_state_text(_state(root, "settled")))
+        marker = _state(root, "repair-settled")
+        try:
+            repair, extras = _split_record(_state_text(marker))
+        except OSError:  # an unreadable marker decides nothing here: the undecided flag is asked below
+            logger.debug("default plugins: could not read the repair-settled marker", exc_info=True)
+            repair, extras = None, []
+        if repair == "" and identity:
+            # Scope an empty marker to this readable revision before anything reads it: a marker that
+            # carries an undecided flag is read as undecided below, and would otherwise keep naming no
+            # revision and defer every later one.
+            try:
+                _write_atomic(marker, _marker_text(identity, _consumed_of(extras),
+                                                   undecided=_undecided_of(extras)))
+                repair = identity
+            except OSError:  # an unwritable cache keeps the empty marker matching any revision
+                logger.debug("default plugins: could not scope the repair-settled marker", exc_info=True)
         if _undecided_standing(root, identity):
             # A settlement that could not name the request it supersedes (an unreadable record it
             # could not remove), while that same record is still there: the request's precedence is
             # undecided, so the deferral stands.
             return {"ok": True, "owed": True}
-        marker = _state(root, "repair-settled")
-        repair, extras = _split_record(_state_text(marker))
         if not _provisioning_requested(root, identity):  # an outstanding request supersedes either record
             if settled is not None and settled == identity:
                 return {"ok": True, "owed": True} if owed else {"ok": True}
             if repair is not None and repair in ("", identity):
-                if not repair and identity:  # scope the deferral to this revision now that it is readable
-                    try:
-                        _write_atomic(marker, _marker_text(identity, _consumed_of(extras),
-                                                           undecided=_undecided_of(extras)))
-                    except OSError:  # an unwritable cache keeps the empty marker matching any revision
-                        logger.debug("default plugins: could not scope the repair-settled marker", exc_info=True)
                 return {"ok": True, "owed": True}
         return {"ok": True, "spawned": spawn_install(), "owed": True}
     except (OSError, ValueError) as exc:  # unreadable profiles dir, failed spawn: still owed, retried next boot

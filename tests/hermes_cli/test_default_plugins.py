@@ -848,6 +848,20 @@ def _deny_read(monkeypatch, path: Path, state: dict):
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
 
 
+def _deny_text(monkeypatch, path: Path, state: dict):
+    """Make ``path.read_text`` raise PermissionError while ``state["denied"]``: one settlement record
+    whose bytes a reader cannot take while the file stays stat-able and the other record readable."""
+    import errno
+    real_read_text = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if state["denied"] and self == path:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
 def test_a_raising_foreground_pass_supersedes_a_repair_marker_it_cannot_unlink(tmp_path, monkeypatch):
     """A foreground pass whose repair-settled marker cannot be unlinked -- an immutable marker, a
     transient permission failure, while the cache dir and the other records stay writable -- still
@@ -2006,3 +2020,567 @@ def test_an_undecided_record_of_another_revision_defers_nothing(tmp_path, monkey
         "a bare undecided flag deferred the boot with no request record there to stand over the stamp"
     assert children == []
     assert default_plugins.provisioning_owed("rev-2") is False
+
+
+def test_a_bare_undecided_flag_is_bounded_to_the_unreadable_request_record(tmp_path, monkeypatch):
+    """A settlement that could not even stat the request record (here a self-referential symlink: both
+    the read and the stat fail with ELOOP) writes the bare ``request-undecided`` flag. The bare flag is
+    bounded to the record it could not read: once the obstruction clears and a foreground pass replaces
+    the record with a readable mint of its own, the flag no longer stands -- the newer obligation is
+    not suppressed. The raising pass leaves its request and the backoff; the boot step inside the
+    backoff spawns nothing, the first start after the backoff expires reaches the installer, and
+    removing only the marker changes nothing."""
+    import os
+    import time
+
+    import pm.environments
+    import pm.plugins_state
+    from hermes_cli import boot_bootstrap, post_update
+    real_dependency_homes = pm.plugins_state.dependency_homes
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    monkeypatch.setattr(pm.plugins_state, "dependency_homes", real_dependency_homes)
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    request.symlink_to(request)  # a self-referential symlink: read_bytes and os.stat both fail
+    denied_request = {"denied": True}
+    _deny_unlink(monkeypatch, request, denied_request)
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_OBSTRUCTED
+    assert _settlement_record(stamp) == "rev-2\nrequest-undecided" and _undecided_fingerprint(stamp) == "", \
+        "the settlement that could not stat the request was expected to write the bare flag"
+    assert _settlement_record(marker) == "rev-2\nrequest-undecided" and _undecided_fingerprint(marker) == ""
+
+    # The obstruction clears; the undecided marker stays un-unlinkable; a foreground pass raises after
+    # atomically replacing the request with a readable mint of its own.
+    denied_request["denied"] = False
+    denied_marker = {"denied": True}
+    _deny_unlink(monkeypatch, marker, denied_marker)
+    old_record = request.is_symlink()
+    assert old_record  # still a self-referential symlink until the pass replaces it
+    profiles = root / "profiles"
+    profiles.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ValueError, match="could not enumerate profiles"):
+        default_plugins.install_and_record(wait=1.0)
+    assert installs == []
+    profiles.unlink()
+
+    assert not stamp.exists(), "the raising pass did not invalidate the obstructed stamp"
+    assert _settlement_record(marker) == "rev-2\nrequest-undecided", "the marker was expected to stay"
+    assert _request_record(request)[0] == "rev-2" and _request_record(request)[1], \
+        "the raising pass's readable request did not replace the symlink"
+    assert counter.read_text(encoding="utf-8").strip() == "1"
+    assert default_plugins._undecided_standing(root, "rev-2") is False, \
+        "the bare undecided flag still stood over a readable newer request"
+    assert default_plugins._provisioning_requested(root, "rev-2") is True
+    assert default_plugins.provisioning_owed("rev-2") is True
+
+    children.clear()
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": False, "owed": True}}
+    assert children == [], "the boot step spawned inside the backoff"
+    old = time.time() - 30 * 24 * 3600
+    os.utime(counter, (old, old))
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": True, "owed": True}}, \
+        "the bare undecided flag deferred the newer request past the backoff's expiry"
+    assert len(children) == 1
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 2
+
+    # Control: with the marker gone the same state reaches the installer too.
+    denied_marker["denied"] = False
+    marker.unlink(missing_ok=True)
+    children.clear()
+    fresh = tmp_path / "fresh-marker-gone"
+    fresh.mkdir()
+    assert boot_bootstrap.run_boot_bootstrap(fresh)["home"] == \
+        {"install_default_plugins": {"ok": True, "spawned": True, "owed": True}}
+    assert len(children) == 1
+
+
+def test_an_empty_identity_undecided_marker_is_scoped_before_it_is_read(tmp_path, monkeypatch):
+    """An obstructed settlement whose install identity is unreadable writes the marker with an empty
+    identity and the undecided fingerprint of the request record it could not read. The first readable
+    boot must scope that marker to its revision *before* it reads the undecided flag: otherwise the
+    empty record keeps matching every later revision and never names one. Boot as rev-2 scopes the
+    marker and defers; rev-3 no longer reads it as its own deferral, and once the request obstruction
+    is gone rev-3 reaches the installer."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+
+    def boot(path):
+        return boot_bootstrap.run_boot_bootstrap(path)["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot(tmp_path / "install") == {"install_default_plugins": {"ok": True}}
+    request.mkdir()  # a directory: unreadable and un-removable
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "")
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_OBSTRUCTED
+    assert _undecided_fingerprint(marker) == _observed_fingerprint(request)
+    assert _settlement_record(marker) == "request-undecided", \
+        "the unreadable identity was expected to leave the marker naming no revision"
+    assert _settlement_record(stamp) == "rev-2", "no identity, no stamp: the previous stamp stays"
+
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    children.clear()
+    fresh = tmp_path / "fresh-rev2"
+    fresh.mkdir()
+    assert boot(fresh) == {"install_default_plugins": {"ok": True, "owed": True}}
+    assert children == [] and installs == []
+    assert marker.read_text(encoding="utf-8").split("\n")[0].strip() == "rev-2", \
+        "the empty undecided marker was not scoped to the first readable boot"
+    assert _settlement_record(marker) == "rev-2\nrequest-undecided"
+    assert _undecided_fingerprint(marker) == _observed_fingerprint(request)
+    assert default_plugins._undecided_standing(root, "rev-2") is True
+    assert default_plugins._undecided_standing(root, "rev-3") is False
+
+    # A later revision does not read the scoped marker as its own deferral; with the obstruction gone
+    # it reaches the installer.
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-3")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-3")
+    request.rmdir()
+    children.clear()
+    fresh3 = tmp_path / "fresh-rev3"
+    fresh3.mkdir()
+    assert boot(fresh3) == {"install_default_plugins": {"ok": True, "spawned": True, "owed": True}}, \
+        "the scoped empty-identity marker still deferred a later revision"
+    assert len(children) == 1
+
+
+def test_a_lock_timeout_mint_without_hard_links_never_replaces_a_request_that_lands_first(tmp_path, monkeypatch):
+    """Without hard links the lock-timeout mint publishes with an exclusive create (``O_CREAT|O_EXCL``):
+    it creates a record only where none stands and declines when one does. The absence-check
+    interleaving: a pass holding the machine lock mints its own request between the fallback's
+    decision and its publication -- the exclusive create fails with ``FileExistsError`` instead of
+    replacing the record that landed first, so the retirement that follows deletes only the holder's
+    own request."""
+    import errno
+    import os
+
+    import pm.environments
+    _children, _installs, _stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+
+    monkeypatch.setattr(os, "link",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(
+                            OSError(errno.EXDEV, "Invalid cross-device link")))
+    token = default_plugins._mint_request_if_absent(root)
+    assert token and request.exists(), "the exclusive create did not publish a request over an absent record"
+    assert _request_record(request) == ("rev-2", token)
+    assert default_plugins._mint_request_if_absent(root) is None, "a standing record did not stop the mint"
+    assert _request_record(request) == ("rev-2", token)
+
+    # The absence-check interleaving: the record appears between the fallback's decision and its
+    # exclusive create.
+    request.unlink()
+    real_open = os.open
+    interleave: dict = {}
+
+    def open_racing(path, flags, *args, **kwargs):
+        if "token" not in interleave and os.fspath(path) == str(request) and flags & os.O_EXCL:
+            interleave["token"] = default_plugins._mint_request(root)  # the lock holder mints first
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_racing)
+    assert default_plugins._mint_request_if_absent(root) is None, \
+        "the fallback replaced the request that landed first"
+    monkeypatch.setattr(os, "open", real_open)
+    assert interleave.get("token"), "the interleaving did not run: the fallback did not create exclusively"
+    assert _request_record(request) == ("rev-2", interleave["token"]), \
+        "the fallback replaced the newer record"
+    assert default_plugins._retire_request(root, interleave["token"]) is True
+    assert not request.exists()
+
+
+def test_a_failed_pass_leaves_a_newer_plain_repair_settlement_standing(tmp_path, monkeypatch):
+    """A repair settlement names the pass's request token and retires the record; a second successful
+    repair writes the plain records (the request is already gone). The failed pass's bookkeeping must
+    not infer ownership from the absent record: the plain settlement stands, no backoff is recorded,
+    and the boot reads the revision settled."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    token = default_plugins._request_provisioning(root)
+    assert token and _request_record(request)[1] == token
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert _consumed_request(stamp) == token and _consumed_request(marker) == token and not request.exists()
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED  # a second repair: plain
+    assert _settlement_record(stamp) == "rev-2" and _settlement_record(marker) == "rev-2"
+    assert _consumed_request(stamp) == "" and _consumed_request(marker) == ""
+
+    assert default_plugins._newer_outcome_stands(root, token) is True, \
+        "a settlement newer than the pass's recorded request was not recognised"
+    default_plugins._end_failed_pass(root, token, wait=1.0)
+    assert _settlement_record(stamp) == "rev-2", "the failed pass invalidated the newer plain repair settlement"
+    assert _settlement_record(marker) == "rev-2"
+    assert not counter.exists(), "the failed pass recorded a backoff over a newer plain repair settlement"
+    assert default_plugins.provisioning_owed("rev-2") is False
+    children.clear()
+    assert boot() == "skipped"
+    fresh = tmp_path / "fresh-a"
+    fresh.mkdir()
+    assert boot_bootstrap.run_boot_bootstrap(fresh)["home"] == {"install_default_plugins": {"ok": True}}
+    assert children == [] and installs == []
+
+
+def test_a_failed_pass_leaves_a_repair_that_consumed_a_newer_generation_standing(tmp_path, monkeypatch):
+    """A newer request B replaces the pass's request A; a repair settlement consumes and retires B, and
+    its records name B. A's failed-pass bookkeeping sees a record naming another generation and leaves
+    the repair settlement standing -- no records invalidated, no backoff recorded."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    token_a = default_plugins._request_provisioning(root)
+    token_b = default_plugins._mint_request(root)  # a newer pass replaces A's record
+    assert token_a and token_b and token_b != token_a
+    assert _request_record(request) == ("rev-2", token_b)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert _consumed_request(stamp) == token_b and _consumed_request(marker) == token_b
+    assert _settlement_record(stamp) == "rev-2" and not request.exists()
+
+    assert default_plugins._newer_outcome_stands(root, token_a) is True
+    default_plugins._end_failed_pass(root, token_a, wait=1.0)
+    assert _consumed_request(stamp) == token_b and _consumed_request(marker) == token_b, \
+        "the failed pass invalidated the newer repair settlement that consumed another generation"
+    assert _settlement_record(stamp) == "rev-2" and _settlement_record(marker) == "rev-2"
+    assert not counter.exists()
+    assert default_plugins.provisioning_owed("rev-2") is False
+    children.clear()
+    assert boot() == "skipped"
+    fresh = tmp_path / "fresh-a"
+    fresh.mkdir()
+    assert boot_bootstrap.run_boot_bootstrap(fresh)["home"] == {"install_default_plugins": {"ok": True}}
+    assert children == [] and installs == []
+
+
+def test_a_failed_pass_leaves_a_repair_that_removed_an_unreadable_request_standing(tmp_path, monkeypatch):
+    """A repair settlement that cannot read the pass's request removes it under the machine lock and
+    records the plain settlement (it can name no token). The failed pass's bookkeeping must not infer
+    ownership from the absent record: the repair settlement stands and no backoff is recorded."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    token = default_plugins._request_provisioning(root)
+    assert token and _request_record(request)[1] == token
+    denied_read = {"denied": True}
+    _deny_read(monkeypatch, request, denied_read)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert _settlement_record(stamp) == "rev-2" and _settlement_record(marker) == "rev-2"
+    assert _consumed_request(stamp) == "" and _consumed_request(marker) == ""
+    assert not request.exists(), "the unreadable request the repair superseded was left standing"
+    denied_read["denied"] = False
+
+    assert default_plugins._newer_outcome_stands(root, token) is True, \
+        "the repair that removed the unreadable request was not recognised as newer"
+    default_plugins._end_failed_pass(root, token, wait=1.0)
+    assert _settlement_record(stamp) == "rev-2", "the failed pass invalidated the plain repair settlement"
+    assert _settlement_record(marker) == "rev-2"
+    assert not counter.exists()
+    assert default_plugins.provisioning_owed("rev-2") is False
+    children.clear()
+    assert boot() == "skipped"
+    fresh = tmp_path / "fresh-a"
+    fresh.mkdir()
+    assert boot_bootstrap.run_boot_bootstrap(fresh)["home"] == {"install_default_plugins": {"ok": True}}
+    assert children == [] and installs == []
+
+
+def test_a_failed_pass_consults_the_other_settlement_record_when_one_is_unreadable(tmp_path, monkeypatch):
+    """Both settlement records name the pass's token and the request is retired, but the settled stamp
+    cannot be read while the marker stays readable. The readable marker is consulted on its own: the
+    failed-pass bookkeeping leaves the newer repair settlement standing."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    token = default_plugins._request_provisioning(root)
+    assert token and _request_record(request)[1] == token
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert _consumed_request(stamp) == token and _consumed_request(marker) == token and not request.exists()
+    denied_text = {"denied": True}
+    _deny_text(monkeypatch, stamp, denied_text)
+
+    assert default_plugins._newer_outcome_stands(root, token) is True, \
+        "the readable marker naming the pass's token was not consulted"
+    default_plugins._end_failed_pass(root, token, wait=1.0)
+    assert _consumed_request(marker) == token and _settlement_record(marker) == "rev-2", \
+        "the failed pass invalidated the readable marker naming its token"
+    denied_text["denied"] = False
+    assert _consumed_request(stamp) == token and _settlement_record(stamp) == "rev-2"
+    assert not counter.exists()
+    assert default_plugins.provisioning_owed("rev-2") is False
+    children.clear()
+    assert boot() == "skipped"
+    fresh = tmp_path / "fresh-a"
+    fresh.mkdir()
+    assert boot_bootstrap.run_boot_bootstrap(fresh)["home"] == {"install_default_plugins": {"ok": True}}
+    assert children == [] and installs == []
+
+
+def test_a_failed_pass_leaves_a_newer_clean_settlement_standing(tmp_path, monkeypatch):
+    """An older pass's failure after a newer pass settled clean (the stamp names only the newer pass's
+    token, the request is gone) must not destroy that completed settlement: the stamp and its token
+    stand, no backoff is recorded, and the boot reads the revision settled."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    token_a = default_plugins._request_provisioning(root)
+    token_b = default_plugins._request_provisioning(root)  # a newer pass replaces A's record
+    assert token_a and token_b and token_b != token_a
+    default_plugins._settle_clean(root, token_b, wait=1.0)
+    assert _settlement_record(stamp) == "rev-2" and _consumed_request(stamp) == token_b
+    assert not request.exists() and not counter.exists()
+    children.clear()
+    assert boot() == "skipped"
+
+    assert default_plugins._newer_outcome_stands(root, token_a) is True
+    default_plugins._end_failed_pass(root, token_a, wait=1.0)
+    assert _settlement_record(stamp) == "rev-2" and _consumed_request(stamp) == token_b, \
+        "the older failure destroyed the newer clean settlement"
+    assert not counter.exists(), "the older failure recorded a backoff over the newer clean settlement"
+    assert default_plugins.provisioning_owed("rev-2") is False
+    fresh = tmp_path / "fresh-a"
+    fresh.mkdir()
+    assert boot_bootstrap.run_boot_bootstrap(fresh)["home"] == {"install_default_plugins": {"ok": True}}
+    assert children == [] and installs == []
+
+
+def test_a_clean_pass_that_minted_nothing_leaves_a_newer_failed_passes_backoff(tmp_path, monkeypatch):
+    """A pass that minted nothing (``request is None``) owns nothing: its clean settlement writes its
+    plain stamp and must leave a newer failed pass's outstanding request and backoff standing. The
+    boot step inside the backoff spawns nothing."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    token_a = default_plugins._request_provisioning(root)
+    token_b = default_plugins._mint_request(root)  # a newer pass mints and fails
+    assert token_a and token_b and token_b != token_a
+    default_plugins._end_failed_pass(root, token_b, wait=1.0)
+    default_plugins._record_failure(root)
+    assert counter.read_text(encoding="utf-8").strip() == "2"
+    assert _request_record(request) == ("rev-2", token_b)
+
+    default_plugins._settle_clean(root, None, wait=1.0)  # an older pass that minted nothing settles clean
+    assert counter.read_text(encoding="utf-8").strip() == "2", \
+        "a pass that minted nothing cleared a newer pass's failure backoff"
+    assert _request_record(request) == ("rev-2", token_b), \
+        "a clean pass that minted nothing touched the standing request"
+    assert _settlement_record(stamp) == "rev-2" and _consumed_request(stamp) == ""
+    assert default_plugins._provisioning_requested(root, "rev-2") is True
+    assert default_plugins.provisioning_owed("rev-2") is True
+
+    children.clear()
+    assert boot() == {"install_default_plugins": {"ok": True, "spawned": False, "owed": True}}
+    assert children == [], "the boot step spawned inside the newer pass's backoff"
+    fresh = tmp_path / "fresh-a"
+    fresh.mkdir()
+    assert boot_bootstrap.run_boot_bootstrap(fresh)["home"] == \
+        {"install_default_plugins": {"ok": True, "spawned": False, "owed": True}}
+    assert children == [] and installs == []
+
+
+def test_a_failed_pass_that_minted_nothing_leaves_a_newer_repair_settlement_standing(tmp_path, monkeypatch):
+    """A pass that minted nothing (``request is None``) owns nothing to invalidate: a newer repair
+    settlement that named the standing request's token in both records stands over its failed
+    publication, no backoff is recorded, and the boot reads the revision settled."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    token_b = default_plugins._mint_request(root)
+    assert token_b and _request_record(request) == ("rev-2", token_b)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert _consumed_request(stamp) == token_b and _consumed_request(marker) == token_b and not request.exists()
+
+    default_plugins._end_failed_pass(root, None, wait=1.0)  # a pass that minted nothing fails later
+    assert _consumed_request(stamp) == token_b and _consumed_request(marker) == token_b, \
+        "a pass that minted nothing invalidated a newer repair settlement"
+    assert _settlement_record(stamp) == "rev-2" and _settlement_record(marker) == "rev-2"
+    assert not counter.exists(), "a pass that minted nothing recorded a backoff over a newer repair settlement"
+    assert default_plugins.provisioning_owed("rev-2") is False
+    children.clear()
+    assert boot() == "skipped"
+    fresh = tmp_path / "fresh-a"
+    fresh.mkdir()
+    assert boot_bootstrap.run_boot_bootstrap(fresh)["home"] == {"install_default_plugins": {"ok": True}}
+    assert children == [] and installs == []
+
+
+def test_an_undecided_flag_matching_the_request_record_names_its_own_revision(tmp_path, monkeypatch):
+    """The revision-scope filter: a settlement record naming another revision whose undecided flag
+    matches the standing request record's fingerprint still defers nothing for this revision (where a
+    bare flag with no request record could not tell). The record that names this revision defers."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+
+    def boot(path):
+        return boot_bootstrap.run_boot_bootstrap(path)["home"]
+
+    token = default_plugins._request_provisioning(root)
+    assert token and _request_record(request) == ("rev-2", token)
+    fingerprint = _observed_fingerprint(request)
+    stamp.write_text(f"rev-1\nrequest-undecided={fingerprint}", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    assert default_plugins._undecided_standing(root, "rev-1") is True, \
+        "the flag matching the standing record no longer stood for the revision that wrote it"
+    assert default_plugins._undecided_standing(root, "rev-2") is False, \
+        "another revision's undecided record matched a standing request record"
+
+    children.clear()
+    fresh = tmp_path / "fresh-a"
+    fresh.mkdir()
+    assert boot(fresh) == {"install_default_plugins": {"ok": True, "spawned": True, "owed": True}}, \
+        "another revision's undecided flag deferred this revision's boot"
+    assert len(children) == 1 and installs == []
+    assert default_plugins._undecided_standing(root, "rev-2") is False
+
+
+def test_a_clean_pass_whose_request_unlink_fails_still_clears_the_backoff(tmp_path, monkeypatch):
+    """Ownership confirmation is separate from the physical unlink: a clean pass whose request unlink
+    fails still leaves a settled stamp naming its request's token, so the record it owns is answered
+    and the failure backoff is cleared (a later failure starts from an hour again)."""
+    import pm.environments
+    from hermes_cli import boot_bootstrap, post_update
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(boot_bootstrap, "current_install_identity", lambda root: "rev-2")
+    monkeypatch.setattr(post_update, "BOOT_HOME_STEPS",
+                        (("install_default_plugins", default_plugins.step_install_default_plugins),))
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    def boot():
+        return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert boot() == {"install_default_plugins": {"ok": True}}
+    default_plugins._record_failure(root)
+    assert counter.read_text(encoding="utf-8").strip() == "1"
+    denied = {"denied": True}
+    _deny_unlink(monkeypatch, request, denied)
+
+    assert default_plugins.install_and_record(wait=1.0) == {"installed": ["accent-picker"], "owed": []}
+    assert installs == ["accent-picker"]
+    assert request.exists(), "the request unlink was expected to fail"
+    assert not counter.exists(), "a clean pass whose request unlink failed kept a stale failure backoff"
+    assert _settlement_record(stamp) == "rev-2" and _consumed_request(stamp)
+    assert not marker.exists()
+    assert default_plugins.provisioning_owed("rev-2") is False
+    assert boot() == "skipped"
+    assert children == []
