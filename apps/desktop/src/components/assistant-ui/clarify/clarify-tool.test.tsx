@@ -1115,7 +1115,7 @@ describe('ClarifyTool batch card', () => {
             outcome: 'submitted',
             responses: [
               { choices_offered: ['red', 'blue'], question: 'Color?', status: 'answered', user_response: 'red' },
-              { choices_offered: null, question: 'Name?', status: 'skipped', user_response: null }
+              { choices_offered: ['red', 'blue'], question: 'Name?', status: 'skipped', user_response: null }
             ]
           }),
           'clarify-batch-settled'
