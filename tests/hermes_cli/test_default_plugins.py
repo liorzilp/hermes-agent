@@ -335,3 +335,103 @@ def test_the_repair_tail_settles_an_unsettled_revision_before_the_boot_step_can_
     assert stamp.read_text(encoding="utf-8").strip() == "rev-3"
     assert default_plugins.step_install_default_plugins() == {"ok": True}
 
+
+def _repair_settlement_env(tmp_path, monkeypatch):
+    """A fetch-allowed, unsettled home with a previous revision's settled stamp and the installer
+    recorded instead of run. Returns (children, installs, stamp, marker)."""
+    import subprocess
+
+    import hermes_cli.plugin_catalog
+    import pm.environments
+    import pm.plugins_state
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)  # fetch allowed
+    entries = [_entry("accent-picker")]
+    monkeypatch.setattr(default_plugins, "default_entries", lambda: list(entries))
+    monkeypatch.setattr(hermes_cli.plugin_catalog, "fetch_live_catalog",
+                        lambda **kwargs: {"entries": [{"name": "accent-picker"}]})
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(pm.plugins_state, "dependency_homes", lambda: [home])
+    installs: list[str] = []
+
+    def install_into(h, consent=None):
+        def install(name, discard=None):
+            installs.append(name)
+            (h / "plugins" / name).mkdir(parents=True, exist_ok=True)
+            return {"ok": True}
+        return install
+    monkeypatch.setattr(lcm, "_install_into", install_into)
+    children: list = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kwargs: children.append(argv))
+    root = Path(pm.environments.dependency_home_root())
+    stamp = default_plugins._state(root, "settled")
+    marker = default_plugins._state(root, "repair-settled")
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text("rev-1", encoding="utf-8")
+    return children, installs, stamp, marker
+
+
+def test_a_repair_settlement_without_a_readable_identity_fails_closed_at_boot(tmp_path, monkeypatch):
+    """#123340 under settlement failure: the repair tail cannot read the install identity, so only
+    the repair-settled marker is written (empty: the revision is unknown). The boot step finds the
+    revision repair-settled-but-owed and spawns no detached installer -- on this launch and on a
+    later start of the same revision -- while the default stays owed. The empty marker is scoped to
+    the first readable boot, so a later revision reaches the installer again."""
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "")
+    assert default_plugins.settle_revision() is False, "no identity: no settled stamp was written"
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-1"
+    assert marker.read_text(encoding="utf-8").strip() == "", "the repair-settled marker was not written"
+
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")  # readable at boot
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [] and installs == [], "a repair-settled revision spawned an installer"
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-1", "the boot step rewrote the settled stamp"
+    assert marker.read_text(encoding="utf-8").strip() == "rev-2", "the empty marker was not scoped to this revision"
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}, "a later start spawned"
+    assert children == []
+
+    # A later revision is owed again, reaches the installer, whose child installs and settles it.
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-3")
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1 and installs == []
+    assert not marker.exists() and not stamp.exists()
+    assert default_plugins._run_child() == 0
+    assert installs == ["accent-picker"]
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-3"
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+
+
+def test_a_repair_settlement_whose_stamp_write_fails_fails_closed_at_boot(tmp_path, monkeypatch):
+    """#123340 under settlement failure: the settled stamp stays readable at the previous revision
+    but its write fails (a root process ignores the read-only bit, so the failure is injected), and
+    unlinking it from that writable cache dir would succeed. The repair-settled marker written
+    first keeps the boot step from spawning the detached installer (settled-but-owed) on this launch
+    and on later starts; the default stays owed until a foreground pass settles it."""
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    write_text = Path.write_text
+
+    def refuse_stamp_write(path, *args, **kwargs):
+        if path == stamp:
+            raise PermissionError(13, "Permission denied", str(path))
+        return write_text(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "write_text", refuse_stamp_write)
+
+    assert default_plugins.settle_revision() is False, "a failed stamp write was reported as settled"
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-1"
+    assert marker.read_text(encoding="utf-8").strip() == "rev-2"
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [] and installs == [], "a repair-settled revision spawned an installer"
+    assert stamp.exists() and stamp.read_text(encoding="utf-8").strip() == "rev-1", \
+        "the boot step unlinked the settled stamp"
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}, "a later start spawned"
+    assert children == []
+
+    # The next foreground pass settles it and ends the repair deferral.
+    monkeypatch.setattr(Path, "write_text", write_text)  # the stamp writes again
+    assert default_plugins.install_and_record(wait=1.0)["owed"] == []
+    assert installs == ["accent-picker"]
+    assert stamp.read_text(encoding="utf-8").strip() == "rev-2" and not marker.exists()
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+

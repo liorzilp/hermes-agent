@@ -1054,12 +1054,18 @@ def _run_post_update_maintenance(
         assume_yes=assume_yes, gateway_mode=gateway_mode, pre_update_snapshot_id=pre_update_snapshot_id,
     ))
     # Catalog plugins marked ``default: true`` that a profile never had: a fresh install's home, or a
-    # default added since the last update. A failed fetch is retried from a later boot, so nothing is owed.
+    # default added since the last update. A failed fetch is retried from a later boot, so nothing is
+    # owed -- except after an interrupted-update repair tail, which settles its revision without
+    # installing and leaves that default for the next foreground pass.
     # Provisioning, not repair: a default installed at launch time is a new plugin member, hence a new
     # dependency generation, so an interrupted-update repair tail (``--finish-update``) installs none and
-    # settles the revision for the boot bootstrap instead: that step then spawns no detached installer
-    # either, so no restart of this revision builds a generation (#123340). The next foreground pass
-    # (a fresh install, ``hermes update``) still installs any default a home lacks.
+    # settles the revision for the boot bootstrap instead (``settle_revision()``): with settlement
+    # recorded for a readable, unchanged identity, that step spawns no detached installer either, so no
+    # restart of this revision builds a generation (#123340) -- until a profile is created or the state
+    # is unlinked. A settlement that cannot be completed (an unreadable identity, a failed stamp write)
+    # still leaves the repair-settled marker, which the boot step reads as settled-but-owed and spawns
+    # nothing. The next foreground pass (a fresh install, ``hermes update``) still installs whatever
+    # default a home lacks when its fetch policy allows it.
     if install_default_plugins:
         with _best_effort('Default plugin install failed: %s'):
             from hermes_cli.default_plugins import install_and_record
@@ -1067,7 +1073,8 @@ def _run_post_update_maintenance(
     else:
         with _best_effort('Settling the revision for default plugins failed: %s'):
             from hermes_cli.default_plugins import settle_revision
-            settle_revision()
+            if not settle_revision():  # the repair-settled marker still closes the boot step
+                logger.debug("default plugin settlement incomplete; this launch's boot step stays owed")
 
     print()
     update_complete = _print_verified_update_completion(completion_message or _update_complete_message(pre_update_version))

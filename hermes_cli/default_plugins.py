@@ -12,12 +12,16 @@ maintenance tail, in the foreground, for every profile home). Installs that neve
 (bundled Desktop, Docker, Nix, Termux) and a newly created profile start a detached child instead
 (:func:`spawn_install`), so neither a start nor a create waits on git and dependency installs: the
 boot bootstrap starts it once per installed revision and on later starts until a child reports every
-default settled. The interrupted-update repair tail (``--finish-update``) installs nothing: it
-settles the revision for that boot step (:func:`settle_revision`), so a gateway start that finishes
-an owed tail spawns no installer and builds no dependency generation (#123340), and the next
-foreground pass installs whatever default a home still lacks. Nothing is fetched where
-``security.allow_lazy_installs`` is off, and a failed attempt backs the next one off (an hour,
-doubling to a week).
+default settled. Any launch that finishes an owed interrupted-update repair tail (``--finish-update``)
+installs no catalog default: the tail settles the revision for that boot step
+(:func:`settle_revision`), so while the settlement is recorded for a readable, unchanged install
+identity, no restart of that revision spawns an installer or builds a dependency generation
+(#123340) -- until a profile is created (its boot starts an installer by design) or the state is
+unlinked. A settlement that cannot be completed still fails closed through the repair-settled
+marker the boot step reads as settled-but-owed, and the default stays owed either way: the next
+foreground pass (a fresh install, ``hermes update``) installs whatever default a home still lacks
+when its fetch policy allows it. Nothing is fetched where ``security.allow_lazy_installs`` is off,
+and a failed attempt backs the next one off (an hour, doubling to a week).
 """
 
 from __future__ import annotations
@@ -259,6 +263,7 @@ def spawn_install(home: Optional[Path] = None) -> bool:
     if home is not None and fetch_policy(home) == "denied":
         return False
     _state(root, "settled").unlink(missing_ok=True)  # unsettled until a pass installs it, so every boot re-checks
+    _state(root, "repair-settled").unlink(missing_ok=True)  # provisioning is requested: the repair deferral ends
     if _failed_recently(root, _BACKOFF):
         return False
     rerun = _state(root, "rerun")
@@ -317,7 +322,29 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
     _note_success(root, _BACKOFF)
     _state(root, "settled").parent.mkdir(parents=True, exist_ok=True)
     _state(root, "settled").write_text(_identity(), encoding="utf-8")
+    _state(root, "repair-settled").unlink(missing_ok=True)  # a foreground pass settled this revision
     return outcome
+
+
+def _state_text(path: Path) -> Optional[str]:
+    """The trimmed text of a state file, None when it is missing; an unreadable file raises."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return None
+    return text.strip()
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write a marker atomically: a reader sees the old or the new text, never a torn one, and a
+    read-only marker file is replaced (its directory is what stays writable)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def settle_revision() -> bool:
@@ -327,33 +354,57 @@ def settle_revision() -> bool:
     default plugin: a default installed at launch time is a new plugin workspace member (a new
     dependency generation), and finishing an owed tail must build none (#123340). The boot
     bootstrap's own step would otherwise find this revision unsettled and spawn the detached
-    installer on that same launch, so the repair tail settles the revision here: no restart of this
-    revision spawns an installer. The next foreground pass (a fresh install, ``hermes update``)
-    still installs any default a home lacks. Returns False when the install has no readable
-    identity; the boot step then decides for itself.
+    installer on that same launch.
+
+    Settlement fails closed. The repair-settled marker is written first (atomically), naming this
+    install's identity -- empty when the identity is unreadable -- and the boot step treats a marker
+    for this revision (or an empty one, scoped to the first readable boot) as settled-but-owed: it
+    then spawns nothing while leaving the default owed for the next foreground pass. Returns True
+    only when the settled stamp itself was written; a readable, unchanged identity then makes the
+    boot step return ``{"ok": True}`` outright, and no restart of this revision spawns an installer
+    until a profile is created or the state is unlinked. The next foreground pass (a fresh install,
+    ``hermes update``) still installs any default a home lacks when its fetch policy allows it.
     """
     from pm.environments import dependency_home_root
+    root = Path(dependency_home_root())
     identity = _identity()
-    if not identity:
+    try:
+        _write_atomic(_state(root, "repair-settled"), identity)
+        if not identity:
+            return False
+        _state(root, "settled").write_text(identity, encoding="utf-8")
+    except OSError:
         return False
-    settled = _state(Path(dependency_home_root()), "settled")
-    settled.parent.mkdir(parents=True, exist_ok=True)
-    settled.write_text(identity, encoding="utf-8")
     return True
 
 
 def step_install_default_plugins() -> dict:
     """Boot-bootstrap step, never blocking the start: owed (later starts re-check, without network) until a
-    child reports every default settled for this revision, or a repair tail settles the revision without
-    installing (:func:`settle_revision`); an owed start outside the backoff starts one."""
+    child reports every default settled for this revision, or a repair tail settles it
+    (:func:`settle_revision`) -- the stamp for a readable identity, else its repair-settled marker,
+    which returns ``{"ok": True, "owed": True}`` and spawns nothing -- or this revision was
+    repair-settled already: a marker naming it (or an empty one, scoped here to this readable
+    identity) is settled-but-owed and also spawns nothing. An owed start outside the backoff starts
+    one detached installer."""
     from pm.environments import dependency_home_root
     from pm.plugins_state import dependency_homes
     try:
         if all(fetch_policy(home) == "denied" for home in dependency_homes()):
             return {"ok": True, "skipped": "lazy-installs-disabled"}
-        settled = _state(Path(dependency_home_root()), "settled")
-        if settled.is_file() and settled.read_text(encoding="utf-8-sig").strip() == _identity():
+        root = Path(dependency_home_root())
+        identity = _identity()
+        settled = _state_text(_state(root, "settled"))
+        if settled is not None and settled == identity:
             return {"ok": True}
+        marker = _state(root, "repair-settled")
+        repair = _state_text(marker)
+        if repair is not None and repair in ("", identity):
+            if not repair and identity:  # scope the deferral to this revision now that it is readable
+                try:
+                    _write_atomic(marker, identity)
+                except OSError:  # health: allow BLE001 -- an unwritable cache keeps it matching any revision
+                    logger.debug("default plugins: could not scope the repair-settled marker", exc_info=True)
+            return {"ok": True, "owed": True}
         return {"ok": True, "spawned": spawn_install(), "owed": True}
     except (OSError, ValueError) as exc:  # unreadable profiles dir, failed spawn: still owed, retried next boot
         return {"ok": False, "error": str(exc), "owed": True}
