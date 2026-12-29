@@ -83,11 +83,19 @@ function shownChoices(item: Record<string, unknown>): string[] {
       return []
     }
 
-    const offered = normalizeChoices(
-      item.choices_offered.filter((choice): choice is string => typeof choice === 'string' && choice.trim().length > 0)
-    )
+    const raw = item.choices_offered
+    const offered = normalizeChoices(raw.filter((choice): choice is string => typeof choice === 'string' && choice.trim().length > 0))
+    const recommended = offered.length >= 2 && typeof raw[0] === 'string' && offered[0] === raw[0]
 
-    return offered.length >= 2 ? [canonicalLabel(`${offered[0]} ${RECOMMENDED_LABEL}`), ...offered.slice(1)] : offered
+    return offered.map((choice, index) => {
+      if (!recommended || index !== 0) {
+        return choice
+      }
+
+      return choice.toLowerCase().endsWith(RECOMMENDED_LABEL.toLowerCase())
+        ? canonicalLabel(choice)
+        : canonicalLabel(`${choice} ${RECOMMENDED_LABEL}`)
+    })
   }
 
   const raw = item.choices_shown

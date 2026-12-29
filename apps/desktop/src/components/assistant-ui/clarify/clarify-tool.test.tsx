@@ -1218,6 +1218,32 @@ describe('ClarifyTool batch card', () => {
     expect(offered()).toEqual(['A.Keep it (Recommended)', 'B.Drop it'])
   })
 
+  it('keeps a single label when the matching raw option already says recommended', () => {
+    renderClarify(
+      <ClarifyTool
+        {...settledClarifyProps(
+          { questions: [{ choices: ['Keep it (recommended)', 'Drop it'], question: 'Pick one?' }] },
+          JSON.stringify({
+            outcome: 'timed_out',
+            responses: [
+              {
+                choices_offered: ['Keep it (recommended)', 'Drop it'],
+                choices_shown_same: true,
+                presented: true,
+                question: 'Pick one?',
+                status: 'unanswered',
+                user_response: null
+              }
+            ]
+          }),
+          'clarify-shown-same-labelled'
+        )}
+      />
+    )
+
+    expect(offered()).toEqual(['A.Keep it (Recommended)', 'B.Drop it'])
+  })
+
   it('renders the shown question, not the raw one', () => {
     renderClarify(
       <ClarifyTool
