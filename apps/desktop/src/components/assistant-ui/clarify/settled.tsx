@@ -27,8 +27,11 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
     return <ToolFallback {...props} />
   }
 
+  // Only a card that was put in front of the user and then waited out lists its options;
+  // `undelivered` means no surface ever got the question.
+  const deliveredOutcome = !cancelled && outcome !== 'undelivered'
   const showsOptions =
-    !cancelled &&
+    deliveredOutcome &&
     responses.some(row => !answerText(row.answer).trim() && row.unanswered && row.presented && row.choices.length > 0)
 
   return (
@@ -37,7 +40,7 @@ export function ClarifyToolSettled(props: ToolCallMessagePartProps) {
         const answer = answerText(row.answer)
         const blank = !answer.trim()
         const unanswered = blank && row.unanswered && !cancelled
-        const listed = unanswered && row.presented
+        const listed = unanswered && row.presented && deliveredOutcome
 
         return (
           <div className="grid gap-1" key={`${index}-${row.question ?? ''}`}>

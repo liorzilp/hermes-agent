@@ -1311,6 +1311,12 @@ describe('ClarifyTool batch card', () => {
     expect(document.querySelector('[data-clarify-offered]')).toBeNull()
   })
 
+  it('lists no options when the card was never delivered', () => {
+    renderUnanswered('undelivered', ['Close it (Recommended)', 'Keep it'])
+    expect(screen.getByText('No answer')).toBeTruthy()
+    expect(document.querySelector('[data-clarify-offered]')).toBeNull()
+  })
+
   it('keeps a question the user skipped short', () => {
     renderUnanswered('cancelled', ['Close it (Recommended)', 'Keep it'])
     expect(screen.getByText('Skipped')).toBeTruthy()
