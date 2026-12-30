@@ -7194,3 +7194,195 @@ def test_the_same_record_scoped_requires_the_standing_record_to_be_complete(tmp_
     assert default_plugins._same_record_scoped(path, ours) is True
     assert default_plugins._same_record_scoped(path, default_plugins._marker_text("", "other")) is False, \
         "a record carrying other flags counted as this publisher's"
+
+
+def test_an_abandoned_incomplete_record_reads_as_the_empty_record(tmp_path):
+    """B18.1: :func:`_record_read` tells a record being written from one its publisher abandoned.
+    An incomplete record whose publication claim is held is in progress: it reads as the prefix it
+    holds, flagged in progress. The same bytes with no claim held (its publisher finished, or died
+    inside the create) are abandoned: they read as the empty record, never as the prefix, so no
+    participant takes a half-written token line or flag for the record's own."""
+    path = tmp_path / "state" / "settled"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "rev-1\nrequest=tok"  # a write still running: no terminator
+    path.write_text(text, encoding="utf-8")
+    assert default_plugins._record_read(path, text) == ("", False), \
+        "an abandoned incomplete record read as the prefix it holds"
+    claim = default_plugins._take_claim(path, 1.0)
+    assert claim is not None
+    try:
+        assert default_plugins._record_read(path, text) == (text, True), \
+            "an in-progress publication did not read as the prefix it holds, in progress"
+    finally:
+        default_plugins._release_claim(claim)
+    path.write_text(text + "\n\n", encoding="utf-8")
+    assert default_plugins._record_read(path, text + "\n\n") == (text + "\n\n", False), \
+        "a complete record did not read as itself"
+
+
+def test_an_abandoned_stamp_naming_the_request_answers_nothing_at_boot(tmp_path, monkeypatch):
+    """B18.1: a settlement record left incomplete by a publisher that is gone (its claim free) is
+    abandoned and decides nothing: a stamp naming the standing request's token but written without
+    its terminator is no answer to it, so the boot owes the install and reaches the installer."""
+    import pm.environments
+    children, installs, stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
+    root = Path(pm.environments.dependency_home_root())
+    token = "9f3c1d2a5b7e4c60"
+    request = default_plugins._state(root, "provision-requested")
+    request.write_text(default_plugins._request_text("rev-1", token), encoding="utf-8")
+    stamp.write_text(f"rev-1\nrequest={token}", encoding="utf-8")  # abandoned: no terminator, no claim
+    assert default_plugins._record_read(stamp, default_plugins._state_text(stamp)) == ("", False)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-1")
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}, \
+        "an abandoned stamp naming the request answered it at boot"
+    assert len(children) == 1 and installs == [], "the boot did not reach the installer over an abandoned stamp"
+    assert default_plugins._request_outstanding(root) is True
+
+
+def test_a_clean_publication_defers_to_settlement_while_its_request_record_is_unfinished(tmp_path, monkeypatch):
+    """B18.1: :func:`_settlement_publishable` -- a request record still being published names no
+    token yet, even when the prefix it holds happens to carry this pass's token: it is no proof that
+    no newer settlement stands, so a clean publication defers to a stamp naming another token."""
+    import pm.environments
+    _children, _installs, stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    request.write_text("rev-1\nabc123", encoding="utf-8")  # unfinished: the write is still running
+    stamp.write_text("rev-1\nrequest=newtok\n\n", encoding="utf-8")  # a newer settlement answered newtok
+    records = default_plugins._read_settlements(root)
+    assert default_plugins._request_state(root).complete is False
+    assert default_plugins._settlement_publishable(root, "abc123", records) is False, \
+        "an unfinished request record put this pass's publication in force over a newer settlement"
+    # the request record complete and naming this pass's token: nothing newer stands, publishable
+    request.write_text("rev-1\nabc123\n\n", encoding="utf-8")
+    records = default_plugins._read_settlements(root)
+    assert default_plugins._settlement_publishable(root, "abc123", records) is True
+
+
+def test_a_retirement_and_an_ownership_check_refuse_an_unfinished_request_record(tmp_path):
+    """B18.3: :func:`_retire_request` and :func:`_request_is_current` -- a request record still being
+    published names no token yet: its prefix confirms no pass's ownership and is nobody's to retire,
+    so an unfinished inode is never unlinked; the same record complete confirms and retires."""
+    root = tmp_path / "home"
+    root.mkdir()
+    path = default_plugins._state(root, "provision-requested")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("rev-1\ntok", encoding="utf-8")  # the write is still running
+    assert default_plugins._request_is_current(root, "tok") is False, \
+        "an unfinished request record confirmed a pass's ownership"
+    assert default_plugins._retire_request(root, "tok") is False, \
+        "a retirement took an unfinished request record as this pass's"
+    assert path.exists(), "a retirement unlinked an unfinished request record"
+    assert path.read_text(encoding="utf-8") == "rev-1\ntok", "the unfinished request record was rewritten"
+    path.write_text("rev-1\ntok\n\n", encoding="utf-8")
+    assert default_plugins._request_is_current(root, "tok") is True
+    assert default_plugins._retire_request(root, "tok") is True
+    assert not path.exists(), "a complete request record was not retired"
+
+
+def test_a_settlement_written_while_the_pair_is_re_read_is_not_held(tmp_path, monkeypatch):
+    """B18.2: :func:`_settlements_held` re-reads the pair in the opposite order to
+    :func:`_read_settlements` (the stamp, then the marker; the confirming collect reads the marker
+    first and the stamp last), so a settlement written while the confirming collect runs is bracketed
+    by its last read: a stamp replaced in answer to the marker's re-read is not held."""
+    root = tmp_path / "home"
+    root.mkdir()
+    stamp = default_plugins._state(root, "settled")
+    marker = default_plugins._state(root, "repair-settled")
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text("rev-1\n\n", encoding="utf-8")
+    marker.write_text("rev-1\n\n", encoding="utf-8")
+    records = default_plugins._read_settlements(root)
+    real = default_plugins._state_text
+    marker_reads: list[int] = []
+
+    def state_text(path):
+        text = real(path)
+        if path == marker:
+            marker_reads.append(1)
+            if len(marker_reads) == 1:  # the confirming collect's read of the marker
+                stamp.write_text("rev-1\nrequest=newtok\n\n", encoding="utf-8")
+        return text
+
+    monkeypatch.setattr(default_plugins, "_state_text", state_text)
+    assert default_plugins._settlements_held(root, records) is False, \
+        "a settlement written while the pair was re-read was confirmed as held"
+
+
+def test_provisioning_owed_owes_a_pair_that_changed_while_it_was_read(tmp_path, monkeypatch):
+    """B18.2: :func:`provisioning_owed` confirms its own collect with a second read of the pair before
+    it judges the request (:func:`_settlements_held`): a settlement that lands while the pair is read
+    is a torn snapshot, and the state is owed -- the stale pair, which answered the request, is not."""
+    _children, _installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-1")
+    stamp.write_text("rev-1\n\n", encoding="utf-8")
+    assert default_plugins.provisioning_owed("rev-1") is False, \
+        "a settled home with no request is owed nothing"
+    real = default_plugins._state_text
+    marker_reads: list[int] = []
+
+    def state_text(path):
+        text = real(path)
+        if path == marker and not marker_reads:
+            marker_reads.append(1)
+            stamp.write_text("rev-1\nrequest=newtok\n\n", encoding="utf-8")  # lands while the pair is read
+        return text
+
+    monkeypatch.setattr(default_plugins, "_state_text", state_text)
+    assert default_plugins.provisioning_owed("rev-1") is True, \
+        "provisioning_owed judged a snapshot whose records changed while they were read"
+
+
+def test_a_foreground_marker_removal_spares_a_marker_while_its_request_record_is_unfinished(tmp_path):
+    """B18.3: :func:`_remove_marker_superseded_by` -- a request record still being published names no
+    token yet, so it does not confirm this pass's request in force: the marker the pass superseded
+    is left standing rather than removed on the strength of an unfinished record's prefix."""
+    root = tmp_path / "home"
+    root.mkdir()
+    marker = default_plugins._state(root, "repair-settled")
+    request = default_plugins._state(root, "provision-requested")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("rev-1\n\n", encoding="utf-8")
+    request.write_text("rev-1\ntok", encoding="utf-8")  # the write is still running
+    stood = default_plugins._standing_record(marker)
+    assert stood is not None
+    default_plugins._remove_marker_superseded_by(root, "tok", wait=1.0, stood=stood)
+    assert marker.exists(), "the marker was removed while the request record that named the pass was unfinished"
+    request.write_text("rev-1\ntok\n\n", encoding="utf-8")  # the write ended: the pass's request is in force
+    default_plugins._remove_marker_superseded_by(root, "tok", wait=1.0, stood=stood)
+    assert not marker.exists(), "the superseded marker was not removed once the request record was complete"
+
+
+def test_a_snapshot_names_only_a_complete_request_record(tmp_path):
+    """B18.3/N18.5: :func:`_request_generation` counts a request record's completeness, so two reads
+    of the same identity and token -- one unfinished, one complete -- are two generations; and
+    :func:`_snapshot_request` judges the request read after the records only when it is complete:
+    an unfinished record's prefix names no token the records could have answered."""
+    req = default_plugins._ProvisionRequest
+    root = tmp_path / "home"
+    root.mkdir()
+    records = {"settled": "rev-1\nrequest=tok\n\n", "repair-settled": None}
+    unfinished = req("readable", "rev-1", "tok", False)
+    complete = req("readable", "rev-1", "tok", True)
+    assert default_plugins._request_generation(unfinished) != default_plugins._request_generation(complete), \
+        "an unfinished request record and the same record completed read as one generation"
+    assert default_plugins._snapshot_request(root, unfinished, complete, records) == complete
+    assert default_plugins._snapshot_request(root, req("absent"), unfinished, records) is None, \
+        "the snapshot named the records' answer to an unfinished request record's prefix"
+
+
+def test_a_repair_settlement_removes_an_abandoned_unfinished_request_record(tmp_path, monkeypatch):
+    """B18.3: :func:`_settle_revision_locked` -- a request record left unfinished by a publisher that
+    is gone (its claim free) is removed by a repair settlement that holds the lock: its bytes can
+    state no precedence over the records, so the settlement establishes it by removing the record
+    and returns recorded, while a live publisher's unfinished record is left standing (B17.1)."""
+    import pm.environments
+    _children, _installs, _stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    request.write_text("rev-1\ntok", encoding="utf-8")  # abandoned: no terminator, no claim held
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-1")
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED, \
+        "the repair settlement over an abandoned unfinished request record was not recorded"
+    assert not request.exists(), "the abandoned unfinished request record was left standing"
+    assert default_plugins._request_outstanding(root) is False
