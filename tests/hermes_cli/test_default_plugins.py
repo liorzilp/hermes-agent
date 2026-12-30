@@ -5932,6 +5932,8 @@ def test_a_starts_withdrawal_spares_a_record_that_replaced_the_one_it_observed(t
     """B16.1: the start's withdrawal removes the record it observed standing before its mint and no
     other: a record that replaced that path meanwhile (another inode) is newer than the observation
     and stands, whatever its contents."""
+    import os
+
     import pm.environments
 
     _children, _installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
@@ -5940,7 +5942,9 @@ def test_a_starts_withdrawal_spares_a_record_that_replaced_the_one_it_observed(t
     marker.unlink(missing_ok=True)
     stamp.write_text("rev-2", encoding="utf-8")
     stood = default_plugins._standing_record(stamp)  # the record the start observes before its mint
-    stamp.write_text("rev-3", encoding="utf-8")  # a new inode replaces the path meanwhile
+    replacement = stamp.with_name(stamp.name + ".new")
+    replacement.write_text("rev-3", encoding="utf-8")  # the write a replacing publisher prepares
+    os.replace(replacement, stamp)  # another inode replaces the path meanwhile
     assert default_plugins._standing_record(stamp) != stood, \
         "the replacement did not put a new record at the path"
 
