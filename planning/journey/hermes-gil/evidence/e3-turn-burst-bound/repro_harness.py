@@ -652,7 +652,8 @@ async def run_fleet(url: str, window_s: int, fleet_size: int, timeout_s: float) 
 # ---------------------------------------------------------------- the conductor
 def spawn_worker(run_kind: str, events_path: Path, worker_log: Path, window_s: int,
                  admissions: int, workdir: Path) -> subprocess.Popen:
-    env = dict(os.environ)
+    from tools.environments.local import served_profile_child_env
+    env = served_profile_child_env(dict(os.environ))
     env['HERMES_TURN_PIPELINE_BOUND'] = '0' if run_kind == 'red' else str(LAW['semaphore_default_bound'])
     for knob in ('E3_STUB_CHUNK_KB', 'E3_STUB_DUTY_SLEEP_MS', 'E3_STUB_SEGMENTS'):
         if knob in os.environ:

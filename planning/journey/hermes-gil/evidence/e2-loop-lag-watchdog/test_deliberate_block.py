@@ -132,7 +132,8 @@ def run_deliberate_block_scenario(
         started.set()
         loop.run_forever()
 
-    loop_thread = threading.Thread(target=_loop_main, name=LOOP_THREAD_NAME, daemon=True)
+    from agent.memory_provider import spawn_context_thread
+    loop_thread = spawn_context_thread(_loop_main, name=LOOP_THREAD_NAME, daemon=True)
     loop_thread.start()
     assert started.wait(timeout=5.0), "loop thread never started"
     handle = handle_box["handle"]

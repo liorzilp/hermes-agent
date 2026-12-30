@@ -701,7 +701,8 @@ def start_loop_lag_watchdog(
                      "delta_ms": (ran["ran_at"] - scheduled_mono) * 1000.0,
                      "lag_dump_fired": dumped})
 
-    thread = threading.Thread(target=_watchdog, daemon=True, name=name)
+    from agent.memory_provider import spawn_context_thread
+    thread = spawn_context_thread(_watchdog, daemon=True, name=name)
     try:
         thread.start()
     except Exception:
