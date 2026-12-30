@@ -47,8 +47,10 @@ a new inode, and a record that is gone resolves the flag; a bare flag, recorded 
 stat could be taken, stands only while the record still cannot be read). A settlement record whose
 own bytes cannot be read or decoded leaves that precedence unanswered as well: the boot step defers
 the default rather than spawn over it, the state is owed, and a failed pass leaves the record
-standing; a decision reads each settlement record once, so a read that fails is the same answer to
-every question that decision asks. A record whose bytes are readable but not UTF-8 is named by a
+standing; each evidence snapshot a decision is taken from reads every settlement record once, so a
+read that fails is the same answer to every question that snapshot answers (the boot step confirms a
+verdict from a second snapshot and defers rather than spawn on one that changes under it). A record
+whose bytes are readable but not UTF-8 is named by a
 token derived from those bytes. A foreground pass that minted no request owns no record, stamp or
 failure backoff: it leaves the repair-settled marker and any settlement record exactly as they stand,
 publishes a plain stamp only where no settlement record exists -- by a non-replacing create, so a
@@ -65,8 +67,11 @@ therefore excludes every other replacement and removal: a settlement record a lo
 compares or removes is never replaced, withdrawn or deleted under it. It does not exclude creation: a
 publisher that could not take the lock may still create a record where none stands, naming the request
 it read there, so a holder's own removal spares a record that names the token the holder just minted
-(:func:`_mint_request_and_unlink_settlement`) and a failed pass deletes only the records its decision
-snapshot proves deletable (:func:`_invalidate_settlement`). A pass that minted a token
+and every record it did not observe standing before its mint -- an exclusive create's inode stands at
+the path, empty or part-written, before its text exists (:func:`_create_record`) -- as does a failed
+pass, which deletes only the records its decision snapshot proves deletable and that still stand as
+the records it observed before it minted (:func:`_mint_request_and_unlink_settlement`,
+:func:`_invalidate_settlement`). A pass that minted a token
 leaves a newer generation's settlement evidence (a record naming its request, a repair-owed line, a
 standing undecided flag) standing as well; an installation identity that cannot be read is unknown,
 not evidence that a record names another revision. While the repair tail is itself still owed --
@@ -526,6 +531,28 @@ def _undecided_holds(root: Path, fingerprint: str) -> bool:
     return fingerprint == f"{observed.st_ino}:{observed.st_mtime_ns}:{observed.st_size}"
 
 
+def _standing_record(path: Path) -> Optional[tuple]:
+    """What a settlement record path was when it was observed: the one record that stood there, as its
+    device, inode and status-change time -- None when no record stood there (or the path could not be
+    stat-ed). A record created after the observation is another inode, and even a recycled inode number
+    carries a fresh status-change time, so a record a publisher created since is told apart from the
+    one observed (:func:`_is_standing_record`)."""
+    try:
+        observed = os.stat(path)
+    except OSError:
+        return None
+    return (observed.st_dev, observed.st_ino, observed.st_ctime_ns)
+
+
+def _is_standing_record(path: Path, observed: tuple) -> bool:
+    """Whether the record at *path* is still the one *observed* (:func:`_standing_record`)."""
+    try:
+        now = os.stat(path)
+    except OSError:
+        return False
+    return (now.st_dev, now.st_ino, now.st_ctime_ns) == observed
+
+
 def _read_settlements(root: Path) -> dict[str, object]:
     """Read this installation's settlement records once, so every question one decision asks sees the
     same text of each record: the record's text (None when it is missing), or the exception that kept
@@ -656,7 +683,7 @@ def _request_provisioning(root: Path, wait: float = _STATE_LOCK_WAIT) -> Optiona
         if locked:
             return _mint_request(root)
         logger.debug("default plugins: machine lock busy; recording the provisioning request only if none stands")
-        return _mint_request_if_absent(root)
+        return _mint_request_if_absent(root, wait=wait)
 
 
 def _mint_request(root: Path) -> str:
@@ -669,18 +696,20 @@ def _mint_request(root: Path) -> str:
     return token
 
 
-def _withdraw_created_request(root: Path, path: Path, fd: int) -> None:
+def _withdraw_created_request(root: Path, path: Path, fd: int, *,
+                              wait: float = _STATE_LOCK_WAIT) -> None:
     """Withdraw the request record this pass created exclusively (:func:`_mint_request_if_absent`),
     and only while *path* still names that same inode. The created inode is held open by *fd*, so it
     cannot be reused; a newer pass's atomic replace puts a different inode at the path. The compare
-    and the unlink run in the machine-lock section every replace of the record takes, so a newer
-    record cannot land between the two; when the lock is held elsewhere the record is left standing
-    rather than risk withdrawing another pass's. Never raises."""
+    and the unlink run in the machine-lock section every replace of the record takes, waiting at
+    most *wait* for it (the pass's own remaining wait: an exceptional withdrawal is part of the pass);
+    a newer record cannot land between the two; when the lock is held elsewhere the record is left
+    standing rather than risk withdrawing another pass's. Never raises."""
     try:
         ours = os.fstat(fd)
     except OSError:
         return
-    with _settle_lock(_STATE_LOCK_WAIT) as locked:
+    with _settle_lock(wait) as locked:
         if not locked:  # cannot serialise the compare with a newer pass's replace: leave it standing
             logger.debug("default plugins: machine lock busy; leaving the created request record standing")
             return
@@ -696,7 +725,7 @@ def _withdraw_created_request(root: Path, path: Path, fd: int) -> None:
             logger.debug("default plugins: could not withdraw the created provisioning request", exc_info=True)
 
 
-def _mint_request_if_absent(root: Path) -> Optional[str]:
+def _mint_request_if_absent(root: Path, *, wait: float = _STATE_LOCK_WAIT) -> Optional[str]:
     """Mint this installation's provisioning request only where no request record stands, without the
     machine lock (another installer holds it), and return the token it minted -- or None when a record
     already stands (the holder's to retire) or when no non-replacing publication is available. The
@@ -706,13 +735,13 @@ def _mint_request_if_absent(root: Path) -> Optional[str]:
     replacing too, and where even that is unavailable the mint declines (None). A record a settlement
     is comparing and about to retire is therefore never replaced under it. An exclusive create whose
     write fails withdraws the record it created only while the path still names the created inode
-    (:func:`_withdraw_created_request`), never another pass's: when the withdrawal cannot be
-    serialised under the machine lock it leaves its own (possibly torn) record standing and still
-    returns None. That record may carry a complete identity or a partial token line: its token is no
-    minted token a settlement could have named (a settlement names the token it read from the request
-    record), so the request stands outstanding -- scoped to the revision it names, or to every
-    revision when it names none (:func:`_provisioning_requested`) -- and the boot step reads it as
-    owed."""
+    (:func:`_withdraw_created_request`, waiting at most *wait*), never another pass's: when the
+    withdrawal cannot be serialised under the machine lock it leaves its own (possibly torn) record
+    standing and still returns None. That record may carry a complete identity or a partial token
+    line: its token is no minted token a settlement could have named (a settlement names the token it
+    read from the request record), so the request stands outstanding -- scoped to the revision it
+    names, or to every revision when it names none (:func:`_provisioning_requested`) -- and the boot
+    step reads it as owed."""
     path = _state(root, _PROVISION_REQUESTED)
     identity = _identity_text()
     token = os.urandom(8).hex()
@@ -747,7 +776,7 @@ def _mint_request_if_absent(root: Path) -> Optional[str]:
             written += os.write(fd, payload[written:])
     except OSError:
         logger.debug("default plugins: could not write the provisioning request", exc_info=True)
-        _withdraw_created_request(root, path, fd)  # our inode only, never another pass's record
+        _withdraw_created_request(root, path, fd, wait=wait)  # our inode only, never another pass's record
         return None
     finally:
         os.close(fd)
@@ -851,13 +880,27 @@ def _request_outstanding(root: Path, records: Optional[dict] = None) -> bool:
         return True
 
 
+def _read_request(root: Path) -> _ProvisionRequest | OSError:
+    """The provisioning-request record as one decision's evidence holds it: its state
+    (:func:`_request_state`), or the ``OSError`` reading its bytes raised -- reported by
+    :func:`_provisioning_requested` as its own."""
+    try:
+        return _request_state(root)
+    except OSError as exc:
+        return exc
+
+
 def _provisioning_requested(root: Path, identity: Optional[str], records: Optional[dict] = None, *,
-                            wait: Optional[float] = None) -> bool:
+                            wait: Optional[float] = None,
+                            request: Optional[_ProvisionRequest | OSError] = None) -> bool:
     """Whether an outstanding provisioning request of this installation governs this revision: the
     ``provision-requested`` record is readable (an undecodable record included: its token is derived
     from its bytes), it names *identity* or is empty -- then scoped to this revision now that it is
     readable, as the marker is -- and no settlement record of this installation names its token as
-    superseded (:func:`_request_superseded`, over the *records* snapshot when given). An unknown
+    superseded (:func:`_request_superseded`, over the *records* snapshot when given). *request* is that
+    record's state read earlier, for a decision that reads the request before the *records* snapshot it
+    judges it against (:func:`_read_request`: the request was minted before the snapshot, so a
+    settlement it answered is in it); it is read here when not given. An unknown
     *identity* (None: this installation's identity cannot be read) matches every request record of
     this installation, as it matches every settlement record (:func:`_record_revision_matches`): a
     request naming the revision that could not be read still governs it. A record that names no
@@ -870,7 +913,10 @@ def _provisioning_requested(root: Path, identity: Optional[str], records: Option
     spawn); a request a settlement superseded is stale (left behind by a clear that failed) and
     supersedes nothing. A record that exists but cannot be read raises ``OSError``: its state is
     reported, never settled."""
-    request = _request_state(root)
+    if request is None:
+        request = _request_state(root)
+    elif isinstance(request, OSError):
+        raise request  # an unreadable request: reported here, where the question is asked
     if request.state == "absent":
         return False
     token = request.token or ""
@@ -891,26 +937,32 @@ def _provisioning_requested(root: Path, identity: Optional[str], records: Option
     return requested in ("", identity)
 
 
-def _unlink_settlement_superseded_by(root: Path, name: str, token: str) -> None:
+def _unlink_settlement_superseded_by(root: Path, name: str, token: str, *,
+                                     stood: Optional[tuple]) -> None:
     """Unlink the settlement record *name* that a start's fresh request *token* supersedes, and spare a
-    record that answers it. The caller holds the machine lock: no other participant replaces, removes
-    or retires a record that stands while it is held, and a publisher that could not take the lock
-    creates a record only where none stands (:func:`_publish_record`) -- it reads the fresh request
-    *token* and names it (:data:`_CONSUMED_PREFIX`). So a record that stands when it is read here and
-    names *token* answered this request and is newer than it: it is spared. A record whose contents
-    cannot be read is spared too (it may name the token), and a path that stands empty here is left
-    alone: a record that appears there afterwards was created where none stood, after this
-    observation, and is newer than the mint. Only a record observed standing and naming no token this
-    mint recorded is removed. Never raises: a record that cannot be unlinked must never keep the
-    installer from starting."""
+    record that answers it or that was created since the mint. *stood* is the record the caller
+    observed at this path before the mint, in the same machine-lock section (:func:`_standing_record`).
+    The lock excludes replacement and removal, not creation: a publisher that could not take it creates
+    a record only where none stood (:func:`_publish_record`), by a hard link or by an exclusive create
+    whose inode stands there empty -- or holding a prefix of its text -- until its write ends
+    (:func:`_create_record`). So a record at this path that is not the one observed is newer than the
+    mint: it may be naming *token* in a write still in progress, and it stands. A record whose contents
+    cannot be read is spared too (it may name the token; it is removed by no start, so the boot defers
+    over it -- settled-but-owed, spawning nothing -- for as long as it stays unreadable). Only the record observed standing before the
+    mint, still standing as that same record, and naming no token this mint recorded, is removed.
+    Never raises: a record that cannot be unlinked must never keep the installer from starting."""
     path = _state(root, name)
+    if stood is None:
+        return  # nothing stood here before the mint: a record there now is newer than it, so it stands
+    if not _is_standing_record(path, stood):
+        return  # gone or replaced since the observation: not the record this mint superseded
     try:
         text = _state_text(path)
     except _RECORD_UNREADABLE:
         logger.debug("default plugins: could not read the %s record to unlink it", name, exc_info=True)
         return  # contents unknown: it may name the fresh request, so it stands
     if text is None:
-        return  # nothing stands: a record created there since is newer than this mint, so it stands
+        return  # gone since the observation: nothing this mint superseded stands
     _record_identity, extras = _split_record(text)
     if _consumed_of(extras) == token:
         return  # a settlement that answered the fresh request: newer than the mint, stands
@@ -927,20 +979,24 @@ def _mint_request_and_unlink_settlement(root: Path) -> None:
     mint and the unlink run in one machine-lock section, so no settlement participant replaces or
     removes a settlement record between the two. The lock excludes replacement and removal, not
     creation: a settlement that could not take it publishes a record where none stands
-    (:func:`_publish_record`), and one that read this fresh token names it (:data:`_CONSUMED_PREFIX`)
-    -- a repair tail that answered this request is newer than it. The unlink therefore removes only the
-    records it reads standing that name no such token, and spares a record naming the token just
-    minted, one it cannot read, and a path that is empty when it looks
-    (:func:`_unlink_settlement_superseded_by`): a record that appeared there after the mint was
-    created where none stood and is newer than it. A lock another installer holds past the short wait
+    (:func:`_publish_record`) -- by a hard link or an exclusive create whose inode stands empty until
+    its write ends (:func:`_create_record`) -- and one that read this fresh token names it
+    (:data:`_CONSUMED_PREFIX`). So each settlement record is observed here before the mint
+    (:func:`_standing_record`) and the unlink removes only the record observed standing that still
+    stands as that same record and names no token the mint recorded: a record created there since,
+    one naming the token just minted, and one that cannot be read, all stand
+    (:func:`_unlink_settlement_superseded_by`). A lock another installer holds past the short wait
     does not hold the start: the mint then creates a record only over an absent one
     (:func:`_mint_request_if_absent`) and the settlement records are left standing -- the outstanding
     request supersedes them in the boot decision, which spawns, and the next start's section removes
     them. A mint that could not be recorded removes nothing: the standing deferral stands."""
     with _settle_lock(_STATE_LOCK_WAIT) as locked:
         token: Optional[str] = None
+        stood: dict[str, Optional[tuple]] = {}
         try:
             if locked:
+                for name in _SETTLEMENTS:
+                    stood[name] = _standing_record(_state(root, name))
                 token = _mint_request(root)
             else:
                 logger.debug("default plugins: machine lock busy; recording the start's obligation only if none stands")
@@ -950,7 +1006,7 @@ def _mint_request_and_unlink_settlement(root: Path) -> None:
         if not locked or token is None:
             return  # the lock or the request is not held: a removal here would not be exclusive
         for name in _SETTLEMENTS:
-            _unlink_settlement_superseded_by(root, name, token)
+            _unlink_settlement_superseded_by(root, name, token, stood=stood[name])
 
 
 def spawn_install(home: Optional[Path] = None) -> bool:
@@ -963,10 +1019,13 @@ def spawn_install(home: Optional[Path] = None) -> bool:
     before the backoff check, so the identity read that request needs happens on every spawn, a
     profile's creation included -- and then unlinks the settlement records the mint supersedes,
     best-effort, in the one machine-lock section :func:`_mint_request_and_unlink_settlement` takes for
-    the pair: a settlement that answered this fresh request in a record naming its token stands (it is
-    newer than the request), a start whose lock wait times out leaves the settlement records standing
-    (its minted request supersedes them) and a standing request supersedes a record that cannot be
-    unlinked, and every boot re-checks this step until a child settles the revision."""
+    the pair: a settlement that answered this fresh request in a record naming its token, one a
+    non-holder publisher created where none stood after the mint, and one that cannot be read, all
+    stand (the first two are newer than the request), a start whose lock wait times out leaves the
+    settlement records standing (its minted request supersedes them), a standing request supersedes a
+    record it could not unlink, and a record whose :data:`_REQUEST_UNDECIDED` flag still holds defers
+    the boot before any spawn (:func:`_undecided_standing`); every boot re-checks this step until a
+    child settles the revision."""
     from hermes_cli._launchers import runtime_command
     from hermes_cli._subprocess_compat import windows_detach_flags_without_breakaway, windows_detach_popen_kwargs
     from hermes_cli.memory_provider_migration import _failed_recently
@@ -1016,7 +1075,8 @@ def _run_child() -> int:
         return 1
 
 
-def _invalidate_settlement(root: Path, records: Optional[dict] = None) -> None:
+def _invalidate_settlement(root: Path, records: Optional[dict] = None,
+                           stood: Optional[dict] = None) -> None:
     """End this installation's settlement for the boot step: unlink the settlement records this decision
     observed present and proven deletable in *records* (:func:`_read_settlements`; read now when not
     given), one on its own so a failed unlink cannot keep the other in place. Only what the decision
@@ -1024,11 +1084,14 @@ def _invalidate_settlement(root: Path, records: Optional[dict] = None) -> None:
     not take the machine lock created after this decision -- is left standing, and so is a record whose
     contents the snapshot could not determine (it may name a provisioning request), and a record that
     names one (:data:`_CONSUMED_PREFIX`): that settlement consumed the request, so it is newer than the
-    request and survives the pass's failure. The provisioning request the pass recorded
-    (:func:`_request_provisioning`) is the durable obligation: a settlement record that cannot be
-    unlinked does not name the request's token, so the boot step reads it as superseded by that request
-    and the default stays owed. This is bookkeeping around the pass's own outcome and never decides it:
-    an OSError here is logged, not raised."""
+    request and survives the pass's failure. *stood*, when given, is each record as the pass observed
+    it before it minted (:func:`_standing_record`): a record that is not that observed record was
+    created since the mint -- by a publisher the lock did not exclude, whose inode may still be
+    carrying its text -- and is newer than the pass's request, so it stands. The provisioning request
+    the pass recorded (:func:`_request_provisioning`) is the durable obligation: a settlement record
+    that cannot be unlinked does not name the request's token, so the boot step reads it as superseded
+    by that request and the default stays owed. This is bookkeeping around the pass's own outcome and
+    never decides it: an OSError here is logged, not raised."""
     if records is None:
         records = _read_settlements(root)
     for name in _SETTLEMENTS:
@@ -1040,6 +1103,10 @@ def _invalidate_settlement(root: Path, records: Optional[dict] = None) -> None:
         _record_identity, extras = _split_record(contents if isinstance(contents, str) else None)
         if _consumed_of(extras) is not None:
             continue  # a settlement that names a request consumed it: it is newer than that request
+        if stood is not None:
+            observed = stood.get(name)
+            if observed is None or not _is_standing_record(_state(root, name), observed):
+                continue  # created since the pass minted: newer than its request, so it stands
         try:
             _state(root, name).unlink(missing_ok=True)
         except OSError:
@@ -1114,7 +1181,8 @@ def _newer_outcome_stands(root: Path, request: Optional[str], records: Optional[
     return (current.token or "") != request
 
 
-def _end_failed_pass(root: Path, request: Optional[str] = None, *, wait: float = _STATE_LOCK_WAIT) -> None:
+def _end_failed_pass(root: Path, request: Optional[str] = None, *, wait: float = _STATE_LOCK_WAIT,
+                     stood: Optional[dict] = None) -> None:
     """The settlement a failed pass leaves: its previous settlement invalidated and the failure
     backoff recorded, in one machine-lock section -- unless a newer outcome stands over this pass
     (:func:`_newer_outcome_stands`, from positive evidence: a newer pass has minted its own request
@@ -1129,19 +1197,21 @@ def _end_failed_pass(root: Path, request: Optional[str] = None, *, wait: float =
     deletable: it leaves standing every settlement record that names a provisioning request (a
     settlement a publisher that could not take the lock created after the observation names the request
     it consumed -- this pass's own request -- so it is newer than that request and survives the pass's
-    failure), every record the snapshot did not observe, and every record whose contents the snapshot
-    could not determine. Only a publisher holding the machine lock deletes at all: a failed pass whose
-    wait timed out (or whose lock is unusable) leaves the settlement records standing and records only
-    its backoff. The pass's provisioning request still stands outstanding over whatever record survives,
-    so the boot step neither settles nor spawns outside the backoff. Never raises, so the pass's own
-    exception is the one that propagates."""
+    failure), every record the snapshot did not observe, every record whose contents the snapshot
+    could not determine, and, when *stood* is given (the pass's observation of each record before it
+    minted: :func:`_standing_record`), every record created after that observation. Only a publisher
+    holding the machine lock deletes at all: a failed pass whose wait timed out (or whose lock is
+    unusable) leaves the settlement records standing and records only its backoff. The pass's
+    provisioning request still stands outstanding over whatever record survives, so the boot step
+    neither settles nor spawns outside the backoff. Never raises, so the pass's own exception is the
+    one that propagates."""
     try:
         with _settle_lock(wait) as locked:
             records = _read_settlements(root)
             if _newer_outcome_stands(root, request, records):
                 return
             if locked:
-                _invalidate_settlement(root, records)
+                _invalidate_settlement(root, records, stood)
             else:
                 logger.debug("default plugins: machine lock busy; the failed pass leaves the settlement "
                              "records standing")
@@ -1159,15 +1229,17 @@ def _names_inode(path: Path, fd: int) -> bool:
     return (current.st_dev, current.st_ino) == (ours.st_dev, ours.st_ino)
 
 
-def _withdraw_created(path: Path, fd: int, *, locked: bool) -> None:
+def _withdraw_created(path: Path, fd: int, *, locked: bool,
+                      wait: float = _STATE_LOCK_WAIT) -> None:
     """Withdraw the record created exclusively at *path* -- and only while the path still names the
     inode *fd* holds: a record that replaced the path meanwhile has another inode and stands. The
     compare and the unlink run in the machine-lock section every settlement record's write, replacement,
     removal and withdrawal takes (a start's or a foreground pass's removal, a failed pass's
     invalidation, a settlement's retirement, another withdrawal), so no participant can remove or
-    replace the path between the two; a publisher that holds no lock takes it for the withdrawal and
-    leaves its own (possibly torn) record standing when the lock is held elsewhere rather than risk
-    withdrawing another publisher's. Never raises."""
+    replace the path between the two; a publisher that holds no lock takes it for the withdrawal,
+    waiting at most *wait* (the pass's own remaining wait: an exceptional withdrawal is part of the
+    pass), and leaves its own (possibly torn) record standing when the lock is held elsewhere rather
+    than risk withdrawing another publisher's. Never raises."""
     try:
         ours = os.fstat(fd)
     except OSError:
@@ -1188,14 +1260,15 @@ def _withdraw_created(path: Path, fd: int, *, locked: bool) -> None:
     if locked:
         compare_and_unlink()
         return
-    with _settle_lock(_STATE_LOCK_WAIT) as taken:
+    with _settle_lock(wait) as taken:
         if not taken:  # cannot serialise the compare with a replace: leave the record standing
             logger.debug("default plugins: machine lock busy; leaving the created record %s standing", path)
             return
         compare_and_unlink()
 
 
-def _create_record(path: Path, text: str, *, locked: bool) -> bool:
+def _create_record(path: Path, text: str, *, locked: bool,
+                   wait: float = _STATE_LOCK_WAIT) -> bool:
     """Create the record *path* with *text* only where no record stands -- never replacing one that is
     there: the complete text goes to a temporary file that is hard-linked into place (``os.link``
     fails with ``FileExistsError`` rather than replacing a record), or is created exclusively
@@ -1204,9 +1277,9 @@ def _create_record(path: Path, text: str, *, locked: bool) -> bool:
     hard links and no exclusive create: the caller declines rather than replace a standing record),
     and when the write fails: a failed write withdraws the inode it created and no other -- compared
     with the descriptor's own inode under the machine lock (*locked*: held by the caller), so a record
-    that landed at the path meanwhile stands (:func:`_withdraw_created`). A create whose inode is no
-    longer the one at the path when its write completes has published nothing either (a record that
-    arrived meanwhile wins). Never raises."""
+    that landed at the path meanwhile stands (:func:`_withdraw_created`, waiting at most *wait*). A
+    create whose inode is no longer the one at the path when its write completes has published nothing
+    either (a record that arrived meanwhile wins). Never raises."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -1246,7 +1319,7 @@ def _create_record(path: Path, text: str, *, locked: bool) -> bool:
     except OSError:
         logger.debug("default plugins: could not write the record it created at %s", path, exc_info=True)
         try:
-            _withdraw_created(path, fd, locked=locked)  # the inode created exclusively above, and no other
+            _withdraw_created(path, fd, locked=locked, wait=wait)  # the inode created exclusively above, and no other
         finally:
             os.close(fd)  # the descriptor is held for the withdrawal's compare and closed on every path
         return False
@@ -1257,20 +1330,23 @@ def _create_record(path: Path, text: str, *, locked: bool) -> bool:
     return stood
 
 
-def _publish_record(path: Path, text: str, *, locked: bool) -> bool:
+def _publish_record(path: Path, text: str, *, locked: bool,
+                    wait: float = _STATE_LOCK_WAIT) -> bool:
     """Publish *text* as the settlement record at *path*: created where no record stands, replaced
     where one does and this publisher holds the machine lock (*locked*). A publisher that could not
     take the lock replaces nothing -- a record that stands is left exactly as it is -- and a create
     never replaces one that arrived meanwhile: a record that landed after this publication's decision
     wins, and this publication declines (False) rather than overwrite it. A record whose contents
-    cannot be read is left as it stands too. Never raises for a record it could not publish."""
+    cannot be read is left as it stands too. A create's failed write withdraws its inode under the
+    machine lock waiting at most *wait* (:func:`_create_record`). Never raises for a record it could
+    not publish."""
     try:
         standing = _state_text(path)
     except _RECORD_UNREADABLE:
         logger.debug("default plugins: could not read %s to publish it", path, exc_info=True)
         return False
     if standing is None:
-        return _create_record(path, text, locked=locked)  # created, never replaced
+        return _create_record(path, text, locked=locked, wait=wait)  # created, never replaced
     if not locked:
         return False  # a record stands and this publisher may not replace it
     try:
@@ -1293,7 +1369,8 @@ def _record_names_revision(path: Path, identity: str) -> bool:
     return text is not None and (record_identity or "") in ("", identity)
 
 
-def _write_settled(root: Path, request: Optional[str] = None, *, locked: bool = True) -> bool:
+def _write_settled(root: Path, request: Optional[str] = None, *, locked: bool = True,
+                   wait: float = _STATE_LOCK_WAIT) -> bool:
     """Publish this revision's settled stamp plainly -- it names this installation's identity with no
     repair-owed line and, when the pass recorded a provisioning request, that request's token as
     superseded (the settlement is newer than the request it answers, whatever its unlink leaves
@@ -1313,8 +1390,8 @@ def _write_settled(root: Path, request: Optional[str] = None, *, locked: bool = 
         return False
     text = _settled_text(_identity_text(), owed=False, consumed=request)
     if records["settled"] is None:
-        return _publish_plain_stamp(root, text, locked=locked)
-    return _publish_record(_state(root, "settled"), text, locked=locked)
+        return _publish_plain_stamp(root, text, locked=locked, wait=wait)
+    return _publish_record(_state(root, "settled"), text, locked=locked, wait=wait)
 
 
 def _settlement_publishable(root: Path, request: str, records: dict) -> bool:
@@ -1352,18 +1429,20 @@ def _settlement_publishable(root: Path, request: str, records: dict) -> bool:
     return True
 
 
-def _publish_plain_stamp(root: Path, text: str, *, locked: bool = True) -> bool:
+def _publish_plain_stamp(root: Path, text: str, *, locked: bool = True,
+                         wait: float = _STATE_LOCK_WAIT) -> bool:
     """Publish a settled stamp only where none stands, without replacing one that is there: the
     complete text is created by hard link, or by an exclusive create where the filesystem has no hard
     links (:func:`_create_record`). A failed write withdraws the inode it created only while the path
     still names it and only in the machine-lock section every settlement-path mutator takes (*locked*:
-    the caller already holds it; a publisher that holds no lock takes it for the withdrawal and leaves
-    its own torn record standing when the lock is held elsewhere, :func:`_withdraw_created`). False
-    when a stamp already stands -- a settlement that landed after the caller observed none is never
-    replaced -- when its exclusive create lost the path to a record that replaced the torn inode while
-    it wrote, and when no create is available (no hard links and no exclusive create: the publication
-    declines rather than replace a record). Never raises for a stamp that is there."""
-    return _create_record(_state(root, "settled"), text, locked=locked)
+    the caller already holds it; a publisher that holds no lock takes it for the withdrawal, waiting
+    at most *wait*, and leaves its own torn record standing when the lock is held elsewhere,
+    :func:`_withdraw_created`). False when a stamp already stands -- a settlement that landed after the
+    caller observed none is never replaced -- when its exclusive create lost the path to a record that
+    replaced the torn inode while it wrote, and when no create is available (no hard links and no
+    exclusive create: the publication declines rather than replace a record). Never raises for a stamp
+    that is there."""
+    return _create_record(_state(root, "settled"), text, locked=locked, wait=wait)
 
 
 def _settle_clean(root: Path, request: Optional[str], *, wait: float) -> None:
@@ -1398,7 +1477,8 @@ def _settle_clean(root: Path, request: Optional[str], *, wait: float) -> None:
         if request is None:  # a pass that minted nothing owns nothing
             if _settlement_record_exists(root):  # a settlement record stands: no stamp to publish
                 return
-            if not _publish_plain_stamp(root, _settled_text(_identity_text(), owed=False), locked=locked):
+            if not _publish_plain_stamp(root, _settled_text(_identity_text(), owed=False), locked=locked,
+                                        wait=wait):
                 return  # a settlement landed after the observation: it stands
             if not locked:  # another installer holds the lock: the request stands until its own pass settles
                 logger.debug("default plugins: machine lock busy; leaving the provisioning request standing")
@@ -1407,9 +1487,9 @@ def _settle_clean(root: Path, request: Optional[str], *, wait: float) -> None:
                 _clear_backoff(root)
             return
         if locked:
-            _write_settled(root, request)  # created where no stamp stands, replaced where one does: this pass holds the lock
+            _write_settled(root, request, wait=wait)  # created where no stamp stands, replaced where one does: this pass holds the lock
         else:  # could not take the lock: a stamp that stands is left exactly as it is, one is created where none does
-            _write_settled(root, request, locked=False)
+            _write_settled(root, request, locked=False, wait=wait)
         if not locked:  # another installer holds the lock: the request stands until its own pass settles
             logger.debug("default plugins: machine lock busy; leaving the provisioning request standing")
             return
@@ -1418,24 +1498,33 @@ def _settle_clean(root: Path, request: Optional[str], *, wait: float) -> None:
             _clear_backoff(root)
 
 
-def _remove_marker_superseded_by(root: Path, request: str, *, wait: Optional[float] = None) -> None:
+def _remove_marker_superseded_by(root: Path, request: str, *, wait: Optional[float] = None,
+                                 stood: Optional[tuple]) -> None:
     """Remove the repair-settled marker a foreground pass that minted *request* superseded: the marker
-    that stood before its mint and names no provisioning request of its own. Runs in the machine-lock
-    section every settlement writer takes -- the mint, a repair settlement's publication and the
-    withdrawal of a torn stamp included -- waiting at most *wait* (the caller's own lock budget; the
-    pass's wait when it calls this) -- so a marker a newer settlement published is never removed: a
-    marker that names a request (a settlement that answered this mint, or a stale one: not this pass's
-    to remove), one whose :data:`_REQUEST_UNDECIDED` flag still holds (:func:`_undecided_holds`), and
-    one whose contents cannot be read are left standing, and so is the marker when this pass's request
-    is no longer the record in force (a newer pass minted its own, or a settlement retired this one) or
-    the lock could not be taken. The minted request already supersedes the marker in the boot decision,
-    so a marker left standing never keeps a deferred default deferred. Bookkeeping: never raises."""
+    *stood* observed before the pass minted (:func:`_standing_record`), when it names no provisioning
+    request of its own. Runs in the machine-lock section every settlement writer takes -- the mint, a
+    repair settlement's publication and the withdrawal of a torn stamp included -- waiting at most
+    *wait* (the caller's own lock budget; the pass's wait when it calls this) -- so a marker a newer
+    settlement published is never removed: a marker that names a request (a settlement that answered
+    this mint, or a stale one: not this pass's to remove), one whose :data:`_REQUEST_UNDECIDED` flag
+    still holds (:func:`_undecided_holds`), one whose contents cannot be read are left standing, and so
+    is a marker that is not the record observed before the mint -- a non-holder repair publishes a
+    marker where none stood (:func:`_publish_record`), by a hard link or an exclusive create whose
+    inode may still be carrying its text, so a marker created since the observation is newer than the
+    mint and stands. Also left standing: the marker when this pass's request is no longer the record
+    in force (a newer pass minted its own, or a settlement retired this one) or the lock could not be
+    taken. The minted request already supersedes the marker in the boot decision, so a marker left
+    standing never keeps a deferred default deferred. Bookkeeping: never raises."""
     try:
         with _settle_lock(_STATE_LOCK_WAIT if wait is None else wait) as locked:
             if not locked:  # cannot exclude a settlement's publication: leave the marker standing
                 logger.debug("default plugins: machine lock busy; leaving the repair-settled marker standing")
                 return
+            if stood is None:
+                return  # nothing stood here before the mint: a marker there now is newer, so it stands
             marker = _state(root, "repair-settled")
+            if not _is_standing_record(marker, stood):
+                return  # gone, or created or replaced since the observation: newer than the mint
             try:
                 text = _state_text(marker)
             except _RECORD_UNREADABLE:
@@ -1473,10 +1562,13 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
     (:func:`_request_provisioning`) with a fresh token before it touches the settlement, and until a
     settlement record names that request's token (:data:`_CONSUMED_PREFIX`) the request stands over
     any settlement record -- a repair-settled marker or a settled stamp, even one that cannot be
-    unlinked. It then removes the repair-settled marker that stood before its mint, in the
+    unlinked. It observes the settlement records before it mints (:func:`_standing_record`), then
+    removes the repair-settled marker that stood before its mint, in the
     machine-lock section every settlement writer takes, when it minted a request -- sparing a marker
-    that names a request, one carrying an undecided flag, one whose contents cannot be read, and one
-    standing once this pass's request is no longer in force
+    that names a request, one carrying an undecided flag that still holds, one whose contents cannot
+    be read, one that is not the record observed before the mint (a non-holder repair's publication
+    created where none stood: its inode may still be carrying its text), and one standing once this
+    pass's request is no longer in force
     (:func:`_remove_marker_superseded_by`): a pass that minted nothing owns no record. An owed pass leaves the request outstanding over whatever
     record survives and the backoff governing the next attempt; a clean pass writes the settled stamp
     naming the request it answers, and retires that request and the backoff only while the request
@@ -1504,15 +1596,17 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
     root = Path(dependency_home_root())
     rerun = _state(root, "rerun")
     request: Optional[str] = None
+    stood: dict[str, Optional[tuple]] = {}
     try:
         # Provisioning is requested now, and the repair deferral is repair-only: the request is
         # recorded first, so it stands even when the repair-settled marker or a settled stamp cannot
         # be unlinked, and the boot step reads this revision as unsettled from here on -- an owed
         # outcome below leaves the backoff, not a lingering settlement, governing the next attempt. A
         # clean pass answers its request in the settled stamp it writes.
+        stood = {name: _standing_record(_state(root, name)) for name in _SETTLEMENTS}
         request = _request_provisioning(root, wait=wait)
         if request is not None:  # a pass that minted nothing owns no settlement record to touch
-            _remove_marker_superseded_by(root, request, wait=wait)
+            _remove_marker_superseded_by(root, request, wait=wait, stood=stood["repair-settled"])
         while True:
             started = time.time()
             outcome = install_defaults_all_homes(say=say, wait=wait)
@@ -1520,12 +1614,12 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
                 break
         if outcome["owed"]:
             # A later pass (a profile created after this revision settled) can fail too: owed again.
-            _end_failed_pass(root, request, wait=wait)
+            _end_failed_pass(root, request, wait=wait, stood=stood)
             return outcome
         _settle_clean(root, request, wait=wait)
     except TimeoutError as exc:
         if not _is_lock_timeout(exc):
-            _end_failed_pass(root, request, wait=wait)
+            _end_failed_pass(root, request, wait=wait, stood=stood)
         raise
     except BaseException:
         # A pass that raises (a broken profiles dir, an interrupt) still owns provisioning: the
@@ -1533,7 +1627,7 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
         # must not survive it, or provisioning_owed() would stay False and no later boot would retry.
         # The settlement is invalidated before the backoff is recorded, so the failure stamp cannot
         # keep the completed stamp and cannot mask this exception.
-        _end_failed_pass(root, request, wait=wait)
+        _end_failed_pass(root, request, wait=wait, stood=stood)
         raise
     return outcome
 
@@ -1748,12 +1842,13 @@ def provisioning_owed(identity: Optional[str] = None) -> bool:
         if _repair_tail_owed():
             return True
         root = Path(dependency_home_root())
+        request = _read_request(root)  # read before the settlement records it is judged against
         records = _read_settlements(root)
         stamp = records["settled"]
         settled, owed, _consumed, _undecided = _read_settled(stamp if isinstance(stamp, str) else None)
         if _undecided_standing(root, identity, records):
             return True
-        if _provisioning_requested(root, identity, records):
+        if _provisioning_requested(root, identity, records, request=request):
             return True
         if identity is None:
             return True  # an unknown identity confirms no stamp as this revision's: the state is owed
@@ -1776,19 +1871,29 @@ def step_install_default_plugins() -> dict:
     read (unreadable, or not UTF-8) (:func:`_undecided_standing`, asked before an outstanding
     request: a newer request, or the request record gone, resolves the flag, while a request record
     that is readable again still matches a flag naming its inode, modification time and size).
-    The decision reads each settlement record once (:func:`_read_settlements`), after an empty
-    marker has been scoped and not before: the scoping is decided from an earlier read, re-reads the
-    marker in its machine-lock section, and the decision then reads the settlement records again, so a
-    settlement that landed meanwhile -- a repair that answered a fresh request in both records
-    included -- is judged by the decision instead of the older observation (one snapshot for the whole
-    decision: a record that cannot be read at that instant answers every question of the decision the
-    same way -- a boot over it defers, spawning nothing, until the record is readable or gone: an
+    Each decision is taken from one evidence snapshot -- the provisioning-request record read first,
+    then the settlement records (:func:`_read_settlements`) -- after an empty marker has been scoped
+    and not before: the scoping is decided from an earlier read, re-reads the marker in its
+    machine-lock section, and the decision then reads the request before the settlement records it
+    judges it against (:func:`_read_request`), so a request the decision reads was minted before
+    those records: a settlement that answered it -- a repair that wrote both records included -- is
+    in them, and a record that cannot be read at that instant answers every question of the decision
+    the same way (a boot over it defers, spawning nothing, until the record is readable or gone: an
     unreadable settlement record, or an unreadable, un-unlinkable marker over a newer outstanding
-    request, holds the boot at settled-but-owed for as long as it stays unreadable). A plain settled
-    stamp of this installation naming this revision returns ``{"ok": True}``.
-    Its lock sections (the marker scoping and an empty request record's scoping) draw on one
-    :data:`_STATE_LOCK_WAIT` budget: each waits at most what is left of it (the lock helper's own
-    one-second floor aside).
+    request, holds the boot at settled-but-owed for as long as it stays unreadable). The verdict is
+    confirmed by a second snapshot taken after it, and re-taken while it changes (at most three), so
+    a settlement that landed between the two reads -- a request minted and answered in between
+    included -- decides the boot instead of the older observation: three snapshots of which no two in
+    a row agree defer the boot (settled-but-owed, nothing spawned) rather than spawn unconfirmed. A
+    plain settled stamp of this installation naming this revision returns ``{"ok": True}``.
+    A settled stamp that cannot be read is reported (its ``OSError``, as the unusable-cache contract
+    asks) as ``{"ok": False, "error": ..., "owed": True}``, after an empty marker has been scoped
+    (which the earlier step raised before): the boot retries on a later start all the same.
+    Its lock sections (the marker scoping, an empty request record's scoping, and an exceptional
+    withdrawal inside one) draw on one :data:`_STATE_LOCK_WAIT` budget, requested: each asks for at
+    most what is left of it, while the lock helper floors every wait it is asked for at one second, so
+    a step that waits on a held lock takes that floor per wait -- its elapsed time can outlast the
+    budget it asked for.
     An outstanding provisioning request (:func:`_provisioning_requested`: a pass that took provisioning
     over and has not settled) supersedes either record -- a repair-settled marker or a settled stamp,
     even one that could not be unlinked -- so the step falls through to the installer. An owed start
@@ -1843,31 +1948,50 @@ def step_install_default_plugins() -> dict:
                                                                    undecided=_undecided_of(scoped_extras)))
             except OSError:  # an unwritable cache keeps the empty marker matching any revision
                 logger.debug("default plugins: could not scope the repair-settled marker", exc_info=True)
-        # The decision reads every settlement record once, after the scoping: a settlement that landed
-        # meanwhile -- a repair that answered a fresh request in both records included -- is what it
-        # judges, never the older observation the scoping was decided from.
-        records = _read_settlements(root)
-        stamp = records["settled"]
-        if isinstance(stamp, OSError):  # an unreadable stamp's error is reported (the unusable-cache contract)
-            raise stamp
-        # A stamp whose bytes are not UTF-8 decides nothing here; the undecided flag below is asked.
-        settled, owed, _consumed, _undecided = _read_settled(stamp if isinstance(stamp, str) else None)
-        marker_text = records["repair-settled"]
-        # An unreadable marker decides nothing here either: the undecided flag below is asked.
-        repair, _extras = _split_record(marker_text if isinstance(marker_text, str) else None)
-        if _undecided_standing(root, identity, records):
-            # A settlement that could not name the request it supersedes (an unreadable record it
-            # could not remove), while that same record is still there: the request's precedence is
-            # undecided, so the deferral stands. A settlement record whose own contents cannot be read
-            # leaves the question unanswered as well: the boot defers over it -- settled-but-owed,
-            # spawning nothing -- until the record is readable or gone.
-            return {"ok": True, "owed": True}
-        if not _provisioning_requested(root, identity, records, wait=wait_left()):
-            # an outstanding request supersedes either record
-            if settled is not None and settled == identity:
-                return {"ok": True, "owed": True} if owed else {"ok": True}
-            if repair is not None and _record_revision_matches(repair, identity):
+        # A decision is taken from an evidence snapshot -- the provisioning-request record read first,
+        # then the settlement records -- and confirmed by a second snapshot taken after it: a request
+        # the decision reads was minted before the settlement records it is judged against, so a
+        # settlement that answered it (a repair that wrote both records, included) is in them, and a
+        # settlement that landed in between is judged by the confirming snapshot. At most three:
+        # the first verdict and the one that confirms it, re-taken while it changes.
+        def decision() -> Optional[dict]:
+            """This step's verdict from one snapshot, None when the boot has to provision."""
+            request = _read_request(root)
+            records = _read_settlements(root)
+            stamp = records["settled"]
+            if isinstance(stamp, OSError):  # an unreadable stamp's error is reported (the unusable-cache contract)
+                raise stamp
+            # A stamp whose bytes are not UTF-8 decides nothing here; the undecided flag below is asked.
+            settled, owed, _consumed, _undecided = _read_settled(stamp if isinstance(stamp, str) else None)
+            marker_text = records["repair-settled"]
+            # An unreadable marker decides nothing here either: the undecided flag below is asked.
+            repair, _extras = _split_record(marker_text if isinstance(marker_text, str) else None)
+            if _undecided_standing(root, identity, records):
+                # A settlement that could not name the request it supersedes (an unreadable record it
+                # could not remove), while that same record is still there: the request's precedence is
+                # undecided, so the deferral stands. A settlement record whose own contents cannot be
+                # read leaves the question unanswered as well: the boot defers over it --
+                # settled-but-owed, spawning nothing -- until the record is readable or gone.
                 return {"ok": True, "owed": True}
+            if not _provisioning_requested(root, identity, records, wait=wait_left(), request=request):
+                # an outstanding request supersedes either record
+                if settled is not None and settled == identity:
+                    return {"ok": True, "owed": True} if owed else {"ok": True}
+                if repair is not None and _record_revision_matches(repair, identity):
+                    return {"ok": True, "owed": True}
+            return None
+
+        verdicts: list[Optional[dict]] = []
+        for _ in range(3):
+            verdict = decision()
+            if verdicts and verdicts[-1] == verdict:
+                break
+            verdicts.append(verdict)
+        else:  # three snapshots, no two in a row agreeing: the state changed under the boot, so it defers
+            return {"ok": True, "owed": True}
+        verdict = verdicts[-1]
+        if verdict is not None:
+            return verdict
         return {"ok": True, "spawned": spawn_install(), "owed": True}
     except (OSError, ValueError) as exc:  # unreadable profiles dir, failed spawn: still owed, retried next boot
         return {"ok": False, "error": str(exc), "owed": True}
