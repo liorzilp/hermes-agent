@@ -952,17 +952,17 @@ def _unlink_settlement_superseded_by(root: Path, name: str, token: str, *,
     mint, still standing as that same record, and naming no token this mint recorded, is removed.
     Never raises: a record that cannot be unlinked must never keep the installer from starting."""
     path = _state(root, name)
-    if stood is None:
-        return  # nothing stood here before the mint: a record there now is newer than it, so it stands
-    if not _is_standing_record(path, stood):
-        return  # gone or replaced since the observation: not the record this mint superseded
     try:
         text = _state_text(path)
     except _RECORD_UNREADABLE:
         logger.debug("default plugins: could not read the %s record to unlink it", name, exc_info=True)
         return  # contents unknown: it may name the fresh request, so it stands
     if text is None:
-        return  # gone since the observation: nothing this mint superseded stands
+        return  # nothing stands here now: nothing this mint superseded to remove
+    if stood is None:
+        return  # nothing stood here before the mint: a record there now is newer than it, so it stands
+    if not _is_standing_record(path, stood):
+        return  # gone or replaced since the observation: not the record this mint superseded
     _record_identity, extras = _split_record(text)
     if _consumed_of(extras) == token:
         return  # a settlement that answered the fresh request: newer than the mint, stands
