@@ -47,6 +47,11 @@ class WorkerPersistenceError(RuntimeError):
     pass
 
 
+# Worker receipt budget: one call waits this long for the owner's JSON-RPC reply (the owner's
+# receipt). I9 joins a timeout to its episode by key; the value itself is unchanged.
+RECEIPT_TIMEOUT_S = 20.0
+
+
 def _caller_summary(limit=8):
     """module:function:line of the frames above this store (its own frames skipped), never
     locals or argument values: best-effort callers swallow the guard's raise (#139029)."""
@@ -179,10 +184,23 @@ class WorkerRPC:
                            method, threading.current_thread().name, _caller_summary())
             raise WorkerPersistenceError('synchronous_rpc_on_event_loop')
         from websockets.exceptions import ConnectionClosed
+        from gateway.stall_instruments import episode_log, worker_receipt_key
         with self.lock:
             self.request_id += 1
             request_id = self.request_id
+            # I9: this receipt episode's key -- the same key the owner's worker.persist arrived /
+            # receipt lines carry (session id + execution id + sequence).
+            kind = method.rsplit('.', 1)[-1] if isinstance(method, str) else '?'
+            key = worker_receipt_key(params, kind)
             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
+            # The initiating line must not be dropped by the default root level for the startup calls
+            # a fresh worker makes before any logging configuration exists (worker.adopt /
+            # worker.register), so those are WARNING. Routine persist/journal awaits are INFO: once the
+            # worker has built its agent the root logger also writes WARNING+ to errors.log, which
+            # must not fill with normal traffic.
+            startup_call = method in ('worker.adopt', 'worker.register')
+            episode_log(logger, logging.WARNING if startup_call else logging.INFO,
+                        'worker_receipt', 'await', key, method=method, rpc_id=request_id)
             try:
                 link = self._connection()
                 try:
@@ -194,7 +212,18 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                response = link.receive(RECEIPT_TIMEOUT_S)
+            except TimeoutError as exc:
+                self._drop()
+                # Only the receipt wait is a receipt timeout; a dial / identify / handshake timeout
+                # (query_identify timeout=5, connect open_timeout=5) is not this episode's outcome.
+                if str(exc) != 'worker_receipt_timeout':
+                    raise
+                # I9: the late outcome of the await line above (same key; the owner's receipt line
+                # may still follow when the stalled loop recovers).
+                episode_log(logger, logging.WARNING, 'worker_receipt', 'timeout', key,
+                            method=method, rpc_id=request_id, waited_s=RECEIPT_TIMEOUT_S)
+                raise
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()

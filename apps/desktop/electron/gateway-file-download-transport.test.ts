@@ -205,7 +205,8 @@ test('cookie transport preserves the session, waits for the dialog without a dea
         url: 'https://gateway.example/file',
         session,
         useSessionCookies: true,
-        redirect: 'follow'
+        redirect: 'follow',
+        headers: { 'X-Hermes-Request-Id': expect.stringMatching(/^dt-/) }
       })
       expect(options.session).toBe(session)
 

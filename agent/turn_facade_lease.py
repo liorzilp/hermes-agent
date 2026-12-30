@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.agent_init_session import agent_interface
+from gateway.stall_instruments import episode_key, episode_log
 from process_identity import holder_namespace_token
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
@@ -47,6 +48,9 @@ class DurableTurnLease:
         self.persistence = persistence  # the owner's interface handle; None when ``db`` is a client store
         self.session_id = session_id  # id at admission; release always targets this row
         self.holder = holder
+        # I9: the episode key of this lease (session id + holder, i.e. pid/turn id). Every lease
+        # outcome line prints it, so a late refresh failure joins the admission line.
+        self.episode_key = episode_key(session_id, holder)
         # Wall clock, same as the row's expires_at, never later than it: the row's committed expiry at
         # admission, then a timestamp taken BEFORE each successful renewal (the store stamps expiry
         # before its lock wait). Only a successful renewal moves it.
@@ -61,6 +65,10 @@ class DurableTurnLease:
 
     def _current_session_id(self) -> str:
         return getattr(self.agent, "session_id", None) or self.session_id
+
+    def _episode(self, phase: str) -> str:
+        """I9 episode tail for this lease's outcome lines (same key as the admitted line)."""
+        return f"stall-dx episode kind=session_lease phase={phase} key={self.episode_key}"
 
     def build_threads(self) -> None:
         """Create (not schedule) the liveness watchdog when configured: lease renewal is NOT
@@ -124,7 +132,8 @@ class DurableTurnLease:
             else:
                 self.db.release_session_turn_lease(self.session_id, self.holder)
         except Exception:
-            logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
+            logger.error("Failed to release session turn lease: %s %s", self.session_id,
+                         self._episode("release_failed"), exc_info=True)
         if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
             agent._active_session_turn_lease_holder = None
             agent._active_session_turn_lease_ttl_seconds = None
@@ -200,7 +209,8 @@ class DurableTurnLease:
 
     def _stop_on_exhausted_authority(self) -> bool:
         """State.db stayed locked until no renewal can land before the row expires: stop now."""
-        logger.warning("Session turn lease refresh stayed locked through its lifetime: %s", self._current_session_id())
+        logger.warning("Session turn lease refresh stayed locked through its lifetime: %s %s",
+                       self._current_session_id(), self._episode("refresh_stuck"))
         self._interrupt_turn("Session turn lease could not be refreshed; stopping to protect the transcript.")
         return False
 
@@ -244,7 +254,8 @@ class DurableTurnLease:
             if self.stop.is_set():
                 return False
             logger.error(
-                "Lost session turn lease while turn is active: %s", self._current_session_id()
+                "Lost session turn lease while turn is active: %s %s",
+                self._current_session_id(), self._episode("lost")
             )
             self._interrupt_turn("Session turn lease lost; stopping to protect the transcript.")
         except Exception as exc:
@@ -258,12 +269,13 @@ class DurableTurnLease:
                 if time.time() + self.refresh_interval + _REFRESH_EXPIRY_MARGIN_S >= self._authority_deadline:
                     return self._stop_on_exhausted_authority()
                 logger.warning(
-                    "Session turn lease refresh hit a SQLite lock; will retry: %s",
-                    self._current_session_id(),
+                    "Session turn lease refresh hit a SQLite lock; will retry: %s %s",
+                    self._current_session_id(), self._episode("refresh_locked"),
                 )
                 return None
             logger.warning(
-                "Failed to refresh session turn lease: %s", self._current_session_id(), exc_info=True,
+                "Failed to refresh session turn lease: %s %s", self._current_session_id(),
+                self._episode("refresh_failed"), exc_info=True,
             )
             self._interrupt_turn(
                 "Session turn lease could not be refreshed; stopping to protect the transcript."
@@ -361,6 +373,12 @@ def admit_durable_turn_lease(
         )
 
     authority_floor = time.time()  # every acquisition attempt stamps its expiry after this instant
+    # I9: the initiating line of this lease acquisition (key = session id + this attempt's holder,
+    # which names pid + relay turn id, so two waiters on the same session never share a key). A
+    # refused/timed-out wait logs its outcome with the same key.
+    attempt_key = episode_key(session_id, holder)
+    episode_log(logger, logging.INFO, "session_lease", "waiting", attempt_key,
+                session=session_id, holder=holder)
     wait = dict(
         ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
         on_wait=_on_wait, on_contended=_on_contended,
@@ -374,7 +392,7 @@ def admit_durable_turn_lease(
         acquired = db.acquire_session_turn_lease(session_id, holder, **wait)
     if not acquired:
         admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history,
-                                                            waited=announced)
+                                                            waited=announced, holder=holder)
         return admission
 
     # Assign only after admission so the finally cannot release a holder that never owned the
@@ -383,6 +401,10 @@ def admit_durable_turn_lease(
         agent, db, session_id, holder,
         expires_at=_committed_lease_expiry(db, store, session_id, holder, authority_floor), persistence=store,
     )
+    # I9: the initiating line of this lease episode; every refresh/lost/release outcome line
+    # carries the same key.
+    episode_log(logger, logging.INFO, "session_lease", "admitted", lease.episode_key,
+                session=session_id, holder=holder)
     agent._active_session_turn_lease_holder = holder
     agent._active_session_turn_lease_ttl_seconds = LEASE_TTL_SECONDS
     try:
@@ -476,12 +498,16 @@ def carry_unadmitted_user_message(
     append_message(early_result["messages"], deferred_user, timestamp=timestamp)
 
 
-def _lease_not_acquired_result(agent, session_id: str, conversation_history, *, waited: bool) -> dict[str, Any]:
+def _lease_not_acquired_result(agent, session_id: str, conversation_history, *, waited: bool,
+                               holder: str = "") -> dict[str, Any]:
     """``waited``: another holder was seen (the user was told so), not merely an interrupt that
-    landed before the first acquisition attempt, which no other process was involved in."""
+    landed before the first acquisition attempt, which no other process was involved in.
+    ``holder`` is this attempt's holder: its I9 episode key is the one the ``waiting`` line printed."""
     base = {"messages": list(conversation_history or []), "api_calls": 0, "completed": False}
+    attempt_key = episode_key(session_id, holder) if holder else episode_key(session_id, "wait")
     if getattr(agent, "_interrupt_requested", False):
-        logger.info("session turn lease wait aborted by interrupt: %s", session_id)
+        logger.info("session turn lease wait aborted by interrupt: %s stall-dx episode "
+                    "kind=session_lease phase=wait_aborted key=%s", session_id, attempt_key)
         hard_event = getattr(agent, "_hard_interrupt_requested", None)
         hard_interrupted = bool(
             callable(getattr(hard_event, "is_set", None)) and hard_event.is_set()
@@ -513,7 +539,8 @@ def _lease_not_acquired_result(agent, session_id: str, conversation_history, *, 
         "⏳ Another Hermes process kept this session busy too long. Your message was not "
         "processed - wait for the other process to finish, then send it again."
     )
-    logger.error("session turn lease wait timed out for %s", session_id)
+    logger.error("session turn lease wait timed out for %s stall-dx episode kind=session_lease "
+                 "phase=wait_timeout key=%s", session_id, attempt_key)
     try:
         agent._emit_warning(timeout_msg)
     except Exception:

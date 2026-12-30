@@ -7,6 +7,8 @@
  * probes still pass while /api/ws rejects the renderer's token.
  */
 
+import { requestIdHeader, resolveRequestId, timeoutMessage } from './request-id'
+
 const DEFAULT_TOKEN_FETCH_TIMEOUT_MS = 3_000
 
 async function fetchPublicText(url, options: any = {}) {
@@ -17,16 +19,28 @@ async function fetchPublicText(url, options: any = {}) {
   }
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TOKEN_FETCH_TIMEOUT_MS
+  // I9: the token fetch is a gateway HTTP request; its failure line joins the gateway line by id.
+  const requestId = resolveRequestId(options.requestId)
 
-  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) }).catch(error => {
-    if (error.name === 'TimeoutError') {
-      throw new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`)
+  let res
+
+  let text: string
+
+  try {
+    res = await fetch(url, {
+      headers: requestIdHeader(requestId),
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+    // The same AbortSignal also governs the body read: a gateway that sent headers and then
+    // stalled in the body must print the same requestId on its timeout line.
+    text = await res.text()
+  } catch (error) {
+    if (error && (error as Error).name === 'TimeoutError') {
+      throw new Error(timeoutMessage(timeoutMs, requestId))
     }
 
     throw error
-  })
-
-  const text = await res.text()
+  }
 
   if (!res.ok) {
     throw new Error(`${res.status}: ${text || res.statusText}`)

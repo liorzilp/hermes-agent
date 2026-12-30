@@ -94,6 +94,62 @@ class _HttpInFlight:
 
 HTTP_IN_FLIGHT = _HttpInFlight()
 
+# ----------------------------------------------------------------- I9 delayed-outcome episode keys
+# Delayed outcomes (plan Rev 38 5 I9): a worker receipt, a session-lease renewal/release and a cron
+# claim each start on one log line and finish (or fail late) on another.  Both lines print the SAME
+# episode key (request/session id + worker/claim id), so the join is provable from the logs.
+# Observation only: episode_key never raises and episode_log never raises.
+
+EPISODE_FIELD_MAX = 160
+
+
+def episode_key(*parts) -> str:
+    """One whitespace-free episode key from id parts ('|'-joined; empty parts dropped)."""
+    try:
+        tokens = ["_".join(str(part).split()) for part in parts if part not in (None, "")]
+        return "|".join(tokens) or "-"
+    except Exception:
+        return "-"
+
+
+def _episode_token(value) -> str:
+    try:
+        return "_".join(str(value).split())[:EPISODE_FIELD_MAX] or "-"
+    except Exception:
+        return "-"
+
+
+def episode_log(log, level, kind: str, phase: str, key: str, **fields) -> None:
+    """Log one ``stall-dx episode`` line: kind, phase, key and sorted key=value fields."""
+    try:
+        extra = "".join(f" {name}={_episode_token(value)}" for name, value in sorted(fields.items()))
+        log.log(level, "stall-dx episode kind=%s phase=%s key=%s%s", kind, phase, key, extra)
+    except Exception:
+        pass
+
+
+def worker_receipt_key(params, kind: str) -> str:
+    """Episode key for a worker receipt (owner and worker compute the same key): session id +
+    worker execution id + the request sequence (register/adopt carry no sequence: the call kind)."""
+    try:
+        scope = params if isinstance(params, dict) else {}
+        seq = scope.get("sequence")
+        return episode_key(scope.get("session_id"), scope.get("execution_id"),
+                           seq if seq not in (None, "") else kind)
+    except Exception:
+        return "-"
+
+
+def cron_run_claim_key(job_id, claim) -> str:
+    """Episode key for a one-shot run_claim. Its owner names only host:pid (no per-acquisition
+    token), so the claim's ``at`` stamp is part of the key: two acquisitions in one process differ."""
+    try:
+        scope = claim if isinstance(claim, dict) else {}
+        return episode_key(job_id, scope.get("by"), scope.get("at"))
+    except Exception:
+        return "-"
+
+
 # I1 'ws clients': every WebSocket the gateway has ACCEPTED (ws accepted), removed at `ws closed` --
 # including peers still in setup before gateway.ready and peers never attached to a session.
 _WS_PEERS: set[int] = set()

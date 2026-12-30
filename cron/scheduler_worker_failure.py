@@ -24,7 +24,10 @@ def record_unknown_worker_outcome(
         if not owns_claim:
             return True
         error = error or execution["error"]
-        scheduler.logger.error("Job '%s': %s", job["id"], error)
+        scheduler.logger.error("Job '%s': %s stall-dx episode kind=cron_claim "
+                               "phase=unknown_worker_outcome key=%s",
+                               job["id"], error,
+                               scheduler.episode_key(job["id"], owner))
         scope_tokens = scheduler._install_fire_secret_scope()
         delivery_error = None
         try:

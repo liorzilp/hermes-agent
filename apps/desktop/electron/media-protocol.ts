@@ -2,6 +2,7 @@ import { fileUrlToNativePath } from '../../shared/src/file-url'
 
 import { httpStatusError, readStatusCode } from './api-transport'
 import { requestWithOauthFallback } from './oauth-rest-request'
+import { newRequestId, REQUEST_ID_HEADER } from './request-id'
 
 const STREAMABLE_MEDIA_EXTENSIONS = [
   '.avi',
@@ -219,6 +220,9 @@ export function createMediaProtocolHandler(dependencies: MediaProtocolDependenci
         target.filePath,
         connection.sharedRemote ? target.profile : undefined
       )
+
+      // I9: every gateway HTTP request carries a correlation id (fresh per media request).
+      headers.set(REQUEST_ID_HEADER, newRequestId())
 
       // The gateway's configured extra headers (access-proxy gates) travel on
       // every remote request; forwarded range/cache negotiation headers win.

@@ -2,7 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import type { GatewayEndpoint } from './local-gateway'
-import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, redialLocalGateway, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
+import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, redialLocalGateway, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
 import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
 import { createPluginWsUrlHandler } from './plugin-ws-url'
 const localGatewayDials = createLocalGatewayDials()
@@ -47,12 +47,8 @@ import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime
 import { HERMES_API_EXPECTED_404 } from './api-expected-404'
 import {
   destroyKeepaliveAgents,
-  htmlResponseError,
-  httpStatusError,
-  jsonAgentFor,
   readJsonErrorBody,
-  readStatusCode,
-  withRetry
+  readStatusCode
 } from './api-transport'
 import { appIconCandidates, resolveAppIcon, shouldOverrideDockIcon } from './app-icon'
 import { stageAppInstallerFile } from './app-installer-file'
@@ -285,7 +281,8 @@ import {
   resolveGatewayFileBackend,
   saveGatewayDownload
 } from './gateway-file-download'
-import { downloadViaOauthSessionToFile, downloadViaTokenToFile } from './gateway-file-download-transport'
+import { downloadViaOauthSessionToFile, downloadViaTokenToFile, type GatewayDownloadOptions } from './gateway-file-download-transport'
+import { createGatewayJsonFetch, formatApiRequestFailure } from './gateway-json-fetch'
 import { stopGatewayBeforeUpdate } from './gateway-stop-before-update'
 import { resolveGatewayVersion } from './gateway-version'
 import { probeGatewayWebSocket } from './gateway-ws-probe'
@@ -552,6 +549,7 @@ import { missingRendererAssets, presentRendererIndexes } from './renderer-bundle
 import { applyLaunchSwitches, readDesktopLaunchConfig } from './renderer-heap-flags'
 import { loadRendererLoadErrorPage } from './renderer-load-error-page'
 import { attachRendererConsoleCapture, formatRendererBoundaryReport } from './renderer-log'
+import { requestIdHeader, resolveRequestId, timeoutMessage, withRequestId } from './request-id'
 import { fetchRosterSourceData } from './roster-source-fetch'
 import { rosterSourceStatus } from './roster-source-status'
 import { registerSaveDialogIpc } from './save-text-file'
@@ -1260,6 +1258,13 @@ if (INSTALL_STAMP) {
 const DESKTOP_PROFILE_CONFIG_PATH: string = path.join(app.getPath('userData'), 'active-profile.json')
 
 const HERMES_HOME: string = resolveMainHermesHome(app.getPath('home'))
+
+// I9: the JSON transport (fetchJson/fetchPublicJson) lives in gateway-json-fetch.ts so node tests can
+// drive the REAL timeout/failure lines; it reads HERMES_HOME and the remote-header rules at call time.
+const { fetchJson, fetchPublicJson } = createGatewayJsonFetch({
+  hermesHome: HERMES_HOME,
+  headersForRemoteRequest
+})
 
 // #77311: `desktop.electron_flags` and the renderer heap ceiling
 // (`desktop.renderer_max_old_space_mb`) used to reach Chromium only through
@@ -5169,248 +5174,6 @@ async function ensureRuntime(
   throw new Error(`Unexpected bootstrap backend: ${backend.kind}`)
 }
 
-// Assemble a single-file multipart/form-data body (FastAPI `UploadFile`
-// endpoints, e.g. kanban attachments). Hand-rolled because node's http has no
-// FormData and the payload is one file — a dependency would be overkill.
-function multipartBody(upload) {
-  const boundary = `----hermes-${crypto.randomBytes(12).toString('hex')}`
-  const filename = String(upload.filename || 'file').replace(/["\r\n]/g, '_')
-
-  const body = Buffer.concat([
-    Buffer.from(
-      `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
-        `Content-Type: ${upload.contentType || 'application/octet-stream'}\r\n\r\n`
-    ),
-    Buffer.from(upload.bytes),
-    Buffer.from(`\r\n--${boundary}--\r\n`)
-  ])
-
-  return { body, contentType: `multipart/form-data; boundary=${boundary}` }
-}
-
-function fetchJson(url, token, options: any = {}) {
-  // Retry policy lives in api-transport.ts: idempotent verbs retry on any
-  // transient transport error; POST/PUT/DELETE only when the request provably
-  // never reached the server (see shouldRetryRequest) — never double-submit.
-  return withRetry(
-    async (requestState: any) => {
-      // Mint inside each retry: a grant authorizes exactly one HTTP request.
-      const nativeHeaders = options.gatewayDescriptor
-        ? await nativeGatewayHttpHeaders(options.gatewayDescriptor, url, HERMES_HOME, options.method || 'GET', options.upload ? undefined : options.body)
-        : null
-
-      return new Promise((resolve, reject) => {
-        const { body, contentType } = options.upload
-          ? multipartBody(options.upload)
-          : {
-              body: options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body)),
-              contentType: 'application/json'
-            }
-
-        const parsed = new URL(url)
-        const client = parsed.protocol === 'https:' ? https : http
-        const agent = jsonAgentFor(parsed.protocol)
-        const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
-
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`))
-
-          return
-        }
-
-        const req = client.request(
-          parsed,
-          {
-            agent,
-            method: options.method || 'GET',
-            headers: {
-              ...headersForRemoteRequest(url),
-              ...(options.headers || {}),
-              'Content-Type': contentType,
-              ...(nativeHeaders || { 'X-Hermes-Session-Token': token }),
-              // RFC 8252 native flow authenticates the gated gateway with a bearer
-              // token instead of the loopback session-token header. When
-              // ``options.bearer`` is set we send Authorization: Bearer <token>;
-              // the gateway's OAuth gate verifies it via the provider stack with
-              // no cookie involved.
-              ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
-              ...(body ? { 'Content-Length': String(body.length) } : {})
-            }
-          },
-          res => {
-            const chunks = []
-            res.on('error', reject)
-            res.on('data', chunk => chunks.push(chunk))
-            res.on('end', () => {
-              const text = Buffer.concat(chunks).toString('utf8')
-
-              if ((res.statusCode || 500) >= 400) {
-                reject(httpStatusError(res.statusCode, text, res.statusMessage))
-
-                return
-              }
-
-              // http.request never follows redirects, so any 3xx -- with an HTML
-              // login page, an empty body, whatever -- is the request bouncing
-              // off a proxy or a scheme/slash mismatch, never JSON.
-              if (res.statusCode >= 300) {
-                reject(htmlResponseError(url, res.statusCode, res.headers.location))
-
-                return
-              }
-
-              if (!text) {
-                resolve(null)
-
-                return
-              }
-
-              // A 2xx response whose body is HTML means the request fell through
-              // to the SPA index.html (e.g. an unregistered /api path). JSON.parse
-              // would throw an opaque `Unexpected token '<'` here, so surface a
-              // clear diagnostic with the offending URL instead.
-              const looksHtml = /^\s*<(?:!doctype|html)/i.test(text)
-              const contentType = String(res.headers['content-type'] || '')
-
-              if (looksHtml || contentType.includes('text/html')) {
-                reject(htmlResponseError(url, res.statusCode))
-
-                return
-              }
-
-              try {
-                resolve(JSON.parse(text))
-              } catch {
-                reject(new Error(`Invalid JSON from ${url} (status ${res.statusCode}): ${text.slice(0, 200)}`))
-              }
-            })
-          }
-        )
-
-        req.on('error', reject)
-        req.setTimeout(timeoutMs, () => {
-          req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
-        })
-
-        // From here the request goes on the wire: a later transport error can no
-        // longer prove the server didn't process it, so non-idempotent verbs must
-        // not be retried past this point.
-        requestState.bodySent = true
-
-        if (body) {
-          req.write(body)
-        }
-
-        req.end()
-      })
-    },
-    { method: options.method || 'GET' }
-  )
-}
-
-function fetchPublicJson(url, options: any = {}) {
-  // Credential-free JSON GET/POST for public gateway endpoints
-  // (``/api/status``, ``/api/auth/providers``). Unlike ``fetchJson`` it sends
-  // NO ``X-Hermes-Session-Token`` header — used by the auth-mode probe before
-  // any credentials exist, and any time we must not leak a token to an
-  // endpoint that doesn't need one.
-  return withRetry(
-    (requestState: any) =>
-      new Promise((resolve, reject) => {
-        const body = options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body))
-        let parsed
-
-        try {
-          parsed = new URL(url)
-        } catch (error) {
-          reject(new Error(`Invalid URL: ${error.message}`))
-
-          return
-        }
-
-        const client = parsed.protocol === 'https:' ? https : http
-        const agent = jsonAgentFor(parsed.protocol)
-        const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
-
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`))
-
-          return
-        }
-
-        const req = client.request(
-          parsed,
-          {
-            agent,
-            method: options.method || 'GET',
-            headers: {
-              ...headersForRemoteRequest(url),
-              ...(options.headers || {}),
-              'Content-Type': 'application/json',
-              ...(body ? { 'Content-Length': String(body.length) } : {})
-            }
-          },
-          res => {
-            const chunks = []
-            res.on('data', chunk => chunks.push(chunk))
-            res.on('end', () => {
-              const text = Buffer.concat(chunks).toString('utf8')
-
-              if ((res.statusCode || 500) >= 400) {
-                reject(httpStatusError(res.statusCode, text, res.statusMessage))
-
-                return
-              }
-
-              if (res.statusCode >= 300) {
-                reject(htmlResponseError(url, res.statusCode, res.headers.location))
-
-                return
-              }
-
-              if (!text) {
-                resolve(null)
-
-                return
-              }
-
-              const looksHtml = /^\s*<(?:!doctype|html)/i.test(text)
-              const contentType = String(res.headers['content-type'] || '')
-
-              if (looksHtml || contentType.includes('text/html')) {
-                reject(htmlResponseError(url, res.statusCode))
-
-                return
-              }
-
-              try {
-                resolve(JSON.parse(text))
-              } catch {
-                reject(new Error(`Invalid JSON from ${url} (status ${res.statusCode}): ${text.slice(0, 200)}`))
-              }
-            })
-          }
-        )
-
-        req.on('error', reject)
-        req.setTimeout(timeoutMs, () => {
-          req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
-        })
-
-        // Past this point the request is on the wire — see fetchJson.
-        requestState.bodySent = true
-
-        if (body) {
-          req.write(body)
-        }
-
-        req.end()
-      }),
-    { method: options.method || 'GET' }
-  )
-}
-
 function mimeTypeForPath(filePath) {
   const ext = path.extname(filePath || '').toLowerCase()
 
@@ -7078,11 +6841,14 @@ function openOauthLoginWindow(
         isExpectedNavigationAbort: isExpectedOauthNavigationAbort,
         loadOptionsFor: loginUrl => {
           const loginHeaders = headersForRemoteRequest(loginUrl)
+          // I9: the login page load is a gateway HTTP request too; it is not an IPC call, so it
+          // carries its own desktop id (and that id is named in the boot log line below).
+          const loginRequestId = resolveRequestId()
           rememberLog(
-            `OAuth login: attaching ${Object.keys(loginHeaders).length} extra gateway header(s) to ${new URL(loginUrl).host}`
+            `OAuth login: attaching ${Object.keys(loginHeaders).length} extra gateway header(s) to ${new URL(loginUrl).host} (requestId=${loginRequestId})`
           )
 
-          return oauthLoginLoadUrlOptions(loginHeaders)
+          return oauthLoginLoadUrlOptions({ ...loginHeaders, ...requestIdHeader(loginRequestId) })
         },
         log: rememberLog,
         // #61457: mirror the fresh cookies before the jar can drop them again.
@@ -7117,6 +6883,8 @@ function openOauthLoginWindow(
 //      no-replay rule of requestWithOauthFallback.
 function fetchJsonViaOauthSession(url, options: any = {}) {
   const partition = resolveOauthPartitionForUrl(url)
+  // I9: one correlation id per logical request (the 401 replay shares it).
+  const requestId = resolveRequestId(options.requestId)
 
   const attempt = (): Promise<unknown> =>
     new Promise((resolve, reject) => {
@@ -7157,7 +6925,7 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
 
       setJsonRequestHeaders(request)
 
-      const headerBag = { ...headersForRemoteRequest(url), ...(options.headers || {}) }
+      const headerBag = { ...headersForRemoteRequest(url), ...(options.headers || {}), ...requestIdHeader(requestId) }
 
       // Explicit mirror cookies ride last so an existing caller-supplied
       // Cookie header still wins, and the mirror never clobbers intent.
@@ -7182,7 +6950,7 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
           // already finished
         }
 
-        reject(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
+        reject(new Error(timeoutMessage(timeoutMs, requestId)))
       }, timeoutMs)
 
       request.on('response', (res: Electron.IncomingMessage): void => {
@@ -7357,6 +7125,7 @@ interface GatewayFileSavePayload {
   path?: unknown
   profile?: unknown
   suggestedName?: unknown
+  requestId?: unknown
 }
 
 function gatewayFileRequestPath(
@@ -7398,22 +7167,26 @@ async function saveGatewayFile(payload: GatewayFileSavePayload = {}): Promise<Ga
       dialog.showSaveDialog(mainWindow, options)
   }
 
+  // I9: the download is a gateway HTTP request too; one id covers the transfer and its timeout line.
+  const requestId = resolveRequestId(payload.requestId)
+
   return saveGatewayDownload(requestPaths, ctx, {
     ...deps,
     download: async (requestPath: string, context: GatewayFileSaveContext): Promise<GatewayFileSaveResult> => {
       const url: string = joinBackendApiUrl(connection.baseUrl, requestPath)
+      const downloadOptions: GatewayDownloadOptions = { requestId }
 
       if (connection.authMode === 'oauth') {
         return requestWithOauthFallback(connection.baseUrl, {
           ensureNativeAccessToken,
           requestWithBearer: (bearer: string): Promise<GatewayFileSaveResult> =>
-            downloadViaTokenToFile(url, null, context, deps, { bearer }),
+            downloadViaTokenToFile(url, null, context, deps, { ...downloadOptions, bearer }),
           requestWithCookie: (): Promise<GatewayFileSaveResult> =>
             downloadViaOauthSessionToFile<Session>(url, context, {
               ...deps,
               getSession: getOauthSessionForUrl,
               request: electronNet.request
-            })
+            }, downloadOptions)
         })
       }
 
@@ -7431,18 +7204,18 @@ async function saveGatewayFile(payload: GatewayFileSavePayload = {}): Promise<Ga
             _headers: http.IncomingHttpHeaders,
             transport: { abort: () => void }
           ): Promise<GatewayFileSaveResult> => finalizeGatewayDownload(response, context, transport.abort, deps),
-          { gatewayDescriptor: connection }
+          { gatewayDescriptor: connection, requestId }
         )
       }
 
-      return downloadViaTokenToFile(url, connection.token ?? null, context, deps)
+      return downloadViaTokenToFile(url, connection.token ?? null, context, deps, downloadOptions)
     },
-    readDataUrl: (requestPath: string): Promise<string> => readGatewayFileDataUrl(connection, requestPath)
+    readDataUrl: (requestPath: string): Promise<string> => readGatewayFileDataUrl(connection, requestPath, requestId)
   })
 }
 
-async function readGatewayFileDataUrl(connection: GatewayFileConnection, requestPath: string): Promise<string> {
-  const json: unknown = await fetchJsonForBackend(connection, requestPath)
+async function readGatewayFileDataUrl(connection: GatewayFileConnection, requestPath: string, requestId?: string): Promise<string> {
+  const json: unknown = await fetchJsonForBackend(connection, requestPath, { requestId })
 
   const dataUrl =
     json && typeof json === 'object' && 'dataUrl' in json && typeof json.dataUrl === 'string' ? json.dataUrl : ''
@@ -14789,9 +14562,12 @@ async function getJsonForBackend(descriptor, path, opts: any = {}) {
 async function fetchJsonForBackend(
   descriptor,
   path,
-  opts: { method?: string; body?: unknown; upload?: unknown; timeoutMs?: number; profileScoped?: boolean } = {}
+  opts: { method?: string; body?: unknown; upload?: unknown; timeoutMs?: number; profileScoped?: boolean; requestId?: string } = {}
 ) {
   const url = joinBackendApiUrl(descriptor.baseUrl, path)
+  // I9: the caller's correlation id (the renderer's requestId on the hermes:api path). One id
+  // covers the fan-out this call makes; a caller that passes none gets a fresh id per request.
+  const requestId = typeof opts.requestId === 'string' && opts.requestId.trim() ? opts.requestId.trim() : undefined
 
   // A native grant names one profile and the gateway refuses `all`: assemble the unified
   // session lists, project tree and PR scan from one read per profile, each carrying that
@@ -14800,14 +14576,14 @@ async function fetchJsonForBackend(
     const sessions = isAllProfilesSessionListRequest(opts.method, path)
 
     if (sessions || isAllProfilesAggregateRequest(opts.method, path)) {
-      const listing = (await fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: opts.timeoutMs })) as any
+      const listing = (await fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: opts.timeoutMs, requestId })) as any
 
       const profiles = (Array.isArray(listing?.profiles) ? listing.profiles : [])
         .map(profile => profile?.name)
         .filter(name => typeof name === 'string' && name)
 
       const readProfile = (_profile, scoped) =>
-        fetchJsonForBackend(descriptor, scoped, { method: opts.method, body: opts.body, timeoutMs: opts.timeoutMs, profileScoped: true })
+        fetchJsonForBackend(descriptor, scoped, { method: opts.method, body: opts.body, timeoutMs: opts.timeoutMs, profileScoped: true, requestId })
 
       return sessions
         ? fetchAllProfilesSessionsPerProfile(path, profiles, readProfile)
@@ -14816,7 +14592,7 @@ async function fetchJsonForBackend(
   }
 
   if (descriptor.authMode === 'oauth') {
-    const options = { method: opts.method, body: opts.body, timeoutMs: opts.timeoutMs, headers: descriptor.headers }
+    const options = { method: opts.method, body: opts.body, timeoutMs: opts.timeoutMs, headers: descriptor.headers, requestId }
 
     // The bearer leg is fetchJson, which carries multipart; the cookie leg rides electron.net with
     // JSON headers only, so an upload there fails loudly rather than corrupting the file.
@@ -14839,6 +14615,7 @@ async function fetchJsonForBackend(
     upload: opts.upload,
     timeoutMs: opts.timeoutMs,
     headers: descriptor.headers,
+    requestId,
     gatewayDescriptor: descriptor.gatewayEndpoint ? descriptor : undefined
   })
 }
@@ -15594,7 +15371,8 @@ async function dispatchRegistryApiRequest(
     method: request?.method,
     body: request?.body,
     upload: request?.upload,
-    timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
+    timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS),
+    requestId: request?.requestId
   })
 
   desktopProfilePreferences.afterProfileRequest(registryConnectionId, request, response, connection.mode)
@@ -15698,7 +15476,8 @@ async function handleHermesApiRequest(request) {
       method: request?.method,
       body: request?.body,
       upload: request?.upload,
-      timeoutMs
+      timeoutMs,
+      requestId: request?.requestId
     })
 
     response = connection.gatewayEndpoint
@@ -15731,21 +15510,13 @@ async function handleHermesApiRequest(request) {
   return response
 }
 
-// Format an api-request failure for desktop.log. The renderer only ever sees
-// the invoke rejection; the real stack lives here in main, so persist it
-// before rethrowing. Clamp: paths and error detail must not bloat the log.
-function formatApiRequestFailure(
-  request: { method?: string; path?: string } | null | undefined,
-  error: unknown
-): string {
-  const method = String(request?.method ?? 'GET').toUpperCase()
-  const path = String(request?.path ?? '(no path)').slice(0, 500)
-  const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
+ipcMain.handle('hermes:api', async (_event, request) =>
+  // I9: the renderer's requestId is ambient for every gateway HTTP request this call fans out into,
+  // so one hermes:api failure joins every gateway arrival/outcome line it produced.
+  withRequestId(request?.requestId, () => handleHermesApiInvoke(request))
+)
 
-  return `[hermes:api ${method} ${path}] ${detail}`.slice(0, 6000)
-}
-
-ipcMain.handle('hermes:api', async (_event, request) => {
+async function handleHermesApiInvoke(request: any) {
   // Hold the deletion gate for BOTH profile deletes and renames: a concurrent
   // renderer reconnect entering ensureBackend() mid-mutation would otherwise
   // respawn the old-name backend and recreate its HERMES_HOME (#45474).
@@ -15800,7 +15571,7 @@ ipcMain.handle('hermes:api', async (_event, request) => {
 
     throw error
   }
-})
+}
 
 // Speech claims outlive instant cues so throttled peer windows cannot replay a reply.
 const ownsAmbientCue: ReturnType<typeof createAmbientClaimArbiter> = createAmbientClaimArbiter()
@@ -16006,7 +15777,9 @@ registerSaveDialogIpc(ipcMain, {
   showSaveDialog: options => dialog.showSaveDialog(mainWindow, options)
 })
 
-ipcMain.handle('hermes:saveGatewayFile', (_event, payload) => saveGatewayFile(payload))
+ipcMain.handle('hermes:saveGatewayFile', (_event, payload) =>
+  withRequestId(payload?.requestId, () => saveGatewayFile(payload))
+)
 
 ipcMain.handle('hermes:saveImageFromUrl', (_event, url) => saveImageFromUrl(String(url || '')))
 

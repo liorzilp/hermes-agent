@@ -5,6 +5,7 @@ import { downloadAgentFor, withRetry } from './api-transport'
 import { destroyStalledBody } from './gateway-file-download'
 import { DEFAULT_FETCH_TIMEOUT_MS, resolveTimeoutMs } from './hardening'
 import { nativeGatewayHttpHeaders } from './local-gateway'
+import { requestIdHeader, resolveRequestId, timeoutMessage } from './request-id'
 
 // Retry only the connection phase, never a save dialog or a partially saved body.
 export async function downloadViaTokenToFile(url, token, ctx, finalizeGatewayDownload, options: any = {}) {
@@ -13,6 +14,9 @@ export async function downloadViaTokenToFile(url, token, ctx, finalizeGatewayDow
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`)
   }
+
+  // I9: one correlation id per download; the connection retry shares it.
+  const requestId = resolveRequestId(options.requestId)
 
   const res: http.IncomingMessage = await withRetry(async () => {
     const headers = options.gatewayDescriptor
@@ -24,14 +28,14 @@ export async function downloadViaTokenToFile(url, token, ctx, finalizeGatewayDow
       const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
 
       const req = client.request(parsed, {
-        agent: downloadAgentFor(parsed.protocol), method: 'GET', headers
+        agent: downloadAgentFor(parsed.protocol), method: 'GET', headers: { ...requestIdHeader(requestId), ...headers }
       }, response => {
         req.setTimeout(0)
         resolve(response)
       })
 
       req.on('error', reject)
-      req.setTimeout(timeoutMs, () => req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`)))
+      req.setTimeout(timeoutMs, () => req.destroy(new Error(timeoutMessage(timeoutMs, requestId))))
       req.end()
     })
   }, { method: 'GET' })

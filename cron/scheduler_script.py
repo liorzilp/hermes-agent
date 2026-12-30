@@ -595,12 +595,17 @@ def _run_job_script_with_claim_heartbeat(
             try:
                 _sched.heartbeat_run_claim(job_id, expected_owner=owner)
             except Exception:
-                logger.debug("Job '%s': script run_claim heartbeat failed", job_id, exc_info=True)
+                # WARNING (not debug): the late outcome of this run_claim episode must be in agent.log.
+                logger.warning("Job '%s': script run_claim heartbeat failed stall-dx episode "
+                               "kind=cron_claim phase=run_claim_heartbeat_failed key=%s", job_id,
+                               _sched.cron_run_claim_key(job_id, claim), exc_info=True)
 
     heartbeat_thread = _start_heartbeat_thread(
         _heartbeat_loop, "cron-script-claim-heartbeat",
-        lambda: logger.debug(
-            "Job '%s': could not start script run_claim heartbeat", job_id, exc_info=True),
+        lambda: logger.warning(
+            "Job '%s': could not start script run_claim heartbeat stall-dx episode "
+            "kind=cron_claim phase=run_claim_heartbeat_unstarted key=%s", job_id,
+            _sched.cron_run_claim_key(job_id, claim), exc_info=True),
     )
     if heartbeat_thread is None:
         return run()

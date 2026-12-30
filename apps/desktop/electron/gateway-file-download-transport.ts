@@ -10,12 +10,15 @@ import type {
 } from './gateway-file-download'
 import { destroyStalledBody, finalizeGatewayDownload, type StallWatchableBody } from './gateway-file-download'
 import { DEFAULT_FETCH_TIMEOUT_MS, resolveTimeoutMs } from './hardening'
+import { requestIdHeader, resolveRequestId, timeoutMessage } from './request-id'
 
 export interface GatewayDownloadOptions {
   bearer?: string
   timeoutMs?: number
   /** Idle deadline for a body being read (reset per chunk); defaults to the fetch timeout. */
   bodyIdleTimeoutMs?: number
+  /** I9 correlation id sent as `X-Hermes-Request-Id` and printed in the timeout line. */
+  requestId?: string
 }
 
 function bodyIdleMs(options: GatewayDownloadOptions): number {
@@ -49,15 +52,18 @@ export function downloadViaTokenToFile(
     const parsed: URL = downloadUrl(url)
     const client: typeof http | typeof https = parsed.protocol === 'https:' ? https : http
     const timeoutMs: number = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
+    // I9: one correlation id per download (the retry-free GET joins the gateway line by id).
+    const requestId: string = resolveRequestId(options.requestId)
 
     const request: http.ClientRequest = client.request(
       parsed,
       {
         agent: downloadAgentFor(parsed.protocol),
         method: 'GET',
-        headers: options.bearer
-          ? { Authorization: `Bearer ${options.bearer}` }
-          : { 'X-Hermes-Session-Token': token ?? '' }
+        headers: {
+          ...requestIdHeader(requestId),
+          ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : { 'X-Hermes-Session-Token': token ?? '' })
+        }
       },
       (response: http.IncomingMessage): void => {
         // Headers end the connection deadline, not the user's save-dialog time;
@@ -77,7 +83,7 @@ export function downloadViaTokenToFile(
 
     request.on('error', reject)
     request.setTimeout(timeoutMs, (): void => {
-      request.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
+      request.destroy(new Error(timeoutMessage(timeoutMs, requestId)))
     })
     request.end()
   })
@@ -96,6 +102,8 @@ export interface GatewayOauthRequestOptions<S> {
   session: S
   useSessionCookies: true
   redirect: 'follow'
+  /** I9 correlation header; Electron's net.request accepts headers in its options. */
+  headers?: Record<string, string>
 }
 
 export interface GatewayOauthDownloadDeps<S> extends GatewayFileSaveDeps {
@@ -118,13 +126,16 @@ export function downloadViaOauthSessionToFile<S>(
 
     downloadUrl(url)
     const timeoutMs: number = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
+    // I9: the OAuth-cookie download carries the same correlation id as every other gateway request.
+    const requestId: string = resolveRequestId(options.requestId)
 
     const request: GatewayOauthDownloadRequest = deps.request({
       method: 'GET',
       url,
       session,
       useSessionCookies: true,
-      redirect: 'follow'
+      redirect: 'follow',
+      headers: requestIdHeader(requestId)
     })
 
     let settled: boolean = false
@@ -136,7 +147,7 @@ export function downloadViaOauthSessionToFile<S>(
 
       settled = true
       request.abort()
-      reject(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
+      reject(new Error(timeoutMessage(timeoutMs, requestId)))
     }, timeoutMs)
 
     request.on('response', (response: GatewayDownloadResponse): void => {

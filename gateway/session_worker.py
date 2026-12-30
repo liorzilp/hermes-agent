@@ -4,12 +4,16 @@ Only explicit local compute registrations are enabled here. A delegated child is
 the owner on its parent's receipt stream (gateway/session_worker_child.py), never registered.
 """
 import asyncio
+import logging
 import os
+import time
 from dataclasses import asdict
 
 from persistence.authority.vocabulary import admission_fingerprint
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
 
 _SCOPE = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret'}
 
@@ -53,6 +57,26 @@ def _verify(connection, ref, params, claim):
 
 
 async def worker_request(connection, ref, params, *, operation):
+    """A worker receipt (worker.register / worker.adopt / worker.persist) as one I9 episode: the
+    ``arrived`` line and the ``receipt`` line carry the same episode key (session id + worker
+    execution id + request sequence), which the worker's own await/timeout lines also print."""
+    from gateway.stall_instruments import episode_log, worker_receipt_key
+    key = worker_receipt_key(params, operation)
+    started = time.monotonic()
+    outcome = "ok"
+    episode_log(logger, logging.INFO, "worker_receipt", "arrived", key, op=operation)
+    try:
+        return await _worker_request(connection, ref, params, operation=operation)
+    except BaseException as exc:
+        outcome = type(exc).__name__
+        raise
+    finally:
+        # The receipt line is the delayed outcome: its ms is what the worker's receipt budget sees.
+        episode_log(logger, logging.INFO, "worker_receipt", "receipt", key, op=operation,
+                    outcome=outcome, ms="%.1f" % ((time.monotonic() - started) * 1000.0))
+
+
+async def _worker_request(connection, ref, params, *, operation):
     from gateway.session_authorities import require_serving
     require_serving(connection.authority)  # adopt/persist would write with the released epoch
     if operation == "persist" and isinstance(params.get("operation"), str) and params["operation"].startswith("delegation."):

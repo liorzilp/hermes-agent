@@ -43,6 +43,7 @@ from cron.jobs_normalize import (
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
 from cron import extra_fire, jobs_error_text, store_health
+from gateway.stall_instruments import cron_run_claim_key, episode_key, episode_log
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -2748,6 +2749,11 @@ def claim_job_for_fire(
         # Per-acquisition token: a process may legitimately reclaim its own stale lease, and the
         # previous runner must not heartbeat the new claim merely because hostname + PID match.
         job["fire_claim"] = {"at": now.isoformat(), "by": f"{_machine_id()}:{uuid.uuid4().hex}"}
+        # I9: the initiating line of this cron-claim episode (job id + claim owner). The late
+        # outcome lines in cron/scheduler.py print the same key.
+        episode_log(logger, logging.INFO, "cron_claim", "claimed",
+                    episode_key(job_id, job["fire_claim"]["by"]),
+                    job=job_id, claim=job["fire_claim"]["by"])
         # Claimed: the occurrence is now owned by a run (its ledger row + fire claim carry it).
         job.pop("pending_slot", None)
         if slot := extra_fire.pending_slot(job, now, manual_fire):
@@ -3211,6 +3217,10 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         if _elapsed_seconds(now, d.next_run_dt) > ONESHOT_GRACE_SECONDS:  # only an outage lets it through
             claim["outage"] = True
         job["run_claim"] = claim
+        # I9: the initiating line of this one-shot run-claim episode (job id + claim owner + its
+        # acquisition stamp); its late heartbeat-failure lines print the same key.
+        episode_log(logger, logging.INFO, "cron_claim", "run_claimed",
+                    cron_run_claim_key(job.get("id"), claim), job=job.get("id"), claim=claim["by"])
         scan.persist(job["id"], run_claim=claim)
 
     # Missed-run visibility: persist scheduled-vs-actual timing so separate CLI processes can show a

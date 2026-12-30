@@ -55,6 +55,7 @@ from agent.delegation_context import (
 from agent.memory_provider import ctx_bound
 from agent.session_activity import AwakeIdleMeter
 from agent.turn_failure_copy import is_max_iteration_handoff
+from gateway.stall_instruments import cron_run_claim_key, episode_key, episode_log
 from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger(__name__)
@@ -1937,7 +1938,10 @@ def _run_agent_with_watchdog(
         try:
             heartbeat_run_claim(job_id, expected_owner=_run_claim_owner)
         except Exception:
-            logger.debug("Job '%s': run_claim heartbeat failed", job_name, exc_info=True)
+            # WARNING (not debug): the late outcome of a run_claim episode must be in agent.log.
+            logger.warning("Job '%s': run_claim heartbeat failed stall-dx episode kind=cron_claim "
+                           "phase=run_claim_heartbeat_failed key=%s", job_name,
+                           cron_run_claim_key(job_id, _run_claim), exc_info=True)
 
     # Establish suspend accounting before the worker can stamp its first activity.
     _awake_idle = AwakeIdleMeter()
@@ -2681,6 +2685,10 @@ def _run_with_fire_claim_heartbeat(job: dict, run) -> bool:
     stop = threading.Event()
     lost_ownership = threading.Event()
 
+    def _episode(phase: str) -> str:
+        # I9: the same episode key the claim line carried (job id + claim owner: host:pid:token).
+        return f"stall-dx episode kind=cron_claim phase={phase} key={episode_key(job_id, owner)}"
+
     def _finish_unstarted(error: str) -> None:
         execution_id = job.get("execution_id")
         if not execution_id:
@@ -2689,19 +2697,22 @@ def _run_with_fire_claim_heartbeat(job: dict, run) -> bool:
             finish_lost_execution(execution_id, error)
         except Exception:
             logger.warning(
-                "Job '%s': failed to close unstarted execution ledger row",
+                "Job '%s': failed to close unstarted execution ledger row %s",
                 job_id,
+                _episode("unstarted_close_failed"),
                 exc_info=True)
 
     try:
         owns_fire_claim = heartbeat_fire_claim(job_id, expected_owner=owner)
     except Exception:
-        logger.warning("Job '%s': initial fire_claim validation failed", job_id, exc_info=True)
+        logger.warning("Job '%s': initial fire_claim validation failed %s", job_id,
+                       _episode("validate_failed"), exc_info=True)
         _finish_unstarted("Fire claim ownership could not be validated before execution started.")
         return True
 
     if owns_fire_claim is False:
-        logger.warning("Job '%s': fire claim ownership was already lost before execution", job_id)
+        logger.warning("Job '%s': fire claim ownership was already lost before execution %s",
+                       job_id, _episode("lost_before_execution"))
         _finish_unstarted("Fire claim ownership lost before execution started.")
         return True
 
@@ -2721,12 +2732,14 @@ def _run_with_fire_claim_heartbeat(job: dict, run) -> bool:
                         continue
                     lost_ownership.set()
                     logger.warning(
-                        "Job '%s': fire claim ownership lost; interrupting stale run",
-                        job_id)
+                        "Job '%s': fire claim ownership lost; interrupting stale run %s",
+                        job_id, _episode("ownership_lost"))
                     return
                 last_confirmed = time.monotonic()
             except Exception:
-                logger.debug("Job '%s': fire_claim heartbeat failed", job_id, exc_info=True)
+                # WARNING (not debug): the late outcome of this claim episode must be in agent.log.
+                logger.warning("Job '%s': fire_claim heartbeat failed %s", job_id,
+                               _episode("heartbeat_failed"), exc_info=True)
                 if (
                     time.monotonic() - last_confirmed
                     >= _FIRE_CLAIM_HEARTBEAT_GRACE_SECONDS
@@ -2734,15 +2747,17 @@ def _run_with_fire_claim_heartbeat(job: dict, run) -> bool:
                     lost_ownership.set()
                     logger.warning(
                         "Job '%s': fire_claim could not be renewed within %.1fs; "
-                        "interrupting uncertain run",
+                        "interrupting uncertain run %s",
                         job_id,
-                        _FIRE_CLAIM_HEARTBEAT_GRACE_SECONDS)
+                        _FIRE_CLAIM_HEARTBEAT_GRACE_SECONDS,
+                        _episode("renew_overdue"))
                     return
 
     heartbeat_thread = _start_heartbeat_thread(
         _heartbeat_loop, "cron-fire-claim-heartbeat",
         lambda: logger.warning(
-            "Job '%s': could not start fire_claim heartbeat", job_id, exc_info=True))
+            "Job '%s': could not start fire_claim heartbeat %s", job_id,
+            _episode("heartbeat_unstarted"), exc_info=True))
     if heartbeat_thread is None:
         _finish_unstarted("Fire claim heartbeat could not be started; execution was not run.")
         return True
@@ -2879,6 +2894,9 @@ def _record_fire_ownership_lost(
         )
         finish_execution(execution_id, success=False, error=_OWNERSHIP_LOST_INTERRUPTED)
     else:
+        # I9: the stale result is discarded -- the late outcome of this claim episode.
+        episode_log(logger, logging.WARNING, "cron_claim", "stale_result_discarded",
+                    episode_key(job_id, fire_owner), job=job_id)
         finish_lost_execution(
             execution_id, "Fire claim ownership lost; stale result was discarded.")
 
@@ -2989,8 +3007,10 @@ class _FireOwnership:
             if heartbeat_fire_claim(self.job["id"], expected_owner=self.owner):
                 return False
         except Exception:
-            logger.debug(
-                "Job '%s': fire_claim ownership validation failed", self.job["id"], exc_info=True)
+            logger.warning(
+                "Job '%s': fire_claim ownership validation failed stall-dx episode kind=cron_claim "
+                "phase=validate_failed key=%s",
+                self.job["id"], episode_key(self.job["id"], self.owner or ""), exc_info=True)
             # Unreachable store after a latched miss stays fail-closed; a first miss is best-effort.
             return latched
         if self.claim_lost is not None:
@@ -3071,7 +3091,10 @@ def _save_compose_deliver(
 
     if d.should_deliver and fence.lost():
         d.should_deliver = False
-        logger.warning("Job '%s': skipping delivery after fire claim ownership loss", job["id"])
+        # I9: the skipped delivery is the late outcome of this claim episode (job id + claim owner).
+        logger.warning("Job '%s': skipping delivery after fire claim ownership loss stall-dx episode "
+                       "kind=cron_claim phase=delivery_skipped key=%s",
+                       job["id"], episode_key(job["id"], fence.owner or ""))
 
     if not d.should_deliver:
         return
