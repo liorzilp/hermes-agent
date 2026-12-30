@@ -6585,6 +6585,7 @@ def test_the_boots_locked_re_read_scopes_only_a_complete_marker(tmp_path, monkey
     children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
     root = Path(pm.environments.dependency_home_root())
     monkeypatch.setattr(default_plugins, "_STATE_LOCK_WAIT", 0.05)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")  # a readable revision: the scoping is offered
     stamp.unlink()
     marker.write_text(default_plugins._marker_text(""), encoding="utf-8")  # a complete empty marker: the peek reads it
     wrote: list = []
@@ -6608,6 +6609,7 @@ def test_the_boots_locked_re_read_scopes_only_a_complete_marker(tmp_path, monkey
     monkeypatch.setattr(default_plugins, "_read_settlements", reread_in_progress)
     children.clear()
     assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert len(reads) >= 2, "the boot's scoping section never re-read the marker"
     monkeypatch.setattr(default_plugins, "_read_settlements", real_snapshot)
     monkeypatch.setattr(default_plugins, "_write_atomic", real_write_atomic)
     assert children == [] and installs == [], "an installer was spawned over the in-progress marker"
