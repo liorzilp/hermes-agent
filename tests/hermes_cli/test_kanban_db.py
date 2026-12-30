@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork main drift from its older upstream base; shrinking back is a follow-up
 """Tests for the Kanban DB layer (hermes_cli.kanban_db)."""
 
 from __future__ import annotations

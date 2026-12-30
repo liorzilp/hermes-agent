@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- account-wide reset helpers added for PR #138972; extracting them to a package is a follow-up
 """Recovery-branch handlers for the conversation turn's inner retry loop.
 
 When the model call raises, one-shot recovery chains run before the generic retry/backoff

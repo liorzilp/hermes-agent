@@ -308,5 +308,5 @@ def _parked_server_directions(unknown_name: str) -> str:
         if not directions:
             return ""
         return " · ".join(directions)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort probe: a failing read must not break the parked-surface/status path
         return ""

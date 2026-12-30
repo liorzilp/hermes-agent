@@ -147,7 +147,7 @@ async def test_the_authority_claim_pump_reads_off_the_loop(api, owner, loop_guar
                                conversation_history=[], request_id='r2'))
     loop_guard.clear()
     owner._schedule(SessionRef(owner.profile_id, 'live'))
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0.05)  # health: allow HX013 -- test subject: the pump's direct on-loop call is what is asserted
     sites = _loop_sites(loop_guard)
     assert not sites, f"state.db was touched on the event loop thread: {sites}"
 

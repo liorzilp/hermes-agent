@@ -54,7 +54,7 @@ async def _acquire_handle(sem):
     return None
 
 
-async def main() -> int:
+async def main() -> int:  # health: allow CC -- recorded probe linear main; splitting obscures the scenario
     results = {}
 
     # --- 1. NO-WEDGE ---
@@ -206,7 +206,7 @@ async def main() -> int:
                 drive_ok = False  # over-release would grant a (BOUND+1)-th permit
             except TimeoutError:
                 drive_ok = sentinel_propagated
-        except Exception:
+        except Exception:  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
             drive_ok = False
         # success path, through the REAL admit on a FRESH runner: the permit stays HELD
         hold_ok = False
@@ -231,7 +231,7 @@ async def main() -> int:
                     hold_ok = True   # exactly one short: the window holds it
             except TimeoutError:
                 hold_ok = False  # fewer than BOUND-1 free: over-acquisition upstream
-        except Exception:
+        except Exception:  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
             hold_ok = False
     finally:
         _gsa.require_active_authority = _orig_raa

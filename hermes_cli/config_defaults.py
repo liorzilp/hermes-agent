@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork main drift from its older upstream base; shrinking back is a follow-up
 """Default configuration data for Hermes Agent: DEFAULT_CONFIG and OPTIONAL_ENV_VARS.
 
 Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing

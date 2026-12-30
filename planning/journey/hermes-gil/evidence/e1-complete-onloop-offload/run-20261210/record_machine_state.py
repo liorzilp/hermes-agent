@@ -9,12 +9,12 @@ ADP = Path('/Users/user/projects/zbubu/adp')
 
 
 def git(repo, *args):
-    return subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True,
+    return subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True,  # health: allow HX006 -- recorded probe script: local subprocess with no network
                           check=False).stdout.strip()
 
 
 def venv(*args):
-    return subprocess.run([str(REPO / '.venv/bin/python'), *args], capture_output=True,
+    return subprocess.run([str(REPO / '.venv/bin/python'), *args], capture_output=True,  # health: allow HX006 -- recorded probe script: local subprocess with no network
                           text=True, check=False).stdout.strip()
 
 

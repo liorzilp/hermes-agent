@@ -478,7 +478,7 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
         while not server.started:
             await asyncio.sleep(0.05)
         port = server.servers[0].sockets[0].getsockname()[1]
-        emit('ready', port=port, bound=os.environ.get('HERMES_TURN_PIPELINE_BOUND', 'unset'))
+        emit('ready', port=port, bound=os.environ.get('HERMES_TURN_PIPELINE_BOUND', 'unset'))  # health: allow HX002 -- evidence probe knob read at import; not a shipped setting
 
         # --- the admission lanes: sustained `admissions` in flight through run_api_turn
         import gateway.session_api_turn as sat
@@ -521,7 +521,7 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
                 try:
                     await run_api_turn(adapter, session_id=f'e3-lane-{lane_id}',
                                        user_message=f'stub turn {n}', conversation_history=[])
-                except Exception as exc:  # a failed turn is a failed turn; the ledger records it
+                except Exception as exc:  # a failed turn is a failed turn; the ledger records it  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
                     outcome = 'failed'
                     logging.getLogger('e3-worker').warning('lane %d turn failed: %r', lane_id, exc)
                 turn_id = lane_turn.pop(lane_id, None)
@@ -546,11 +546,11 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
         serve_task.cancel()
         try:
             await serve_task
-        except (asyncio.CancelledError, Exception):
+        except (asyncio.CancelledError, Exception):  # health: allow BLE001 S110 -- probe: a failing step must not abort the recorded scenario
             pass
         try:
             authority.db.close()
-        except Exception:
+        except Exception:  # health: allow BLE001 S110 -- probe: a failing step must not abort the recorded scenario
             pass
         return 0
 
@@ -599,7 +599,7 @@ class FleetClient:
         """Fill every slot awaiting this request with its wall latency (or the bound)."""
         try:
             latency = task.result()
-        except Exception:
+        except Exception:  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
             latency = self.timeout_s * 1000.0
         finally:
             self.inflight = None
@@ -616,7 +616,7 @@ class FleetClient:
                 ok = response.status == 200
                 if not ok:
                     self.kinds[f'http_{response.status}'] = self.kinds.get(f'http_{response.status}', 0) + 1
-        except Exception:
+        except Exception:  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
             self.kinds['request_timeouts'] = self.kinds.get('request_timeouts', 0) + 1
             return self.timeout_s * 1000.0  # timeout / transport failure: the bound, never dropped
         if not ok:

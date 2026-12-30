@@ -85,7 +85,7 @@ def _still_enabled(server: Any) -> bool:
     be advertised. Read through the task's own gate so behavior matches the self-probe pause."""
     try:
         return bool(server._still_configured_enabled())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort probe: a failing read must not break the parked-surface/status path
         return True
 
 
@@ -114,7 +114,7 @@ def _refusal_details(server_name: str) -> str:
 
     try:
         tail = _tail_server_stderr(server_name)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort probe: a failing read must not break the parked-surface/status path
         return ""
     return "\n" + "\n".join(f"    {line}" for line in tail.splitlines()) if tail else ""
 
@@ -147,7 +147,7 @@ def _wait_for_wake(server: Any, *, deadline: float, park_cycles_at_signal: int,
 def _flagged(event: Any) -> bool:
     try:
         return bool(event.is_set())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort probe: a failing read must not break the parked-surface/status path
         return True
 
 
@@ -319,7 +319,7 @@ def parked_surface_candidates(server_name: str, config: dict, key: Any = None) -
         from tools.mcp_schema_cache import config_fingerprint, get_cached_entry
 
         entry = get_cached_entry(server_name, config_fingerprint(config))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort probe: a failing read must not break the parked-surface/status path
         entry = None
     if entry is not None:
         from tools.mcp_schema_cache import tools_from_cache_entry, utility_tools_from_cache_entry
@@ -360,7 +360,7 @@ def _make_parked_surface_check_fn(server_name: str) -> Callable[[], bool]:
         try:
             from tools.mcp_tool_handlers import _declared_app_offerable
             return bool(_declared_app_offerable(server_name))
-        except Exception:
+        except Exception:  # health: allow BLE001 -- best-effort probe: a failing read must not break the parked-surface/status path
             return True
 
     return _check

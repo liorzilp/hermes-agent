@@ -284,7 +284,7 @@ def turn_pipeline_bound(runner) -> int:
     (0 disables it — the repro harness's RED run; a negative or unparsable value falls to
     the configured bound), else the runner's configured ``gateway.turn_pipeline_bound``
     (default 4, ``semaphore_default_bound``)."""
-    raw = os.environ.get('HERMES_TURN_PIPELINE_BOUND')
+    raw = os.environ.get('HERMES_TURN_PIPELINE_BOUND')  # health: allow HX002 -- internal turn-pipeline bound pinned by gateway tests; env-only by design
     if raw is not None and raw.strip():
         try:
             parsed = int(raw)

@@ -47,22 +47,22 @@ check("config bound 6 -> 6", sat.turn_pipeline_bound(r) == 6,
       f"got {sat.turn_pipeline_bound(r)}")
 
 for typo in ("banana", "4x", "", "  ", "-"):
-    os.environ["HERMES_TURN_PIPELINE_BOUND"] = typo
+    os.environ["HERMES_TURN_PIPELINE_BOUND"] = typo  # health: allow HX002 -- evidence probe knob read at import; not a shipped setting
     got = sat.turn_pipeline_bound(r)  # config says 6; typo must NOT become 0/None
     check(f"env typo {typo!r} falls to config 6 (never 0/None)", got == 6, f"got {got!r}")
 
-os.environ["HERMES_TURN_PIPELINE_BOUND"] = "0"
+os.environ["HERMES_TURN_PIPELINE_BOUND"] = "0"  # health: allow HX002 -- evidence probe knob read at import; not a shipped setting
 check("env '0' -> 0 (deliberate disable, the red-run mechanism)",
       sat.turn_pipeline_bound(r) == 0, f"got {sat.turn_pipeline_bound(r)}")
-os.environ["HERMES_TURN_PIPELINE_BOUND"] = "12"
+os.environ["HERMES_TURN_PIPELINE_BOUND"] = "12"  # health: allow HX002 -- evidence probe knob read at import; not a shipped setting
 check("env '12' -> 12 (legit override)",
       sat.turn_pipeline_bound(r) == 12, f"got {sat.turn_pipeline_bound(r)}")
 for neg in ("-1", "-4"):
-    os.environ["HERMES_TURN_PIPELINE_BOUND"] = neg
+    os.environ["HERMES_TURN_PIPELINE_BOUND"] = neg  # health: allow HX002 -- evidence probe knob read at import; not a shipped setting
     got = sat.turn_pipeline_bound(r)  # config says 6; a negative env must fall to it, not disable
     check(f"env negative {neg!r} falls to config 6 (never a silent disable)", got == 6,
           f"got {got!r}")
-del os.environ["HERMES_TURN_PIPELINE_BOUND"]
+del os.environ["HERMES_TURN_PIPELINE_BOUND"]  # health: allow HX002 -- evidence probe knob read at import; not a shipped setting
 
 # no config at all -> the committed default
 r2 = _Runner()
@@ -78,11 +78,11 @@ sem = sat.turn_pipeline_semaphore(_Adapter())
 check("default bound yields a semaphore of 4", sem is not None and sem.bound == 4,
       f"got {sem!r}")
 r.config = type("C", (), {"turn_pipeline_bound": 0})()
-os.environ["HERMES_TURN_PIPELINE_BOUND"] = "banana"
+os.environ["HERMES_TURN_PIPELINE_BOUND"] = "banana"  # health: allow HX002 -- evidence probe knob read at import; not a shipped setting
 sem2 = sat.turn_pipeline_semaphore(_Adapter())  # typo env + 0-config: door stays ON
 check("typo env over 0-config keeps the door ON at the default bound",
       sem2 is not None and sem2.bound == 4, f"got {sem2!r}")
-del os.environ["HERMES_TURN_PIPELINE_BOUND"]
+del os.environ["HERMES_TURN_PIPELINE_BOUND"]  # health: allow HX002 -- evidence probe knob read at import; not a shipped setting
 
 ok = all(r[1] for r in results)
 print(f"TYPO_FAILSAFE: {'PASS' if ok else 'FAIL'} ({sum(1 for x in results if x[1])}/{len(results)} checks)")

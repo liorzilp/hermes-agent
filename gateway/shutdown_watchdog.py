@@ -515,7 +515,7 @@ def _write_loop_lag_dump(dump_dir: Path, header: dict[str, Any]) -> Path:
         fh.flush()
         try:
             faulthandler.dump_traceback(file=fh, all_threads=True)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- best-effort diagnostics dump: a failing write must not mask shutdown
             fh.write("(faulthandler.dump_traceback failed)\n")
         fh.write("--- end dump ---\n")
         fh.flush()
