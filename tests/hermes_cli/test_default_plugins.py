@@ -6713,3 +6713,36 @@ def test_provisioning_owed_reads_a_two_generation_snapshot_that_answers_neither_
     monkeypatch.setattr(default_plugins, "_read_request", real_read)
     assert _request_record(request)[0] == "rev-2" and _request_record(request)[1] not in ("", retired)
     assert children == [] and installs == []
+
+
+def test_a_foreground_pass_spares_a_complete_marker_it_did_not_observe_before_its_mint(tmp_path, monkeypatch):
+    """B16.1/B17.1, the foreground pass with a complete record: the pass observes the settlement records
+    before it mints, and removes or invalidates only what it observed. A publisher that read no request
+    lands a complete repair-settled marker where none stood -- `_marker_text` with an identity and the
+    record's blank end, no request line -- between the observation and the pass's mint. The marker is
+    complete (so no incomplete-record spare protects it), it names no request, and the pass's own request
+    is in force: the pass's marker removal and, the install owed, its invalidation spare it because it
+    was not observed standing before the mint."""
+    import hermes_cli.plugin_catalog
+    import pm.environments
+    children, _installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    root = Path(pm.environments.dependency_home_root())
+    monkeypatch.setattr(default_plugins, "_STATE_LOCK_WAIT", 0.05)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    monkeypatch.setattr(hermes_cli.plugin_catalog, "fetch_live_catalog", lambda **kwargs: None)  # the pass stays owed
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    real_mint = default_plugins._mint_request
+
+    def mint_after_a_marker(r):
+        marker.write_text(default_plugins._marker_text("rev-2"), encoding="utf-8")  # complete, no request line
+        return real_mint(r)
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_after_a_marker)
+    assert default_plugins.install_and_record(wait=1.0)["owed"] == ["live catalog"]
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    assert children == []
+    assert marker.exists(), "the owed pass removed or invalidated a complete marker it did not observe before its mint"
+    assert default_plugins._state_text(marker) == default_plugins._marker_text("rev-2")
+    assert _consumed_request(marker) == "", "the marker named a request (the pass would have spared it anyway)"
+    assert default_plugins._request_outstanding(root) is True, "the pass's own request stands unanswered"
