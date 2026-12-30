@@ -5406,6 +5406,42 @@ def test_a_starts_withdrawal_spares_a_record_created_where_it_looked_at_an_empty
     assert children == [] and installs == []
 
 
+def test_a_starts_withdrawal_spares_a_complete_record_created_where_it_observed_an_empty_path(
+        tmp_path, monkeypatch):
+    """B15.1, the same empty path with a complete record: the start observes both settlement paths
+    empty before its mint; a publisher that read an OLDER request creates both complete records
+    (`_record_complete`: their text ends with the record's blank end) naming that older request before
+    the mint. Nothing stood where the start observed, so its withdrawal removes neither record, whether
+    or not they name the token it minted: both stand naming the older request, and the started request
+    is outstanding."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    root = Path(pm.environments.dependency_home_root())
+    older = default_plugins._request_provisioning(root)  # the request the publisher read
+    assert older
+    stamp.unlink()  # neither record stands: the publisher creates both where the start observes nothing
+    marker.unlink(missing_ok=True)
+    default_plugins._record_failure(root)  # the backoff that holds the start's child
+    real_mint = default_plugins._mint_request
+
+    def mint_after_a_landing(r):
+        marker.write_text(default_plugins._marker_text("rev-2", older), encoding="utf-8")
+        stamp.write_text(default_plugins._settled_text("rev-2", owed=False, consumed=older), encoding="utf-8")
+        return real_mint(r)
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_after_a_landing)
+    children.clear()
+    default_plugins.spawn_install()  # the start mints its request after the records landed
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    assert children == [] and installs == [], "an installer was spawned"
+    assert _consumed_request(marker) == older and _consumed_request(stamp) == older, \
+        "the start's withdrawal removed a record created where it had observed an empty path"
+    assert _request_record(default_plugins._state(root, "provision-requested"))[1] != older
+    assert default_plugins._request_outstanding(root) is True, \
+        "the records name the older request, so the started request stands outstanding"
+
+
 def test_every_lock_section_of_a_foreground_pass_waits_at_most_the_passes_own_wait(
         tmp_path, monkeypatch):
     """`install_and_record(wait=...)` bounds every machine-lock section of the pass: the request mint and
