@@ -8385,7 +8385,10 @@ def test_a_repair_whose_publications_both_fail_keeps_its_readable_request(tmp_pa
     request record stands."""
     import errno
 
+    import pm.environments
+
     root = tmp_path / "home"
+    monkeypatch.setattr(pm.environments, "dependency_home_root", lambda: root)
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
     stamp = default_plugins._state(root, "settled")
     marker = default_plugins._state(root, "repair-settled")
