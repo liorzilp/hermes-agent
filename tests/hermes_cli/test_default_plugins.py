@@ -7936,6 +7936,13 @@ def test_two_readers_testing_one_free_claim_both_see_it_free(tmp_path):
         os.close(first)
         os.close(second)
     assert default_plugins._publication_live(path) is False
+    reader = os.open(claim, os.O_RDWR, 0o644)  # another reader, its shared test held on the same claim
+    try:
+        assert default_plugins._claim_try(reader, shared=True) is True
+        assert default_plugins._publication_live(path) is False, \
+            "a reader's test of the claim saw another reader's test as a publisher"
+    finally:
+        os.close(reader)
     held = default_plugins._take_claim(path, 1.0)
     assert held is not None
     try:
@@ -8004,3 +8011,52 @@ def test_a_two_generation_snapshot_defers_even_where_no_generation_record_moved(
     assert default_plugins._generation(root) == generation, \
         "the generation record moved: the snapshots were not two text generations alone"
     assert len(reads) >= 4, "the cell did not read two generations in more than one snapshot"
+
+
+def test_an_interrupted_exclusive_create_closes_its_descriptor(tmp_path, monkeypatch):
+    """N19.3: :func:`_create_record` closes the record descriptor it created exclusively when its write
+    is interrupted: the descriptor is not leaked and the claim the create held is released, so the torn
+    record it left stands abandoned and a later create over it declines rather than replace it."""
+    import errno
+    import os
+
+    path = tmp_path / "state" / "settled"
+    real_write, real_open = os.write, os.open
+    closed: list = []
+    opened: dict = {}
+
+    def no_link(src, dst, *args, **kwargs):
+        raise OSError(errno.ENOTSUP, "no hard links here")
+
+    def open_hook(target, flags, *args, **kwargs):
+        fd = real_open(target, flags, *args, **kwargs)
+        if os.fspath(target) == str(path) and flags & os.O_EXCL:
+            opened["fd"] = fd  # the record's own inode, not the temporary file's
+        return fd
+
+    def interrupted(fd, payload):
+        if fd == opened.get("fd"):
+            raise KeyboardInterrupt
+        return real_write(fd, payload)
+
+    real_close = os.close
+
+    def recording_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "open", open_hook)
+    monkeypatch.setattr(os, "write", interrupted)
+    monkeypatch.setattr(os, "close", recording_close)
+    with pytest.raises(KeyboardInterrupt):
+        default_plugins._create_record(path, "rev-2\n\n", locked=False, wait=1.0)
+    monkeypatch.setattr(os, "open", real_open)
+    monkeypatch.setattr(os, "write", real_write)
+
+    assert opened.get("fd") is not None, "the create did not reach its exclusive create"
+    assert opened["fd"] in closed, "an interrupted exclusive create leaked the record descriptor it opened"
+    assert default_plugins._publication_live(path) is False, "an interrupted exclusive create kept its claim"
+    assert path.exists() and default_plugins._record_complete(path.read_text(encoding="utf-8")) is False
+    assert default_plugins._create_record(path, "rev-2\n\n", locked=False, wait=1.0) is False, \
+        "the abandoned torn record did not stop a second exclusive create"
