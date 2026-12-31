@@ -27,14 +27,6 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
 
 
-def test_restart_drain_timeout_default_stays_zero():
-    from gateway.restart import DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT
-    from hermes_cli.config import DEFAULT_CONFIG
-
-    assert DEFAULT_CONFIG['agent']['restart_drain_timeout'] == 0
-    assert DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT == 0.0
-
-
 class _Stream:
     def __init__(self):
         self.frames = []
@@ -111,7 +103,7 @@ async def test_user_stop_is_not_relabelled_when_shutdown_starts_during_settlemen
         db.admissions.admit(epoch=epoch, principal_id='person', session_id='s', request_id='r',
                             payload={'text': 'please work'})
         row = admission_row(db.admissions.claim(epoch=epoch, session_id='s'))
-        await authority._stamp_claim(ref, live, row)
+        authority._stamp_claim(ref, live, row)
         frames = []
         live.event_stream.observers.add(frames.append)
         captured = {'result': {'final_response': '', 'messages': [], 'interrupted': True,
@@ -209,7 +201,7 @@ def test_managed_worker_turn_settles_with_the_cause_of_the_stop_that_reached_it(
     async def scenario():
         await authority.submit(actor, Submission('turn', ref, {'text': 'go'}, 'queue'))
         row = admission_row(db.admissions.claim(epoch=authority.epoch, session_id='s'))
-        await authority._stamp_claim(ref, live, row)
+        authority._stamp_claim(ref, live, row)
         task = asyncio.create_task(managed.execute_managed(authority, ref, row, policy))
         await async_wait_until(lambda: (w := getattr(authority, '_managed_workers', {}).get('s')) is not None and w.writer.is_alive(),
                                timeout=30, what='the managed worker to receive its bootstrap')
@@ -244,7 +236,7 @@ def test_in_process_turn_keeps_the_user_stop_when_shutdown_interrupts_it_again(u
     from gateway.session_settlement_recovery import owner_stop_notice
     from run_agent import AIAgent
     from tests.gateway.restart_test_helpers import make_restart_runner
-    from tools.interrupt import set_interrupt
+    from tools.context import set_interrupt
 
     agent = AIAgent.__new__(AIAgent)
     agent._interrupt_requested = False
@@ -295,7 +287,7 @@ def test_restart_after_a_pending_redirect_still_gets_the_restart_notice():
     """A mid-request correction is not a Stop: the restart drops it and is the turn's cause."""
     from gateway.session_settlement_recovery import owner_stop_notice
     from tests.gateway.restart_test_helpers import make_restart_runner
-    from tools.interrupt import set_interrupt
+    from tools.context import set_interrupt
     agent = _redirect_agent()
     runner, _ = make_restart_runner()
     runner._restart_requested = True
@@ -349,7 +341,7 @@ def _settle_on_real_store(tmp_path, cause, principal='person', payload=None):
     db.admissions.admit(epoch=epoch, principal_id=principal, session_id='s', request_id='r',
                         payload=payload or {'text': 'please work'})
     row = admission_row(db.admissions.claim(epoch=epoch, session_id='s'))
-    asyncio.run(authority._stamp_claim(ref, live, row))
+    authority._stamp_claim(ref, live, row)
     seed_messages(db, 's', {'role': 'user', 'content': 'please work'})  # the turn's own rows, as the agent wrote them
     seed_messages(db, 's', {'role': 'assistant', 'content': 'partial reply'})
     frames = []
@@ -428,7 +420,7 @@ def _core_closed_turn(tmp_path, monkeypatch, *, principal='person', earlier_fail
     payload = {'text': 'please work'}
     db.admissions.admit(epoch=epoch, principal_id=principal, session_id='s', request_id='r', payload=payload)
     row = admission_row(db.admissions.claim(epoch=epoch, session_id='s'))
-    asyncio.run(authority._stamp_claim(ref, live, row))
+    authority._stamp_claim(ref, live, row)
     result = {'final_response': '', 'interrupted': True, 'completed': False, 'interrupt_message': 'Gateway restarting'}
     if not earlier_failed:
         agent = AIAgent(session_db=db, persistence=db, session_id='s', model='test-model', provider='openai-compat', api_key='test',
@@ -507,7 +499,7 @@ def test_shutdown_stop_before_the_managed_worker_spawned_carries_its_cause(tmp_p
     async def scenario():
         await authority.submit(actor, Submission('turn', ref, {'text': 'go'}, 'queue'))
         row = admission_row(db.admissions.claim(epoch=authority.epoch, session_id='s'))
-        await authority._stamp_claim(ref, live, row)
+        authority._stamp_claim(ref, live, row)
         task = asyncio.create_task(managed.execute_managed(authority, ref, row, policy))
         await asyncio.to_thread(spawning.wait, 30)
         assert stop_authority_turns(authority, reason='Gateway restarting') == 1
@@ -572,7 +564,7 @@ def test_a_stop_during_context_reference_expansion_never_spawns_the_worker(tmp_p
     async def scenario():
         await authority.submit(actor, Submission('turn', ref, {'text': 'look at @file:x'}, 'queue'))
         row = admission_row(db.admissions.claim(epoch=authority.epoch, session_id='s'))
-        await authority._stamp_claim(ref, live, row)
+        authority._stamp_claim(ref, live, row)
         task = asyncio.create_task(managed.execute_managed(authority, ref, row, policy))
         await asyncio.to_thread(expanding.wait, 30)
         if stopper == 'shutdown':

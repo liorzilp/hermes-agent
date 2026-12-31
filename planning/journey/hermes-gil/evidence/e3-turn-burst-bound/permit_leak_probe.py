@@ -54,7 +54,7 @@ async def _acquire_handle(sem):
     return None
 
 
-async def main() -> int:
+async def main() -> int:  # health: allow CC -- recorded probe linear main; splitting obscures the scenario
     results = {}
 
     # --- 1. NO-WEDGE ---
@@ -68,9 +68,9 @@ async def main() -> int:
     except TimeoutError:
         wedged = False  # correct: at the bound, further admissions queue
     for _ in range(BOUND):
-        sem.release_once() if hasattr(sem, "release_once") else sem.release()
+        sem.release_once() if hasattr(sem, "release_once") else sem.release()  # ty: ignore[not-callable]  # probe: release_once only on the handle-carrying semaphore
     await asyncio.wait_for(sem.acquire(), timeout=ACQUIRE_TIMEOUT_S)
-    sem.release_once() if hasattr(sem, "release_once") else sem.release()
+    sem.release_once() if hasattr(sem, "release_once") else sem.release()  # ty: ignore[not-callable]  # probe: release_once only on the handle-carrying semaphore
     results["no_wedge"] = (wedged is False)
 
     # --- 2. PER-HANDLE RELEASE-ONCE IDEMPOTENCE ---
@@ -185,7 +185,7 @@ async def main() -> int:
 
     _stub_authority = _types.SimpleNamespace()
     _orig_raa = _gsa.require_active_authority
-    _gsa.require_active_authority = lambda *a, **k: _stub_authority
+    _gsa.require_active_authority = lambda *a, **k: _stub_authority  # ty: ignore[invalid-assignment]  # probe stub answers any signature
     try:
         # exception path, through the REAL admit: the sentinel must propagate
         sentinel_propagated = False
@@ -199,6 +199,7 @@ async def main() -> int:
         drive_ok = False
         try:
             _sem = sat.turn_pipeline_semaphore(_exc_adapter)
+            assert _sem is not None  # probe: a configured bound always yields a semaphore
             for _ in range(BOUND):
                 await asyncio.wait_for(_sem.acquire(), timeout=ACQUIRE_TIMEOUT_S)
             try:
@@ -206,7 +207,7 @@ async def main() -> int:
                 drive_ok = False  # over-release would grant a (BOUND+1)-th permit
             except TimeoutError:
                 drive_ok = sentinel_propagated
-        except Exception:
+        except Exception:  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
             drive_ok = False
         # success path, through the REAL admit on a FRESH runner: the permit stays HELD
         hold_ok = False
@@ -218,6 +219,7 @@ async def main() -> int:
             # abandonment path is FIELD 3's test, not this arm's)
             _admitted = await sat.admit_api_turn_async(_ok_adapter, steps=_ok_steps())
             _sem2 = sat.turn_pipeline_semaphore(_ok_adapter)
+            assert _sem2 is not None  # probe: a configured bound always yields a semaphore
             # arithmetically correct window arm: one admission holds ONE permit, so
             # exactly BOUND-1 permits remain free — drain them, then the BOUND-th
             # acquire must TIME OUT (the admitted window holds the last permit).
@@ -231,7 +233,7 @@ async def main() -> int:
                     hold_ok = True   # exactly one short: the window holds it
             except TimeoutError:
                 hold_ok = False  # fewer than BOUND-1 free: over-acquisition upstream
-        except Exception:
+        except Exception:  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
             hold_ok = False
     finally:
         _gsa.require_active_authority = _orig_raa

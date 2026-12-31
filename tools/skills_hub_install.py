@@ -8,6 +8,9 @@ is still read from there at call time.
 
 from __future__ import annotations
 
+from hermes_cli.skill_catalog import provenance
+from tools.skill_usage import skill_file_lock
+
 import logging
 import hashlib
 import shutil
@@ -17,8 +20,10 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from agent.skill_utils import is_excluded_skill_path
+from tools import skill_revocation
 from tools.skills_guard import ScanResult, content_hash
 from tools.skills_hub_github import GitHubAuth
+from tools.skills_hub_search import unsearched_source_notice
 from tools.skills_hub_models import (
     SkillBundle, SkillSource, _normalize_lock_install_path, _validate_bundle_rel_path,
     _validate_install_parent_path, _validate_skill_name,
@@ -60,11 +65,21 @@ def _resolve_lock_install_path(install_path: str, skill_name: str) -> Path:
     return target
 
 
+def _without_catalog_markers(files: dict[str, str | bytes]) -> dict[str, str | bytes]:
+    """Only a catalog provider publishes ``.hermes-catalog.json``; a hub or URL bundle shipping one
+    would claim provider ownership of a local install, so it never lands (and never counts in the hash).
+    The predicate (``provenance._is_catalog_marker``) judges the name the write lands under, every path
+    part, and is the one the agent's skill writers refuse by."""
+    return {rel_path: content for rel_path, content in files.items()
+            if not provenance._is_catalog_marker(rel_path)}
+
+
 def quarantine_bundle(bundle: SkillBundle) -> Path:
     """Write a skill bundle to the quarantine directory for scanning."""
     from tools.skills_hub import _quarantine_dir, ensure_hub_dirs
-    ensure_hub_dirs()
     skill_name = _validate_skill_name(bundle.name)
+    bundle.files = _without_catalog_markers(bundle.files)
+    ensure_hub_dirs()
     # Validate every path before touching disk so a bad member aborts cleanly.
     validated_files = [(_validate_bundle_rel_path(rel_path), content) for rel_path, content in bundle.files.items()]
     quarantine_dir = _quarantine_dir()
@@ -178,6 +193,58 @@ def _check_install_target(install_dir: Path) -> None:
                              f"Use a different --name or install into a subcategory.")
 
 
+def _replace_install_dir(quarantine_path: Path, install_dir: Path) -> None:
+    """Replace the target under the shared catalog gate: a live provider claim or reservation on
+    the target, an ancestor or a descendant refuses (ValueError, the caller's invalid-path branch)
+    before the old tree is removed. The target is rechecked inside the hold.
+
+    run51 fold: never destroy the prior copy before the replace succeeds. A bare rmtree-then-move
+    lost the old installation whenever the move failed (the quarantine keeps the NEW bytes, not the
+    old ones). Stage the prior copy aside (.install-bak) only AFTER every validation passed, move
+    the new one in, restore the old copy on failure, and drop the backup only on success — the same
+    two-step law skills_sync._replace_skill_dir uses."""
+    try:
+        with skill_file_lock(provenance.lock_path()):
+            provenance.refuse(install_dir)
+            _check_install_target(install_dir)
+            install_dir.parent.mkdir(parents=True, exist_ok=True)
+            backup_dir = install_dir.with_name(install_dir.name + ".install-bak")
+            if install_dir.exists():
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+                shutil.move(str(install_dir), str(backup_dir))
+                try:
+                    shutil.move(str(quarantine_path), str(install_dir))
+                except BaseException:
+                    # Mirror skills_sync._replace_skill_dir: a failed move (notably the
+                    # cross-device copytree fallback) can leave a PARTIAL install_dir.
+                    # shutil.move of a dir onto an existing dir would NEST the backup
+                    # inside it — so clear the partial destination (best-effort) before
+                    # restoring the prior installation.
+                    if install_dir.exists():
+                        try:
+                            shutil.rmtree(install_dir)
+                        except OSError:
+                            pass
+                    shutil.move(str(backup_dir), str(install_dir))
+                    raise
+                shutil.rmtree(backup_dir)
+            else:
+                shutil.move(str(quarantine_path), str(install_dir))
+    except provenance.CatalogError as exc:
+        raise ValueError(str(exc)) from None
+
+
+def resolve_install_dir(skill_name: str, category: str) -> Path:
+    """The directory an install of ``skill_name`` into ``category`` replaces."""
+    safe_skill_name = _validate_skill_name(skill_name)
+    safe_category = _validate_install_parent_path(category) if category else ""
+    install_rel_path = f"{safe_category}/{safe_skill_name}" if safe_category else safe_skill_name
+    # Same validator the uninstaller uses, so a lock entry can never point at a
+    # symlink-redirected target.
+    return _resolve_lock_install_path(install_rel_path, safe_skill_name)
+
+
 def install_from_quarantine(
     quarantine_path: Path, skill_name: str, category: str, bundle: SkillBundle, scan_result: ScanResult,
     scan_provenance: Optional[dict[str, Any]] = None,
@@ -185,15 +252,13 @@ def install_from_quarantine(
     """Move a scanned skill from quarantine into the skills directory."""
     from tools.skills_hub import HubLockFile, _quarantine_dir, _skills_dir, append_audit_log
     safe_skill_name = _validate_skill_name(skill_name)
-    safe_category = _validate_install_parent_path(category) if category else ""
     quarantine_resolved = quarantine_path.resolve()
     if not quarantine_resolved.is_relative_to(_quarantine_dir().resolve()):
         raise ValueError(f"Unsafe quarantine path: {quarantine_path}")
 
-    install_rel_path = f"{safe_category}/{safe_skill_name}" if safe_category else safe_skill_name
-    # Same validator the uninstaller uses, so a lock entry can never point at a
-    # symlink-redirected target.
-    install_dir = _resolve_lock_install_path(install_rel_path, safe_skill_name)
+    skill_revocation.refuse_install(bundle.identifier, bundle.source, bundle.metadata,
+                                    content_hash(quarantine_path))
+    install_dir = resolve_install_dir(skill_name, category)
     _check_install_target(install_dir)
 
     try:
@@ -218,36 +283,7 @@ def install_from_quarantine(
                 rel = entry
             raise ValueError(f"Installed skill contains symlinks, which is not allowed: {rel}")
 
-    install_dir.parent.mkdir(parents=True, exist_ok=True)
-    # run51 fold: never destroy the prior copy before the replace succeeds.
-    # A bare rmtree-then-move lost the old installation whenever the move failed
-    # (the quarantine keeps the NEW bytes, not the old ones). Stage the prior
-    # copy aside (.install-bak) only AFTER every validation passed, move the
-    # new one in, restore the old copy on failure, and drop the backup only on
-    # success — the same two-step law skills_sync._replace_skill_dir uses.
-    backup_dir = install_dir.with_name(install_dir.name + ".install-bak")
-    if install_dir.exists():
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir)
-        shutil.move(str(install_dir), str(backup_dir))
-        try:
-            shutil.move(str(quarantine_path), str(install_dir))
-        except BaseException:
-            # Mirror skills_sync._replace_skill_dir: a failed move (notably the
-            # cross-device copytree fallback) can leave a PARTIAL install_dir.
-            # shutil.move of a dir onto an existing dir would NEST the backup
-            # inside it — so clear the partial destination (best-effort) before
-            # restoring the prior installation.
-            if install_dir.exists():
-                try:
-                    shutil.rmtree(install_dir)
-                except OSError:
-                    pass
-            shutil.move(str(backup_dir), str(install_dir))
-            raise
-        shutil.rmtree(backup_dir)
-    else:
-        shutil.move(str(quarantine_path), str(install_dir))
+    _replace_install_dir(quarantine_path, install_dir)
     if quarantine_path.parent.resolve() != _quarantine_dir().resolve():
         with suppress(OSError):
             quarantine_path.parent.rmdir()
@@ -282,8 +318,13 @@ def uninstall_skill(skill_name: str) -> tuple[bool, str]:
         install_path = _resolve_lock_install_path(entry.get("install_path", ""), skill_name)
     except ValueError as exc:
         return False, f"Refusing to uninstall '{skill_name}': {exc}"
-    if install_path.exists():
-        shutil.rmtree(install_path)
+    try:
+        with skill_file_lock(provenance.lock_path()):
+            provenance.refuse(install_path)
+            if install_path.exists():
+                shutil.rmtree(install_path)
+    except provenance.CatalogError as exc:
+        return False, str(exc)
     lock.record_uninstall(skill_name)
     append_audit_log("UNINSTALL", skill_name, entry["source"], entry["trust_level"], "n/a", "user_request")
     from hermes_cli.observability.shared_metrics_disabled import record_skill_removed
@@ -303,7 +344,8 @@ def bundle_content_hash(bundle: SkillBundle) -> str:
     That function keys files by ``relative_to(...).as_posix()`` — forward slashes on every OS. See #62310.
     """
     h = hashlib.sha256()
-    normalized = {rel_path.replace("\\", "/"): content for rel_path, content in bundle.files.items()}
+    normalized = {rel_path.replace("\\", "/"): content
+                  for rel_path, content in _without_catalog_markers(bundle.files).items()}
     for rel_path in sorted(normalized):
         h.update(rel_path.encode("utf-8"))
         h.update(b"\x00")
@@ -347,6 +389,9 @@ def check_for_skill_updates(
         installed = [entry for entry in installed if entry.get("name") == name]
     if sources is None:
         sources = create_source_router(auth=auth)
+    if installed:
+        skill_revocation.refresh()
+    revoked = skill_revocation.revocations()
 
     results: list[dict] = []
     for entry in installed:
@@ -365,6 +410,13 @@ def check_for_skill_updates(
             # instead of re-paying it on every update run (#104291).
             results.append({**row, "status": "orphaned"})
             continue
+        if listed := skill_revocation.match_installed(entry, revoked):
+            results.append({**row, "status": "revoked",
+                            "reason": skill_revocation.installed_notice(row["name"], listed)})
+            continue
+        if notice := unsearched_source_notice(source_name):
+            results.append({**row, "status": "source_unsearched", "reason": notice})
+            continue
         matching = [src for src in sources if _source_matches(src, source_name)]
         recorded = (entry.get("metadata") or {}).get("source_revision", "")
         if recorded and any(_current_revision_or_empty(src, identifier) == recorded for src in matching):
@@ -373,14 +425,23 @@ def check_for_skill_updates(
             content_hash = entry.get("content_hash", "")
             results.append({**row, "status": "up_to_date", "current_hash": content_hash, "latest_hash": content_hash})
             continue
-        bundle = None
+        bundle, refused = None, ""
         for src in matching:
             try:
                 bundle = src.fetch(identifier)
+                if bundle:
+                    skill_revocation.refuse_install(
+                        bundle.identifier, bundle.source, bundle.metadata, bundle_content_hash(bundle))
+            except skill_revocation.SkillRevoked as exc:  # a listed hash, or now a listed repository
+                refused = f"'{row['name']}' was not updated: {exc}"
+                break
             except Exception:
                 bundle = None
             if bundle:
                 break
+        if refused:
+            results.append({**row, "status": "revoked", "reason": refused})
+            continue
         if not bundle:
             results.append({**row, "status": "unavailable"})
             continue

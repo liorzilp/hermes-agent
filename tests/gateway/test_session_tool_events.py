@@ -68,12 +68,12 @@ def test_presented_marks_rows_a_sequential_callback_never_asked():
 def test_clarify_spill_threshold_fits_its_schema():
     from tools.clarify_tool import MAX_CHOICES, MAX_QUESTIONS, MAX_CHOICE_CHARS, MAX_RESULT_CHARS
     from tools.registry import registry
-    assert registry.get_max_result_size("clarify") == MAX_RESULT_CHARS
+    assert registry.get_max_result_size("clarify", None) == MAX_RESULT_CHARS
     assert MAX_RESULT_CHARS >= MAX_QUESTIONS * MAX_CHOICES * MAX_CHOICE_CHARS * 2
 
 
 def test_big_submitted_batch_stays_structured_past_the_generic_threshold():
-    from tools.tool_result_storage import maybe_persist_tool_result
+    from tools.results import maybe_persist_tool_result
     batch = [{"question": f"Q{i}?", "choices": ["x" * 8000, "y" * 8000, "z" * 8000, "w" * 8000]} for i in range(2)]
     result = _clarify(batch, lambda qs: {"answers": {"q0": "x" * 8000}, "outcome": "submitted"})
     assert 50_000 < len(result) < 400_000
@@ -134,8 +134,7 @@ def test_clarify_tool_complete_event_keeps_responses():
 
 
 def test_maximal_timeout_batch_stays_under_the_turn_budget():
-    from tools.budget_config import DEFAULT_BUDGET
-    from tools.tool_result_storage import enforce_turn_budget
+    from tools.results import DEFAULT_BUDGET, enforce_turn_budget
     batch = [{"question": f"Q{i}?", "choices": ["x" * 8000, "y" * 8000, "z" * 8000, "w" * 8000]} for i in range(5)]
     result = _clarify(batch, lambda qs: {"answers": {}, "outcome": "timed_out"})
     assert len(result) < DEFAULT_BUDGET.turn_budget

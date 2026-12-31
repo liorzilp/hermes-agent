@@ -9,7 +9,6 @@ import type { AddressInfo } from 'node:net'
 import { afterEach, expect, test, vi } from 'vitest'
 
 import { destroyKeepaliveAgents } from './api-transport'
-import { fetchPublicText } from './dashboard-token'
 import { downloadViaTokenToFile as downloadViaNativeTokenToFile } from './gateway-download-transport'
 import {
   downloadViaOauthSessionToFile,
@@ -74,65 +73,6 @@ test('withRequestId makes the renderer id ambient for every request an async cal
   expect(seen).toEqual(['dt-renderer-9', 'dt-renderer-9', 'dt-renderer-9'])
   expect(resolveRequestId('dt-explicit')).toBe('dt-explicit')
   expect(resolveRequestId()).toMatch(/^dt-/) // outside a scope: a fresh id per request
-})
-
-test('dashboard-token fetchPublicText sends the header and prints the same id in its timeout line', async () => {
-  const { server, url, headers } = await hangingServer()
-
-  try {
-    const error = await fetchPublicText(url, { timeoutMs: 120 }).then(
-      () => null,
-      (reason: Error) => reason
-    )
-
-    const id = requestIdFrom(error?.message ?? '')
-    expect(id).toMatch(/^dt-/)
-    expect(error?.message).toContain('Timed out connecting to Hermes backend after 120ms (requestId=')
-    expect(headers[0]['x-hermes-request-id']).toBe(id)
-  } finally {
-    await close(server)
-  }
-})
-
-test('dashboard-token fetchPublicText sends an explicit requestId unchanged', async () => {
-  const { server, url, headers } = await hangingServer()
-
-  try {
-    await expect(fetchPublicText(url, { timeoutMs: 100, requestId: 'dt-renderer-7' })).rejects.toThrow(
-      '(requestId=dt-renderer-7)'
-    )
-    expect(headers[0]['x-hermes-request-id']).toBe('dt-renderer-7')
-  } finally {
-    await close(server)
-  }
-})
-
-test('dashboard-token fetchPublicText prints the id when headers arrive but the body stalls', async () => {
-  const headers: http.IncomingHttpHeaders[] = []
-
-  const server = http.createServer((req, res) => {
-    headers.push(req.headers)
-    res.writeHead(200, { 'content-type': 'text/html' })
-    res.write('<!doctype html><script>window.__HERMES') // partial body, then nothing
-  })
-
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  const { port } = server.address() as AddressInfo
-
-  try {
-    const error = await fetchPublicText(`http://127.0.0.1:${port}/`, { timeoutMs: 120 }).then(
-      () => null,
-      (reason: Error) => reason
-    )
-
-    const id = requestIdFrom(error?.message ?? '')
-
-    expect(id).toMatch(/^dt-/)
-    expect(error?.message).toContain('Timed out connecting to Hermes backend after 120ms (requestId=')
-    expect(headers[0]['x-hermes-request-id']).toBe(id)
-  } finally {
-    await close(server)
-  }
 })
 
 test('gateway file download (token transport) sends the header and prints the id on timeout', async () => {

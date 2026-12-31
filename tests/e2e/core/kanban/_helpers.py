@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+from tests.fixtures.child_env import hermes_child_env
 
 REPO = Path(__file__).resolve().parents[4]
 PY = sys.executable
@@ -84,8 +85,8 @@ class Board:
             encoding="utf-8",
         )
         (self.hermes_home / ".env").write_text("OPENAI_API_KEY=sk-fake-e2e\n", encoding="utf-8")
-        # Workers run from a cwd outside the task workspace (stdlib-shadow crash class,
-        # see _worker_spawn_cwd); the wrapper pins THIS checkout on the path.
+        # Workers run with ``-P`` so their workspace cwd stays off sys.path (stdlib-shadow
+        # crash class); the wrapper pins THIS checkout on the path.
         self.hermes_bin = self.root / "hermes-bin"
         self.hermes_bin.write_text(
             "#!/bin/sh\n"
@@ -94,8 +95,7 @@ class Board:
 
     # env / processes -------------------------------------------------------
     def env(self) -> dict[str, str]:
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith("HERMES_") and not k.endswith(("_API_KEY", "_TOKEN"))}
+        env = hermes_child_env(lambda k: not k.startswith("HERMES_") and not k.endswith(("_API_KEY", "_TOKEN")))
         env.pop("PYTEST_CURRENT_TEST", None)
         env.update({
             "HOME": str(self.home), "HERMES_HOME": str(self.hermes_home),

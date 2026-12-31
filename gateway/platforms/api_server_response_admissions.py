@@ -52,23 +52,15 @@ def _lookup_admission(authority, store, durable_key, request_id):
     return authority, SessionRef(authority.profile_id, row['target_session_id']), row
 
 
-def _restore_admitted_steps(found):
-    """``_restore_admitted`` as write steps: the restore/check reads run in workers (the
-    admission drives resume their generators on the owner loop — #145999), the publication
-    resumes on it."""
-    if found is not None and found[2]['status'] in {'queued', 'started'}:
-        from gateway.session_api import restore_api_session_steps
-        from gateway.session_api_turn import check_api_turn_steps
-        authority, ref, row = found
-        yield from restore_api_session_steps(authority, ref.session_id)
-        yield from check_api_turn_steps(authority, ref, row['payload'])
-    return found
-
-
 def _restore_admitted(found):
-    """Sync door: drives ``_restore_admitted_steps`` inline (tests, off-loop callers)."""
-    from gateway.session_api import run_steps
-    return run_steps(_restore_admitted_steps(found))
+    """The owner-loop half of a found admission: a live one's session is restored and checked."""
+    if found is not None and found[2]['status'] in {'queued', 'started'}:
+        from gateway.session_api import restore_api_session
+        from gateway.session_api_turn import check_api_turn
+        authority, ref, row = found
+        restore_api_session(authority, ref.session_id)
+        check_api_turn(authority, ref, row['payload'])
+    return found
 
 
 def _lookup_call(adapter, durable_key, request_id):
@@ -80,14 +72,9 @@ def _lookup_call(adapter, durable_key, request_id):
 
 
 async def find_admission(adapter, durable_key, request_id):
-    """``_lookup_admission`` off the loop, then the session restore's READS off the loop and
-    its publication on it (the loop owns the live maps — #145999)."""
+    """``_lookup_admission`` off the loop, then the session restore on it."""
     store, call = _lookup_call(adapter, durable_key, request_id)
-    found = await store.off_loop(*call)
-    if found is not None and found[2]['status'] in {'queued', 'started'}:
-        from gateway.session_api import run_steps_in_workers
-        await run_steps_in_workers(_restore_admitted_steps(found))
-    return found
+    return _restore_admitted(await store.off_loop(*call))
 
 
 def admitted_context(admitted, *, replay=False):
@@ -111,7 +98,7 @@ def _admit_steps(adapter, durable_key, request_id, binding, run_kwargs, model):
     store, lookup = _lookup_call(adapter, durable_key, request_id)
     if not (yield partial(store.bind_request_key, durable_key[0], binding, model=model)):
         raise AuthorityRefusal('admission_conflict')
-    admitted = yield from _restore_admitted_steps((yield partial(store.atomically, *lookup)))
+    admitted = _restore_admitted((yield partial(store.atomically, *lookup)))
     if admitted is not None:
         return (*admitted, True)
     try:
@@ -121,7 +108,7 @@ def _admit_steps(adapter, durable_key, request_id, binding, run_kwargs, model):
     except Exception:
         # A definite pre-admission refusal does not reserve a poisoned identity. If storage
         # cannot prove absence, leave the binding intact for later recovery.
-        if (yield from _restore_admitted_steps((yield partial(store.atomically, *lookup)))) is None:
+        if _restore_admitted((yield partial(store.atomically, *lookup))) is None:
             yield partial(store.forget_unadmitted_request, durable_key[0])
         raise
     yield partial(store.bind_request_admission, durable_key[0], admitted[2]['admission_id'])
@@ -168,7 +155,8 @@ async def _bind_successor(adapter, session_id, run_kwargs):
 
 async def prepare_context(adapter, request, body, gateway_session_key, durable_key, scope, key):
     """Validate first-time requests; exact retries use the accepted payload and result only."""
-    import asyncio
+    from gateway.platforms.api_server_drain import drain_gate
+    gate = drain_gate(adapter)
     from gateway.platforms.api_server import (
         _auto_truncate_response_history, _content_has_visible_payload, _error_response)
     from gateway.platforms.api_server_openai_routes import _parse_responses_input, _parse_conversation_history
@@ -181,7 +169,7 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
     response_store = adapter._current_response_store()
     if body.get('conversation'):
         previous = await response_store.off_loop(response_store.get_conversation, body['conversation'])
-    messages, error = _parse_responses_input(body['input'])
+    messages, error = _parse_responses_input(body['input'], allow_audio=True)
     if error is not None:
         return None, error
     history = []
@@ -196,7 +184,7 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
         if stored is None:
             return None, _error_response(f'Previous response not found: {previous}', 404)
         history = list(stored.get('conversation_history', []))
-        chain_root = await asyncio.to_thread(_stored_owner, adapter, stored.get('session_id'))
+        chain_root = await gate.to_thread(_stored_owner, adapter, stored.get('session_id'))
         from gateway.platforms.api_server_authority_runs import continued_session
         stored_session_id, error = await continued_session(adapter, chain_root, request_id)
         if error is not None:
@@ -210,7 +198,7 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
     if body.get('truncation') == 'auto':
         history = _auto_truncate_response_history(history)
     declared_selected = not stored_session_id and bool(gateway_session_key)
-    session_id = stored_session_id or await asyncio.to_thread(
+    session_id = stored_session_id or await gate.to_thread(
         adapter._declared_conversation_session, gateway_session_key) or str(uuid.uuid4())
     if durable_key and not stored_session_id and not gateway_session_key:
         session_id = 'response-' + hashlib.sha256(f'{scope}\0{key}'.encode()).hexdigest()
@@ -218,6 +206,10 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
         gateway_session_key=gateway_session_key, model_alias=body.get('model'))
     if error is not None:
         return None, error
+    from gateway.platforms.api_server_media_parts import audio_refusal
+    if (refused := await audio_refusal(adapter, messages, lambda: _parse_responses_input(body['input'])[1], route=route,
+            overrides=overrides, session_key=gateway_session_key or session_id, to_thread=gate.to_thread)) is not None:
+        return None, refused  # today's refusal: this model does not take audio
     from gateway.platforms.api_server import _request_relay_metadata
     run_kwargs = dict(user_message=user_message, conversation_history=history,
         ephemeral_system_prompt=instructions, session_id=session_id,

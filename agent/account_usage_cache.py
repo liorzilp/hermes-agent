@@ -9,18 +9,19 @@ Slots are keyed per profile home AND per account: one process may serve many pro
 provider may have a pool of credentials whose usage must not contaminate each other. A fetcher
 that can identify its account (a decoded Codex JWT principal) dedupes several credentials of one
 account onto a single slot; fetchers that cannot get one slot per credential, never a
-provider-wide singleton. The legacy provider slot (``identity_id=None``) remains the single-account
-gauge: a per-turn or ``/usage`` fetch still lands there, so non-pooled chips are unchanged.
+provider-wide singleton. Single and pooled reads of a known login use the SAME account slot:
+changing the pool size must not resurrect a previous reading. The provider slot remains for
+providers without a discoverable credential (e.g. a self-managed plugin).
 """
 
 from __future__ import annotations
 
-import dataclasses
-import logging
 import threading
 import time
 from contextvars import copy_context
-from typing import TYPE_CHECKING, Any, Iterable, Optional
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, Iterable, Literal, Optional
 
 if TYPE_CHECKING:
     from agent.account_usage import AccountUsageSnapshot
@@ -31,228 +32,51 @@ REFRESH_AFTER_S = 120.0
 # credential's windows stop updating, and reporting stale numbers as live would mislabel an
 # account that may have recovered (or worsened) in the meantime.
 SNAPSHOT_STALE_AFTER_S = 15 * 60.0
+# After a failed or throttled refresh, the last good reading of the single-account slot is still
+# shown as a dated reference (never as a live gauge) for at most this long after it was fetched.
+LAST_KNOWN_MAX_AGE_S = 6 * 3600.0
 # Providers whose poll interval EXCEEDS the default staleness window need a matching
 # threshold, or the gauge renders ``unknown`` for most of every cycle. Anthropic:
-# 30-minute poll interval + slack.
+# its 15-minute poll interval (below) plus slack.
 STALE_AFTER_S_BY_PROVIDER: dict[str, float] = {"anthropic": 40 * 60.0}
-
-# Providers whose usage endpoint enforces a tight server-side poll budget.
-# Anthropic's OAuth usage endpoint allows only a few polls per hour and
-# answers overruns with 429 + a ~1h sliding retry-after, so the network
-# interval for it is deliberately far slower than the generic 2-minute
-# cache throttle. All surfaces (picker, per-turn session.usage, /usage,
-# /status) share this one gate — there is exactly ONE network sampler per
-# provider slot, and everything else reads the cache. 15 minutes
-# (owner-approved 2026-11-02): 4/hour keeps the account-limits pane
-# current during active sessions; the shared 429 lockout above still
-# stands every surface down together when the server says no.
+# Providers whose usage endpoint enforces a tight server-side poll budget. Anthropic's
+# OAuth usage endpoint allows only a few polls per hour and answers overruns with 429 + a
+# ~1h sliding retry-after, so a slot whose latest fetch SUCCEEDED is re-polled no sooner
+# than this: 15 minutes (owner-approved 2026-11-02) keeps the account-limits pane current
+# during active sessions. A failed fetch keeps the generic interval and a recorded
+# rate-limit deadline, so a broken or rotated read recovers as for every other provider.
 PROVIDER_MIN_INTERVAL_S: dict[str, float] = {"anthropic": 900.0}
 
-_logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 # slot key (home, provider, identity_id, base_url) → snapshot
 _snapshots: dict[tuple[str, str, str, str], AccountUsageSnapshot] = {}
-# slot key → WALL-CLOCK deadline until which the server told us to back off
-# (honors a 429 ``Retry-After``; retrying earlier only restarts the window).
-# Wall clock + a small on-disk mirror make the lockout effective ACROSS
-# processes (gateway, TUI, CLI one-shots) — a per-process dict would let each
-# restart the server's sliding window independently.
-_lockout_until: dict[tuple[str, str, str, str], float] = {}
-
-
-def _lockout_file():
-    from pathlib import Path
-
-    try:
-        from hermes_constants import get_default_hermes_root
-
-        home = get_default_hermes_root()
-    except Exception:  # health: allow BLE001 -- config-root probe falls back to HERMES_HOME; any failure means "no home"
-        import os
-
-        home = os.environ.get("HERMES_HOME")
-    if not home:
-        return None
-    d = Path(home) / "cache"
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return None
-    return d / "usage-poll-lockouts.json"
-
-
-def _load_lockouts() -> None:
-    """Best-effort load of persisted cross-process state (wall clock)."""
-    import json
-
-    path = _lockout_file()
-    if path is None:
-        return
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not isinstance(raw, dict):
-            return
-        now = time.time()
-        for key_str, deadline in (raw.get("lockouts") or {}).items():
-            try:
-                home_name, provider, identity, base = key_str.split("|")
-            except ValueError:
-                continue
-            if float(deadline) > now:
-                _lockout_until[(home_name, provider, identity, base)] = float(deadline)
-            else:
-                _lockout_until.pop((home_name, provider, identity, base), None)
-        for key_str, wall in (raw.get("last_try") or {}).items():
-            try:
-                home_name, provider, identity, base = key_str.split("|")
-            except ValueError:
-                continue
-            known = _last_try_wall.get((home_name, provider, identity, base))
-            if known is None or float(wall) > known:
-                _last_try_wall[(home_name, provider, identity, base)] = float(wall)
-    except Exception:  # health: allow BLE001 -- corrupt/foreign file: start empty rather than break every fetch
-        _logger.debug("usage lockout state unreadable; starting empty", exc_info=True)
-
-
-# Per-THREAD: set while the calling thread holds the cross-process claim lock
-# (the claim path persists inside its locked section; a second acquire on a
-# fresh handle would deadlock against ourselves). A module-wide flag would
-# let another thread's note_usage_lockout persist unlocked while the claim
-# thread still holds the file lock.
-_claim_lock_held = threading.local()
-class _WarnOnce:
-    """Warn-once is per PROCESS (a racy double warning does no harm); attribute
-    mutation avoids both a threading.local (re-warns per thread) and a
-    function-scope rebinding (shadows the module flag)."""
-
-    warned = False
-
-
-_claim_lock_warned = _WarnOnce()
-
-
-def _persist_lockouts() -> None:
-    """MERGE (not overwrite): other processes' entries survive our write.
-
-    The read/merge/replace runs under the cross-process claim lock when we
-    do not already hold it: a concurrent claim writer replacing the file
-    between our read and our replace would otherwise DROP a just-recorded
-    429 lockout deadline (``note_usage_lockout`` persists through here)."""
-    import json
-
-    if getattr(_claim_lock_held, "value", False):
-        _persist_lockouts_locked()
-        return
-    lock_path = _claim_lock_file()
-    if lock_path is None:
-        _persist_lockouts_locked()
-        return
-    from hermes_cli.active_sessions import _FileLock
-    try:
-        with _FileLock(lock_path, timeout=5.0):
-            _persist_lockouts_locked()
-    except (RuntimeError, OSError):
-        # Best-effort as before the lock existed: merging unlocked still
-        # keeps our entries; the claim path (which refuses on lock failure)
-        # carries the double-poll protection.
-        _persist_lockouts_locked()
-
-
-def _persist_lockouts_locked() -> None:
-    """The merge itself; callers hold the cross-process lock (or accept best-effort)."""
-    import json
-
-    path = _lockout_file()
-    if path is None:
-        return
-    now = time.time()
-    merged_lockouts, merged_last_try = {}, {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        if isinstance(raw, dict):
-            merged_lockouts = raw.get("lockouts") or {}
-            merged_last_try = raw.get("last_try") or {}
-    except Exception:  # health: allow BLE001 -- corrupt/foreign file: keep our own entries only
-        _logger.debug("usage lockout persist skipped (corrupt/foreign file); keeping own entries", exc_info=True)
-    for k, v in _lockout_until.items():
-        if v > now:
-            merged_lockouts["|".join(k)] = v
-    for k, v in _last_try_wall.items():
-        key_str = "|".join(k)
-        if v > float(merged_last_try.get(key_str, 0.0)):
-            merged_last_try[key_str] = v
-    try:
-        import os
-        import tempfile
-
-        payload = json.dumps({"lockouts": merged_lockouts, "last_try": merged_last_try})
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".usage-poll-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-            os.replace(tmp, path)  # atomic: readers never see a torn file
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-    except OSError:
-        pass
-
-
-_last_try_wall: dict[tuple[str, str, str, str], float] = {}
-_load_lockouts()
-
-# The async refresh worker holds the claim its spawner took; the fetcher gate
-# must not refuse (or double-claim) for THAT call. A contextvar marks it.
-import contextvars
-
-_gate_exempt: contextvars.ContextVar[bool] = contextvars.ContextVar("usage_gate_exempt", default=False)
-
-
-def gate_exempt() -> bool:
-    return _gate_exempt.get()
-
-
-def _cache_serve_cls():
-    """The AccountUsageSnapshot subclass marking a gate stand-down RE-SERVE of
-    an already-cached object (not a fresh fetch). ``remember_account_usage``
-    skips it — re-membering with a newer start would trip the late-fetch guard
-    and drop the inflight worker's fresh result. Defined lazily: the base class
-    lives in agent.account_usage, which imports this module only lazily."""
-    global _CacheServeSnapshot
-    try:
-        return _CacheServeSnapshot
-    except NameError:
-        from agent.account_usage import AccountUsageSnapshot
-
-        @dataclasses.dataclass(frozen=True)
-        class _Impl(AccountUsageSnapshot):
-            __slots__ = ()
-
-        _CacheServeSnapshot = _Impl
-        return _CacheServeSnapshot
-
-
-def as_cache_serve(snapshot):
-    """Re-box *snapshot* as a cache-serve marker (same fields, same data)."""
-    cls = _cache_serve_cls()
-    if isinstance(snapshot, cls):
-        return snapshot
-    return cls(**{f.name: getattr(snapshot, f.name) for f in dataclasses.fields(snapshot)})
 # slot key → monotonic time the stored snapshot's fetch STARTED (late-fetch guard)
 _started: dict[tuple[str, str, str, str], float] = {}
 # slot key → monotonic time of the last refresh try (success or failure)
 _last_try: dict[tuple[str, str, str, str], float] = {}
+# slot key → monotonic deadline before which the provider must not be re-polled:
+# a 429's ``retry-after`` outlives the normal refresh interval, and every re-poll
+# inside it restarts the provider-side penalty clock (#160978).
+_rate_limited_until: dict[tuple[str, str, str, str], float] = {}
 _inflight: set[tuple[str, str, str, str]] = set()
+# slot key → monotonic start of the latest background refresh that failed (raised, or got
+# no windows); cleared once a fetch that started later lands windows in that slot
+_failed: dict[tuple[str, str, str, str], float] = {}
+# The resolver positively found conflicting or unreadable sources, not an anonymous provider.
+_AMBIGUOUS = "ambiguous"
+# Real IDs are prefixed. None is meaningful: the fetch started without a unique login.
+_UNCAPTURED = ""
 
 
 def _key(provider: str, identity_id: Optional[str] = None, base_url: Optional[str] = None) -> tuple[str, str, str, str]:
+    from agent.allowance.route import endpoint_id
     from hermes_constants import hermes_home_key
 
     return (
         hermes_home_key(),
         str(provider or "").strip().lower(),
         str(identity_id or "").strip(),
-        str(base_url or "").strip().rstrip("/"),
+        endpoint_id(provider, base_url),
     )
 
 
@@ -280,6 +104,10 @@ def _identity_id_for(provider: str, entry: Any) -> str:
     token = str(getattr(entry, "runtime_api_key", "") or "").strip()
     if not token:
         return f"entry:{getattr(entry, 'id', '')}"
+    return _token_identity(provider, token)
+
+
+def _token_identity(provider: str, token: str) -> str:
     if provider == "openai-codex":
         from agent.credential_pool import _codex_principal_identity
 
@@ -291,57 +119,147 @@ def _identity_id_for(provider: str, entry: Any) -> str:
     return f"fp:{hashlib.sha256(token.encode('utf-8')).hexdigest()[:16]}"
 
 
+def _login_id(provider: str) -> Optional[str]:
+    """Non-secret single-login identity, re-read after env reloads and external sign-ins.
+
+    Inspect persisted entries and profile-scoped secrets only. A runtime resolver could seed,
+    rotate or heal a pool as a side effect of opening the picker.
+    """
+    from agent.credential_pool import PooledCredential, get_env_prefer_dotenv
+    from hermes_cli.auth import get_provider_auth_state, read_credential_pool
+    from providers import get_provider_profile
+
+    try:
+        if provider == "anthropic":
+            from agent.allowance.anthropic import anthropic_usage_token
+            token = anthropic_usage_token()
+            return _token_identity(provider, token) if token else _AMBIGUOUS
+        entries = read_credential_pool().get(provider, [])
+        if len(entries) > 1:
+            return _AMBIGUOUS
+        entry = PooledCredential.from_dict(provider, entries[0]) if entries else None
+        if provider == "openrouter":
+            from hermes_cli.runtime_provider_backends import openrouter_usage_key
+            token = openrouter_usage_key(entry)
+            if token is None:
+                return _AMBIGUOUS
+            return _token_identity(provider, token) if token else None
+        if entry:
+            # Env-backed rows deliberately store a reference, not the token. Resolve it the
+            # same way as the pool seeder, without mutating the entry or using its old hash.
+            if entry.source.startswith("env:"):
+                token = get_env_prefer_dotenv(entry.source.removeprefix("env:"))
+                return _token_identity(provider, token) if token else _AMBIGUOUS
+            return _identity_id_for(provider, entry) if entry.runtime_api_key.strip() else _AMBIGUOUS
+        if provider == "openai-codex":
+            state = get_provider_auth_state(provider) or {}
+            token = (state.get("tokens") or {}).get("access_token")
+        else:
+            names = getattr(get_provider_profile(provider), "env_vars", ()) or ()
+            token = next((value for name in names if (value := get_env_prefer_dotenv(name))), None)
+        return _token_identity(provider, token) if token else None
+    except Exception:  # health: allow BLE001 -- a broken credential source cannot authorize a cached reading
+        return _AMBIGUOUS
+
+
+def _reading_key(provider: str, identity_id: Optional[str] = None, base_url: Optional[str] = None):
+    """Read exactly the supplied session/pool slot, or preview the profile's current route."""
+    if identity_id is not None:
+        return _key(provider, identity_id, base_url)
+    from agent.allowance.route import ambient_endpoint
+
+    try:
+        return _key(provider, _login_id(provider), base_url or ambient_endpoint(provider))
+    except Exception:  # health: allow BLE001 -- an unreadable route cannot authorize a cached reading
+        return _key(provider, _AMBIGUOUS)
+
+
 def remember_account_usage(
     provider: Optional[str], snapshot: Optional[AccountUsageSnapshot],
     *, identity_id: Optional[str] = None, base_url: Optional[str] = None,
-    started_monotonic: Optional[float] = None,
+    started_monotonic: Optional[float] = None, login_id: Optional[str] = _UNCAPTURED,
 ) -> None:
-    """Land one fetch result.
+    """Land the result under the fetched credential, never another login selected mid-fetch.
 
-    ``identity_id`` given (per-credential fetch): the snapshot is stored under that account's
-    slot only — one pool entry's usage must never pose as the provider-wide gauge. The snapshot's
-    own trusted ``identity`` (decoded from the very token it was fetched with) wins over the
-    caller's id, so a replaced credential cannot repopulate its old account's slot.
-
-    ``identity_id`` absent (per-turn / ``/usage`` fetch): stored in the provider's legacy slot —
-    the single-account gauge — and additionally in the account's identity slot when the fetcher
-    identified it, so a pooled picker sees per-turn data without waiting on its own refresh.
-
-    A snapshot without windows is never stored: a failed or empty fetch must not erase a fresher
-    snapshot. A fetch that STARTED before the freshest stored one cannot replace it either
-    (``started_monotonic``), however late its response arrives.
+    A trusted identity from the response wins. Otherwise the caller supplies the account or
+    the login captured at fetch start. An ambiguous fetch must not populate a shared gauge.
     """
-    if not provider or snapshot is None or not snapshot.windows:
+    if not provider or snapshot is None or not snapshot.available or not snapshot.windows:
         return
-    if isinstance(snapshot, _cache_serve_cls()):
-        return  # a gate stand-down re-served an already-cached snapshot: not a fetch
     started = time.monotonic() if started_monotonic is None else started_monotonic
+    if identity_id is None and login_id == _UNCAPTURED:
+        login_id = _login_id(provider)
+    account = snapshot.identity or identity_id or login_id
+    if account == _AMBIGUOUS:
+        return
+    key = _key(provider, account, base_url)
     with _lock:
-        targets = []
-        snapshot_identity = getattr(snapshot, "identity", None)
-        if identity_id is None:
-            targets.append(_key(provider, None, base_url))
-            if snapshot_identity:
-                targets.append(_key(provider, snapshot_identity, None))
-        else:
-            targets.append(_key(provider, snapshot_identity or identity_id, None))
-        for key in targets:
-            if key in _started and _started[key] > started:
-                continue  # a fresher fetch already landed; this late result must not replace it
-            if _snapshots.get(key) is snapshot and key in _started:
-                # Stand-down re-serve: the gate returned the ALREADY-CACHED
-                # object. Re-membering it must not advance the late-fetch
-                # guard, or the inflight worker's fresh result gets dropped.
-                continue
-            _snapshots[key] = snapshot
-            _started[key] = started
+        if _started.get(key, float("-inf")) > started:
+            return  # a later fetch already landed
+        _snapshots[key] = snapshot
+        _started[key] = started
+        if _failed.get(key, float("inf")) <= started:
+            del _failed[key]
 
 
 def cached_account_usage(
     provider: str, *, identity_id: Optional[str] = None, base_url: Optional[str] = None,
+    session: bool = False,
 ) -> Optional[AccountUsageSnapshot]:
+    """Use the same account slot whether the login is alone or one member of a pool."""
+    key = _reading_key(provider, identity_id, base_url)
+    if key[2] == _AMBIGUOUS:
+        return None
     with _lock:
-        return _snapshots.get(_key(provider, identity_id, base_url))
+        if identity_id is not None and not session and key in _failed:
+            # Pool rows have no dated-reading slot. Never advertise a throttled reading as live.
+            return None
+        return _snapshots.get(key)
+
+
+@dataclass(frozen=True)
+class LastKnownUsage:
+    """The single-account slot's last good reading after its latest refresh failed: a dated
+    reference for display only (inventory never routes on usage)."""
+
+    snapshot: AccountUsageSnapshot
+    reason: Literal["throttled", "failed"]
+    # Wall clock of the next background refresh the cache will allow (rate-limit deadline included).
+    retry_at: datetime
+
+
+def last_known_account_usage(provider: str, snapshot: Optional[AccountUsageSnapshot], *,
+                             identity_id: Optional[str] = None, base_url: Optional[str] = None) -> Optional[LastKnownUsage]:
+    """*snapshot* (the slot's current-login reading) as a last-known reference when a refresh
+    that started after it failed, and it is no older than ``LAST_KNOWN_MAX_AGE_S``; else None."""
+    if snapshot is None:
+        return None
+    key = _reading_key(provider, identity_id, base_url)
+    with _lock:
+        failed = _failed.get(key)
+        if failed is None or failed <= _started.get(key, float("-inf")):
+            return None
+        limited_until = _rate_limited_until.get(key, float("-inf"))
+        retry_mono = max(_last_try.get(key, float("-inf")) + REFRESH_AFTER_S, limited_until)
+    try:
+        age = time.time() - snapshot.fetched_at.timestamp()
+    except (AttributeError, TypeError, ValueError, OSError, OverflowError):
+        return None
+    if age < 0 or age > LAST_KNOWN_MAX_AGE_S:
+        return None
+    retry_at = datetime.now(UTC) + timedelta(seconds=max(0.0, retry_mono - time.monotonic()))
+    return LastKnownUsage(snapshot, "throttled" if limited_until >= failed else "failed", retry_at)
+
+
+def account_usage_refresh_failed(provider: str) -> bool:
+    """Whether *provider*'s latest background refresh failed after the cached snapshot's fetch
+    started, within the staleness bound: a persistent display then says unavailable instead of
+    showing older numbers. The cached snapshot itself is left untouched."""
+    key = _reading_key(provider)
+    with _lock:
+        failed = _failed.get(key)
+        return (failed is not None and time.monotonic() - failed <= SNAPSHOT_STALE_AFTER_S
+                and failed > _started.get(key, float("-inf")))
 
 
 def snapshot_is_stale(snapshot: Optional[AccountUsageSnapshot]) -> bool:
@@ -355,125 +273,49 @@ def snapshot_is_stale(snapshot: Optional[AccountUsageSnapshot]) -> bool:
         age = time.time() - snapshot.fetched_at.timestamp()
     except (AttributeError, TypeError, ValueError, OSError, OverflowError):
         return True
-    threshold = SNAPSHOT_STALE_AFTER_S
-    if snapshot is not None:
-        threshold = STALE_AFTER_S_BY_PROVIDER.get(
-            str(getattr(snapshot, "provider", "") or "").strip().lower(), SNAPSHOT_STALE_AFTER_S
-        )
+    threshold = STALE_AFTER_S_BY_PROVIDER.get(
+        str(getattr(snapshot, "provider", "") or "").strip().lower(), SNAPSHOT_STALE_AFTER_S)
     return age < 0 or age > threshold
 
 
-def note_usage_lockout(provider: str, seconds: float, *, identity_id: Optional[str] = None,
-                       base_url: Optional[str] = None) -> None:
-    """Record a server-imposed back-off for *provider*'s slot (e.g. a 429 Retry-After).
-
-    While the deadline is in the future, ``_claim_refresh`` refuses every refresh attempt for
-    that slot — retrying sooner would only restart the server's window and perpetuate the
-    lockout. All caller surfaces funnel through the same slot key, so one note silences every
-    sampler at once."""
-    import math
-
-    seconds = float(seconds)
-    if not math.isfinite(seconds) or seconds <= 0:
-        seconds = 3600.0
-    with _lock:
-        _lockout_until[_key(provider, identity_id, base_url)] = time.time() + min(seconds, 7200.0)
-    # Persist OUTSIDE the process lock: the persist may wait on the
-    # cross-process file lock, and holding _lock through that stalls every
-    # in-process reader (picker, per-turn usage) for the wait.
-    _persist_lockouts()
-
-
 def _claim_refresh(key: tuple[str, str, str, str], now: float) -> bool:
-    """Take the refresh right for *key* unless one is inflight, tried too recently, or the
-    server imposed a back-off that has not elapsed yet.
+    """Take the refresh right for *key* unless one is inflight or tried too recently.
 
     A failed or empty fetch still counts as a try, so a dead credential (or a provider with no
-    usage API) isn't re-asked on every picker open."""
-    ok, reason = _claim_refresh_reason(key, now)
-    return ok and reason == "claimed"
-
-
-def _claim_lock_file():
-    """The cross-process claim lock sits next to the persisted lockout state."""
-    path = _lockout_file()
-    return path.with_name(path.name + ".claim.lock") if path is not None else None
-
-
-def _claim_refresh_reason(key: tuple[str, str, str, str], now: float) -> tuple[bool, str]:
-    """As ``_claim_refresh`` but names why a claim was refused:
-    'inflight' | 'lockout' | 'throttled' | 'claimed'. The direct-fetcher gate
-    uses the reason: an inflight async worker must still fetch (it holds the
-    claim), while a throttled/locked direct caller must stand down.
-
-    CROSS-PROCESS: the read/check/persist sequence runs under an OS-level
-    file lock (fcntl on POSIX, msvcrt on Windows) — the in-process threading
-    lock alone cannot see another process's claim, so two processes could
-    both decide "not throttled" and both poll (restarting the provider's
-    sliding 429 window, the exact storm this module exists to prevent)."""
-    lock_path = _claim_lock_file()
-    if lock_path is None:
-        return _claim_refresh_reason_locked(key, now)
-    from hermes_cli.active_sessions import _FileLock
-    try:
-        with _FileLock(lock_path, timeout=5.0):
-            _claim_lock_held.value = True
-            try:
-                return _claim_refresh_reason_locked(key, now)
-            finally:
-                _claim_lock_held.value = False
-    except (RuntimeError, OSError) as exc:
-        # Contention vs unusable: _FileLock wraps BOTH shapes in
-        # "file lock unavailable: <path>"; the timeout's "still held" lives
-        # in the cause chain, not str(exc).
-        cause, contended = exc, False
-        while cause is not None:
-            if "still held" in str(cause):
-                contended = True
-                break
-            cause = cause.__cause__
-        if not contended:
-            # The lock FILE itself is unusable (unwritable cache dir), not
-            # contended: permanent refusal would silently end all usage
-            # sampling. Warn once and take the pre-lock best-effort path.
-            if not _claim_lock_warned.warned:
-                _claim_lock_warned.warned = True
-                _logger.warning("usage claim lock unusable (%s); polling without cross-process protection", exc)
-            return _claim_refresh_reason_locked(key, now)
-        # Another process holds the claim section: stand down rather than
-        # risk a double poll.
-        return False, "inflight"
-
-
-def _claim_refresh_reason_locked(key: tuple[str, str, str, str], now: float) -> tuple[bool, str]:
-    """The claim check itself; callers hold the cross-process file lock."""
+    usage API) isn't re-asked on every picker open. A recorded rate-limit deadline outlives
+    the normal interval: re-polling inside it would restart the provider's penalty clock.
+    """
     with _lock:
-        if key in _inflight:
-            return False, "inflight"
-        # Lockout is WALL CLOCK (persisted, cross-process); caller `now` is
-        # monotonic — never compare the two clocks. Re-read the mirror when we
-        # hold no live entry, so a long-running process sees lockouts that other
-        # processes recorded after its import.
-        if time.time() < _lockout_until.get(key, 0.0):
-            return False, "lockout"
-        # No LIVE in-memory entry (absent or expired): re-read the mirror so
-        # this process sees lockouts other processes recorded after its import.
-        if time.time() >= _lockout_until.get(key, 0.0):
-            _load_lockouts()
-            if time.time() < _lockout_until.get(key, 0.0):
-                return False, "lockout"
-        min_interval = PROVIDER_MIN_INTERVAL_S.get(key[1], REFRESH_AFTER_S)
-        wall_last = _last_try_wall.get(key)
-        recent = (now - _last_try.get(key, float("-inf")) < min_interval) or (
-            wall_last is not None and time.time() - wall_last < min_interval
-        )
-        if recent:
-            return False, "throttled"
+        if key in _inflight or now - _last_try.get(key, float("-inf")) < REFRESH_AFTER_S:
+            return False
+        good = _started.get(key, float("-inf"))
+        if _failed.get(key, float("-inf")) <= good and now - good < PROVIDER_MIN_INTERVAL_S.get(key[1], 0.0):
+            return False
+        if now < _rate_limited_until.get(key, float("-inf")):
+            return False
         _inflight.add(key)
         _last_try[key] = now
-        _last_try_wall[key] = time.time()
-        _persist_lockouts()
-        return True, "claimed"
+        return True
+
+
+def note_rate_limited(provider: str, retry_after_s: float, *, identity_id: Optional[str] = None,
+                      started_monotonic: Optional[float] = None, base_url: Optional[str] = None) -> None:
+    """Record that *provider* answered 429: do not re-poll the slot before ``retry_after_s``.
+
+    The deadline is keyed exactly like ``_claim_refresh`` (including endpoint), so the next
+    background claim sees it. With an ``identity_id`` (per-credential refresh) it lands on that
+    account's slot and on the provider-wide legacy slot, since both paths poll the same endpoint.
+    """
+    now = time.monotonic()
+    deadline = now + max(0.0, float(retry_after_s))
+    started = now if started_monotonic is None else started_monotonic
+    legacy, account = _key(provider, None, base_url), _key(provider, identity_id, base_url)
+    with _lock:
+        for key in {legacy, account}:
+            _rate_limited_until[key] = max(_rate_limited_until.get(key, 0.0), deadline)
+        # Direct /usage and per-turn reads can fail outside _refresh_legacy.
+        if started > _started.get(account, 0.0):
+            _failed[account] = max(_failed.get(account, 0.0), started)
 
 
 def _release_refresh(key: tuple[str, str, str, str]) -> None:
@@ -482,12 +324,14 @@ def _release_refresh(key: tuple[str, str, str, str]) -> None:
 
 
 def refresh_account_usage_async(providers: Iterable[str]) -> list[threading.Thread]:
-    """Background-refresh the provider-wide (legacy) slot for each provider not tried within
+    """Background-refresh the current login for each provider not tried within
     ``REFRESH_AFTER_S``. Returns the started threads (daemon; callers never join them)."""
     started: list[threading.Thread] = []
     now = time.monotonic()
     for provider in dict.fromkeys(providers):
-        key = _key(provider)
+        # Share the account's claim across pool expansion and contraction. An unrelated
+        # login must not inherit either the last attempt or the other login's Retry-After.
+        key = _reading_key(provider)
         if not _claim_refresh(key, now):
             continue
         thread = threading.Thread(
@@ -499,14 +343,31 @@ def refresh_account_usage_async(providers: Iterable[str]) -> list[threading.Thre
 
 
 def _refresh_legacy(provider: str, key: tuple[str, str, str, str]) -> None:
-    from agent.account_usage import fetch_account_usage
-
-    token = _gate_exempt.set(True)
     try:
-        fetch_account_usage(provider)  # remembers its own result
+        _refresh_claimed(provider, key)
     finally:
-        _gate_exempt.reset(token)
         _release_refresh(key)
+
+
+def _refresh_claimed(provider: str, key: tuple[str, str, str, str], **kwargs: Any) -> None:
+    """A credential may rotate before the first request or on a 401 retry, even on failure."""
+    from agent.account_usage import _UsageAttempt, fetch_account_usage
+
+    attempt = _UsageAttempt(automatic=True)
+    started, ok = time.monotonic(), False
+    try:
+        snapshot = fetch_account_usage(provider, _attempt=attempt, **kwargs)  # remembers its own result
+        ok = snapshot is not None and snapshot.available and bool(snapshot.windows)
+    finally:
+        with _lock:
+            if attempt.identity and not kwargs.get("identity_id"):
+                # Preserve the claimed profile, but pace the actual login and endpoint.
+                from agent.allowance.route import endpoint_id
+                endpoint = endpoint_id(provider, attempt.base_url) if attempt.base_url is not None else key[3]
+                key = (key[0], key[1], attempt.identity, endpoint)
+                _last_try[key] = max(_last_try.get(key, 0.0), started)
+            if not ok and started > _started.get(key, 0.0):
+                _failed[key] = max(_failed.get(key, 0.0), started)
 
 
 def refresh_account_usage_entries_async(requests: Iterable[dict]) -> list[threading.Thread]:
@@ -523,7 +384,7 @@ def refresh_account_usage_entries_async(requests: Iterable[dict]) -> list[thread
         identity_id = str(request.get("identity_id") or "").strip()
         if not provider or not identity_id or not str(request.get("api_key") or "").strip():
             continue
-        if not _claim_refresh(_key(provider, identity_id), now):
+        if not _claim_refresh(_key(provider, identity_id, request.get("base_url")), now):
             continue
         due.append(request)
     if not due:
@@ -536,15 +397,14 @@ def refresh_account_usage_entries_async(requests: Iterable[dict]) -> list[thread
 
 
 def _refresh_entries(requests: list[dict]) -> None:
-    from agent.account_usage import fetch_account_usage
-
-    for request in requests:
-        provider = request["provider"]
-        key = _key(provider, request["identity_id"])
-        try:
-            fetch_account_usage(
-                provider, base_url=request.get("base_url"), api_key=request.get("api_key"),
+    try:
+        for request in requests:
+            _refresh_claimed(
+                request["provider"], _key(request["provider"], request["identity_id"], request.get("base_url")),
+                base_url=request.get("base_url"), api_key=request.get("api_key"),
                 read_only=True, identity_id=request["identity_id"],
             )
-        finally:
-            _release_refresh(key)
+    finally:
+        # All accounts were claimed before starting this worker, including any not reached.
+        for request in requests:
+            _release_refresh(_key(request["provider"], request["identity_id"], request.get("base_url")))

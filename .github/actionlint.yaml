@@ -8,3 +8,5 @@ self-hosted-runner:
     - ubuntu-24.04-arm
     # GitHub larger runners still used by matrices not yet migrated.
     - windows-latest-32-arm-core
+    - windows-latest-16-core-arm
+    - windows-latest-8-core-arm

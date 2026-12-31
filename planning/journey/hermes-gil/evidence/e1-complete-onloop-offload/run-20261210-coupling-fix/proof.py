@@ -42,7 +42,7 @@ def main() -> int:
                              "tests/hermes_state/test_prefix_upper_bound.py"], "6 passed"),
     ]
     for label, argv, want in gates:
-        proc = subprocess.run([str(PY)] + argv, cwd=REPO, capture_output=True,
+        proc = subprocess.run([str(PY)] + argv, cwd=REPO, capture_output=True,  # health: allow HX006 -- recorded probe script: local subprocess with no network
                                text=True, check=False)
         ok = proc.returncode == 0 and want in proc.stdout
         tail = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
@@ -53,7 +53,7 @@ def main() -> int:
     # 5: T5 live, both eras.
     for era in ERAS:
         rel = f"planning/journey/hermes-gil/evidence/{era}"
-        proc = subprocess.run(["sqlite3", f"{rel}/ledger.sqlite", f".read {rel}/validation.sql"],
+        proc = subprocess.run(["sqlite3", f"{rel}/ledger.sqlite", f".read {rel}/validation.sql"],  # health: allow HX006 -- recorded probe script: local subprocess with no network
                               cwd=ADP, capture_output=True, text=True, check=False)
         ok = proc.returncode == 0 and not proc.stdout and not proc.stderr
         print(f"[T5 {era}] rc={proc.returncode} stdout={len(proc.stdout.encode())}B "

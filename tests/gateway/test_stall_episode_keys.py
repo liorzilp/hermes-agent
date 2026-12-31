@@ -36,7 +36,11 @@ def test_worker_receipt_gateway_arrived_and_receipt_share_key_on_injected_delay(
         time.sleep(0.25)
         return {"value": True}
 
-    store = SimpleNamespace(worker_executions=SimpleNamespace(persist_operation=slow_persist))
+    class _Aio:  # official's store.aio.call runs multi-verb steps off-loop; inline for the stub
+        async def call(self, fn, /, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+    store = SimpleNamespace(aio=_Aio(), worker_executions=SimpleNamespace(persist_operation=slow_persist))
     monkeypatch.setattr(sw, "authority_persistence", lambda authority: store)
     monkeypatch.setattr(sw, "_claim", lambda connection, ref, params: "claim")
     monkeypatch.setattr(sw, "_verify", lambda connection, ref, params, claim: None)
@@ -176,7 +180,8 @@ class _LeaseDb:
 def _lease_agent(db):
     agent = SimpleNamespace(
         _session_db=db, session_id="s1", _persist_disabled=False, _interrupt_requested=False,
-        _interrupt_message=None, _execution_thread_id=None,
+        _interrupt_message=None, _execution_thread_id=None, _adopted_turn=None,
+        _pending_cli_user_message=None,
         _session_turn_lease_refresh_interval=60.0, statuses=[],
     )
     agent._emit_status = agent.statuses.append

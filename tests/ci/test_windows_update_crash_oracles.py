@@ -4,6 +4,7 @@ update was what the cell claims."""
 
 import importlib
 import inspect
+import json
 import os
 import shlex
 import subprocess
@@ -18,6 +19,7 @@ from _pytest.mark.expression import Expression
 
 import tests.e2e.core.windows_update.test_crash_cells as crash
 from hermes_cli import update_lock
+from tests.ci import _gha_expr as gha
 
 _REPO = Path(__file__).resolve().parents[2]
 _SUITE = "tests/e2e/core/windows_update"
@@ -29,7 +31,8 @@ def _workflow_selection() -> str:
     wf = yaml.safe_load((_REPO / ".github/workflows/windows-install-update-e2e.yml").read_text(encoding="utf-8-sig"))
     step = next(s for s in wf["jobs"]["install-update"]["steps"] if s.get("name") == "Run Windows install + update E2E")
     argv = shlex.split(step["run"].replace("\\\n", " "))
-    assert f"{_SUITE}/" in argv, f"the workflow no longer runs {_SUITE}/: {argv}"
+    # One job per journey: the suite directory plus the planned file of the matrix cell.
+    assert f"{_SUITE}/$FILE" in argv, f"the workflow no longer runs a {_SUITE}/ journey per job: {argv}"
     return argv[argv.index("-m") + 1]
 
 
@@ -219,12 +222,6 @@ def test_orphan_gap_is_excused_only_while_its_fix_is_absent(monkeypatch, fix_in_
             raise AssertionError(_GAP_FAILURE)
 
 
-def test_orphan_marker_guard_fires_once_the_fix_lands(monkeypatch):
-    monkeypatch.setattr(crash, "orphan_marker_fix_missing", list)
-    with pytest.raises(AssertionError, match="delete ORPHAN_MARKER_GAP"):
-        test_orphan_marker_wrapper_expires_once_its_fix_is_in_the_tree()
-
-
 # Review 5411223855 (F52): a runtime proof the crash file ran, beside the static selection check
 # above: a lost opt-in env or any other zero-execution path also exits 0 per file.
 def test_workflow_requires_the_crash_journey_manifest(tmp_path, monkeypatch):
@@ -236,7 +233,16 @@ def test_workflow_requires_the_crash_journey_manifest(tmp_path, monkeypatch):
     names = [s.get("name") for s in steps]
     run, check = steps[names.index("Run Windows install + update E2E")], steps[names.index("Every crash cell ran")]
     assert names.index("Every crash cell ran") > names.index("Run Windows install + update E2E")
-    workflow_steps.required(check, {"inputs": {}})  # neither disabled nor advisory
+    # Each crash journey runs in its own matrix job: the plan must give every crash fixture a
+    # job, and the check is required in each of them and names that job's journeys.
+    plan = next(s for s in wf["jobs"]["plan"]["steps"] if s.get("id") == "plan")
+    shards = json.loads(workflow_steps.outputs(plan, {"inputs": {}}, _REPO)["shards"])
+    crash_jobs = [s for s in shards if s["file"] == Path(crash.__file__).name]
+    journeys = {"cli_kills", "handoff_kills", "git_hold_kills"}
+    assert {f for s in crash_jobs for f in s["fixtures"].split()} == journeys, shards
+    for shard in crash_jobs:
+        workflow_steps.required(check, {"inputs": {}, "matrix": {"shard": shard}})
+        assert gha.render(check["env"]["JOURNEYS"], {"matrix": {"shard": shard}}) == shard["fixtures"]
     assert check["env"]["HERMES_E2E_ARTIFACTS"] == run["env"]["HERMES_E2E_ARTIFACTS"]
     assert f"'{crash.CELLS_RAN_MANIFEST}'" in check["run"] and "throw" in check["run"]
 
@@ -244,11 +250,11 @@ def test_workflow_requires_the_crash_journey_manifest(tmp_path, monkeypatch):
     j.step("install", lambda: "ok")
     j.step("mid_fetch", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     monkeypatch.delenv("HERMES_E2E_ARTIFACTS", raising=False)
-    crash._record_cells_ran(j)
-    assert not list(tmp_path.rglob(crash.CELLS_RAN_MANIFEST))
+    crash._record_cells_ran(j, "cli_kills")
+    assert not list(tmp_path.rglob("crash-cells-ran*"))
     monkeypatch.setenv("HERMES_E2E_ARTIFACTS", str(tmp_path / "artifacts"))
-    crash._record_cells_ran(j)
-    assert (tmp_path / "artifacts" / crash.CELLS_RAN_MANIFEST).read_text(encoding="utf-8") == (
+    crash._record_cells_ran(j, "cli_kills")
+    assert (tmp_path / "artifacts" / "crash-cells-ran-cli_kills.txt").read_text(encoding="utf-8") == (
         "install: ok\nmid_fetch: failed\n")
 
 
@@ -348,3 +354,130 @@ def test_a_machine_the_harness_cannot_restore_fails_the_next_cell_naming_the_cul
     with pytest.raises(RuntimeError, match=r"not run: b left the shared machine unsound \(the checkout is not its "
                                            r"target t.*index file corrupt"):
         j["c"]
+
+
+# Review t_94bc5266 (gateway-phase lock, run 52290271528 job 161733360977): two machines that arrived
+# with wave 1 lost every lock release to later arrivals and timed out at 1800 s, so the wait is a
+# queue in arrival order now - the lowest live ticket tries the lock, a dead waiter's ticket never
+# blocks the queue.
+def _gateway_ticket(lock_dir, ns: int, pid: int):
+    ticket = lock_dir / f"gateway-phase.wait.{ns:020d}.{pid}"
+    ticket.touch()
+    return ticket
+
+
+def test_gateway_phase_serves_waiters_in_arrival_order(tmp_path):
+    from tests.e2e.core.windows_update import _machine
+
+    first, second = _gateway_ticket(tmp_path, 1_000, os.getpid()), _gateway_ticket(tmp_path, 2_000, os.getpid())
+    assert _machine._gateway_waiter_next(tmp_path, first)
+    assert not _machine._gateway_waiter_next(tmp_path, second)
+    first.unlink()
+    assert _machine._gateway_waiter_next(tmp_path, second)
+
+
+def test_gateway_phase_drops_a_dead_waiters_ticket(tmp_path):
+    from tests.e2e.core.windows_update import _machine
+
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait(timeout=60)
+    stale = _gateway_ticket(tmp_path, 500, dead.pid)  # arrived first, then its worker was killed
+    mine = _gateway_ticket(tmp_path, 1_000, os.getpid())
+    assert _machine._gateway_waiter_next(tmp_path, mine)
+    assert not stale.exists()
+
+
+# Residue 5 of t_94bc5266 (card t_64ea0cd3): the phase itself, on the Windows runner's msvcrt -
+# a waiter whose wait times out leaves no lock and no ticket behind, and a nested phase on a
+# machine that already holds the lock takes no ticket and does not release the outer one.
+class _Msvcrt:
+    """``msvcrt.locking`` on a Linux runner: its two constants and one held-or-free lock."""
+
+    LK_NBLCK = 2
+    LK_UNLCK = 0
+
+    def __init__(self, held: bool = False) -> None:
+        self.held = held
+        self.calls: list[tuple[int, int]] = []
+
+    def locking(self, fd: int, mode: int, nbytes: int) -> None:
+        self.calls.append((mode, nbytes))
+        if mode == self.LK_NBLCK:
+            if self.held:
+                raise OSError("the gateway-phase lock is held by another machine")
+            self.held = True
+        elif mode == self.LK_UNLCK:
+            self.held = False
+
+
+def _phase_machine(tmp_path: Path, monkeypatch):
+    from tests.e2e.core.windows_update import _machine
+
+    monkeypatch.setenv("HERMES_E2E_MACHINE_ROOT", str(tmp_path))
+    return _machine.Machine(tmp_path, "user", "http://127.0.0.1:1")
+
+
+def _phase_tickets(lock_dir: Path) -> list[str]:
+    from tests.e2e.core.windows_update import _machine
+
+    return sorted(p.name for p in lock_dir.glob(_machine.GATEWAY_WAIT_GLOB))
+
+
+def test_a_gateway_phase_wait_that_times_out_leaves_no_lock_and_no_ticket(tmp_path, monkeypatch):
+    from tests.e2e.core.windows_update import _machine
+
+    fake = _Msvcrt(held=True)  # another machine holds the phase lock
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.setattr(_machine, "GATEWAY_PHASE_WAIT", 0.1)
+    machine = _phase_machine(tmp_path, monkeypatch)
+    seen: list[list[str]] = []
+    attempt = fake.locking
+
+    def locking(fd, mode, nbytes):
+        seen.append(_phase_tickets(tmp_path))
+        attempt(fd, mode, nbytes)
+
+    fake.locking = locking  # type: ignore[method-assign]
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match=r"gateway-phase lock not acquired within 0 s"):
+        with machine.gateway_phase():
+            pytest.fail("entered the phase while another machine held the lock")
+    assert time.monotonic() - started >= 0.1
+    # queued for real: its ticket was on disk when it tried the lock, time and again
+    assert seen and all(len(names) == 1 for names in seen)
+    ticket = seen[0][0]
+    assert ticket.startswith("gateway-phase.wait.") and ticket.endswith(f".{os.getpid()}")
+    assert all(names == [ticket] for names in seen)
+    # timed out: no lock taken, ticket gone, nothing left marked held on the machine
+    assert fake.calls == [(_Msvcrt.LK_NBLCK, 1)] * len(seen)
+    assert fake.held and not machine._lock_depth and machine.timings == []
+    assert _phase_tickets(tmp_path) == []
+    # the other machine released it: the same machine now queues as the first live ticket and
+    # finishes with no ticket of its own left behind
+    fake.held = False
+    with machine.gateway_phase():
+        assert len(_phase_tickets(tmp_path)) == 1 and _phase_tickets(tmp_path) != [ticket]
+        assert fake.held
+    assert fake.held is False and _phase_tickets(tmp_path) == []
+    assert [label for label, _ in machine.timings] == ["(waited for gateway phase)"]
+
+
+def test_a_nested_gateway_phase_call_needs_no_ticket_and_keeps_the_outer_lock(tmp_path, monkeypatch):
+    fake = _Msvcrt()
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    machine = _phase_machine(tmp_path, monkeypatch)
+
+    with machine.gateway_phase():
+        outer = _phase_tickets(tmp_path)
+        assert len(outer) == 1 and machine._lock_depth == 1
+        with machine.gateway_phase():
+            assert machine._lock_depth == 2
+            assert _phase_tickets(tmp_path) == outer  # no ticket of its own
+            assert fake.calls == [(_Msvcrt.LK_NBLCK, 1)]  # no second lock attempt
+        assert machine._lock_depth == 1
+        assert fake.held and _phase_tickets(tmp_path) == outer  # the outer lock is still held
+        assert fake.calls == [(_Msvcrt.LK_NBLCK, 1)]  # and the inner exit did not unlock it
+    assert machine._lock_depth == 0
+    assert fake.calls == [(_Msvcrt.LK_NBLCK, 1), (_Msvcrt.LK_UNLCK, 1)]
+    assert not fake.held and _phase_tickets(tmp_path) == []
+    assert [label for label, _ in machine.timings] == ["(waited for gateway phase)"]

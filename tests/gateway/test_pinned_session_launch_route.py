@@ -14,6 +14,7 @@ def _policy(*, pinned_policy="disable", **request):
         request_json=json.dumps(request),
         safe_mode=False,
         ignore_user_config=False,
+        followed_sections=False,
         config=lambda _authority=None: {
             "fallback": {"pinned_model_policy": pinned_policy},
             "fallback_providers": [{"provider": "openai-codex", "model": "gpt-x"}],

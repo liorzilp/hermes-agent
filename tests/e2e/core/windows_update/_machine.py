@@ -31,7 +31,9 @@ the machine restores that value on teardown.
 Machines run in parallel. Updates and gateway lifetimes take a job-wide lock
 (``gateway_phase``) so each journey's gateway hand-off is deterministic; installs, turns and
 everything else stay parallel. One install's update sparing another's gateway (#124659) is
-its own journey (test_update_spares_other_installs.py).
+its own journey (test_update_spares_other_installs.py). CI runs each file in its own job
+(windows-install-update-e2e.yml): with every file on one runner, journeys spent most of the
+job waiting for this lock.
 
 The suite mutates HKCU and downloads a toolchain per machine, so it only runs where
 ``HERMES_E2E_WINDOWS_INSTALL=1`` (the CI job sets it).
@@ -61,16 +63,39 @@ from tests.e2e.core.windows._helpers import (
     _decode,
     describe,
     kill_tree,
+    live_processes,
     wait_until,
 )
 from tests.fakes.fake_llm_provider import write_hermes_home
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 OPT_IN_ENV = "HERMES_E2E_WINDOWS_INSTALL"
-INSTALL_TIMEOUT = 1500.0
+# Sized for the 4-vCPU windows-2025 CI runner (HERMES_TEST_WORKERS=6, run 52241320715 job
+# 161551330127): the six wave-1 install transcripts each last stood at "Preparing Node
+# dependencies" (1364-1371 s in) when the old 1500 s cap killed them, failing the journey's
+# install step. An hour is the trial bound for one install on that runner.
+INSTALL_TIMEOUT = 3600.0
 UPDATE_TIMEOUT = 1200.0
-CMD_TIMEOUT = 300.0
-GATEWAY_READY_TIMEOUT = 240.0
+# A `hermes` launch that finishes an interrupted source update does the update's own sync (tree
+# move, dependency sync, launcher refresh). On the 4-vCPU runner that ran past 300 s: run
+# 52290271528 job 161733360977 machine crash-d756, tree-moved-next-launch was killed at 300.0 s
+# still printing progress at 250.5 s ("Configuration is up to date"); on the same machine the
+# mid_fetch cell's follow-up `hermes update` (mid-fetch-follow-up-update) took 400.1 s
+# (UPDATE_TIMEOUT 1200 s) and handoff-next-launch 244.1 s. 900 s is 3x the old cap and 2.2x the
+# longest command-class step measured on that runner.
+CMD_TIMEOUT = 900.0
+# One gateway boot on the same runner: run 52290271528 job 161733360977 machine pd-b174 was
+# spawned at 13:53:13Z, still 'starting' at the 240.0 s cap (plugin discovery: 62 plugins), and
+# reported 'running' at 13:57:25Z, 253 s after spawn. 600 s is 2.4x that boot.
+GATEWAY_READY_TIMEOUT = 600.0
+# Wait for the job-wide gateway-phase lock (Machine.gateway_phase). On the 4-vCPU runner the
+# lock is held across every journey's update and gateway lifetime: run 52290271528 job
+# 161733360977 served waits of 0-1228.1 s (host-1cce), and damaged_checkout and
+# gateway_across_update, waiting since 13:13:33Z, gave up at the old 1800 s cap. 3600 s is 2x
+# that cap and keeps a sequential two-install file (1932 s install + 3600 s wait + its journey
+# and teardown) inside HERMES_TEST_FILE_TIMEOUT (10800 s).
+GATEWAY_PHASE_WAIT = 3600.0
+GATEWAY_WAIT_GLOB = "gateway-phase.wait.*"
 CANONICAL_URLS = (
     "https://github.com/NousResearch/hermes-agent.git",
     "https://github.com/NousResearch/hermes-agent",
@@ -135,6 +160,36 @@ def _restore_hkcu_path(saved: tuple[str, int] | None) -> None:
                 pass
         else:
             winreg.SetValueEx(key, "Path", 0, saved[1], saved[0])
+
+
+def _gateway_ticket_pid(ticket: Path) -> int | None:
+    """The pid named at the end of a gateway-phase ticket file's name."""
+    try:
+        return int(ticket.name.rsplit(".", 1)[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def _gateway_waiter_next(lock_dir: Path, ticket: Path) -> bool:
+    """True when ``ticket`` is the first live gateway-phase arrival ticket in ``lock_dir``.
+
+    Tickets are named by arrival time (``time.time_ns()``, then the pid), so waiters are served
+    in arrival order. A ticket whose process has exited (a killed pytest worker) is removed, so a
+    dead waiter cannot block the ones behind it."""
+    import psutil
+
+    mine = ticket.name
+    others = []
+    for other in lock_dir.glob(GATEWAY_WAIT_GLOB):
+        if other.name == mine:
+            continue
+        pid = _gateway_ticket_pid(other)
+        if pid is not None and pid != os.getpid() and not psutil.pid_exists(pid):
+            with contextlib.suppress(OSError):
+                other.unlink()
+            continue
+        others.append(other.name)
+    return all(mine < name for name in others)
 
 
 @dataclass
@@ -428,7 +483,13 @@ class Machine:
     @contextlib.contextmanager
     def gateway_phase(self):
         """Job-wide mutex for updates and gateway lifetimes (reentrant within a machine), so no
-        journey's gateway hand-off races another machine's update."""
+        journey's gateway hand-off races another machine's update.
+
+        Waiters queue in arrival order: each writes a ticket named by its arrival time, and only
+        the first live ticket tries the lock. A bare msvcrt poll is a race - on run 52290271528
+        job 161733360977, damaged_checkout and gateway_across_update waited from 13:13:33Z and
+        lost every release to machines that arrived later (interpreter 13:13:38Z,
+        fresh_install_update 13:14:00Z) until the 1800 s cap ended them."""
         if self._lock_depth:
             self._lock_depth += 1
             try:
@@ -441,24 +502,33 @@ class Machine:
         lock_dir = Path(os.environ.get("HERMES_E2E_MACHINE_ROOT") or tempfile.gettempdir())
         lock_dir.mkdir(parents=True, exist_ok=True)
         waited = time.monotonic()
-        with (lock_dir / "gateway-phase.lock").open("a+b") as fh:
-            while True:
+        ticket = lock_dir / f"gateway-phase.wait.{time.time_ns():020d}.{os.getpid()}"
+        ticket.touch()
+        try:
+            with (lock_dir / "gateway-phase.lock").open("a+b") as fh:
+                while True:
+                    if _gateway_waiter_next(lock_dir, ticket):
+                        try:
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            pass
+                    if time.monotonic() - waited > GATEWAY_PHASE_WAIT:
+                        raise RuntimeError(
+                            f"harness: gateway-phase lock not acquired within {GATEWAY_PHASE_WAIT:.0f} s"
+                        ) from None
+                    time.sleep(0.25)
+                self.timings.append(("(waited for gateway phase)", round(time.monotonic() - waited, 1)))
+                self._lock_depth = 1
                 try:
+                    yield
+                finally:
+                    self._lock_depth = 0
                     fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if time.monotonic() - waited > 1800:
-                        raise RuntimeError("harness: gateway-phase lock not acquired within 30 min") from None
-                    time.sleep(0.5)
-            self.timings.append(("(waited for gateway phase)", round(time.monotonic() - waited, 1)))
-            self._lock_depth = 1
-            try:
-                yield
-            finally:
-                self._lock_depth = 0
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            ticket.unlink(missing_ok=True)
 
     def installed_head(self) -> str:
         try:
@@ -527,12 +597,9 @@ class Machine:
 
         roots = {os.path.normcase(os.path.normpath(str(p))) for p in (self.root, self.profile)}
         home = os.path.normcase(os.path.normpath(str(self.hermes_home)))
-        me = os.getpid()
         owned = []
-        for proc in psutil.process_iter():
+        for proc in live_processes(since=self.started):  # fresh handles: never a reused PID's cached one
             try:
-                if proc.pid == me or proc.create_time() < self.started - 1.0:
-                    continue
                 env = {k.upper(): v for k, v in proc.environ().items()}
                 hh = os.path.normcase(os.path.normpath(env.get("HERMES_HOME", "") or "-"))
                 blob = os.path.normcase(" ".join([proc.exe() or "", proc.cwd() or "", *proc.cmdline()]))

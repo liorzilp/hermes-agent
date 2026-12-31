@@ -53,8 +53,10 @@ async def probe(peer):
             raw_holder(authority.persistence)._execute_write(lambda conn: conn.execute('DROP TRIGGER fail_ingress'))
             accepted = await client.post(url, data=body, headers=headers)
             assert accepted.status == 202, (accepted.status, await accepted.text())
-            assert len(rows()) == 1 and rows()[0].request_id == 'stable-provider-id'
-            assert await asyncio.to_thread(peer.blocked.wait, 10)
+            assert len(rows()) == 1 and rows()[0].request_id == 'sha256:' + hashlib.sha256(body).hexdigest()
+            # 10 s expired on the 4-vCPU Linux runner under load (51.6 s file; 3/3 main-head
+            # samples); the loopback turn reached the model within ~9 s on an idle Linux host.
+            assert await asyncio.to_thread(peer.blocked.wait, 30)
             duplicate = await client.post(url, data=body, headers=headers)
             assert duplicate.status in (200, 202), await duplicate.text()
             assert len(rows()) == 1
@@ -65,6 +67,10 @@ async def probe(peer):
             adapter._seen_deliveries.clear()
             duplicate = await client.post(url, data=body, headers=headers)
             assert duplicate.status in (200, 202), await duplicate.text()
+            assert len(rows()) == 1 and len(peer.requests) == 1
+            # The delivery id header is unsigned: the same signed body under a fresh id is the same delivery.
+            relabelled = await client.post(url, data=body, headers={**headers, 'X-GitHub-Delivery': 'fresh-id'})
+            assert relabelled.status in (200, 202), await relabelled.text()
             assert len(rows()) == 1 and len(peer.requests) == 1
             await async_wait_until(lambda: not adapter._background_tasks, timeout=5,
                                    what='the webhook background tasks to finish')

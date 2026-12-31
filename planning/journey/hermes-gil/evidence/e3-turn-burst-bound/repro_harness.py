@@ -51,6 +51,7 @@ import sys
 import tempfile
 import time
 import zlib
+from contextvars import ContextVar
 from pathlib import Path
 
 
@@ -464,7 +465,9 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
             for _ in range(max(1, round(loop_hold / _LOOP_HOLD_UNIT_S))):
                 _busy_hold(_LOOP_HOLD_UNIT_S)
                 await asyncio.sleep(0)
-            execution_result.get()['result'] = {'final_response': 'stub turn complete', 'messages': []}
+            current_result = execution_result.get()
+            assert current_result is not None  # probe: the runtime installs the result dict before the turn
+            current_result['result'] = {'final_response': 'stub turn complete', 'messages': []}
             return 'stub turn complete'
         runner._handle_message = stub_handle_message
 
@@ -478,12 +481,12 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
         while not server.started:
             await asyncio.sleep(0.05)
         port = server.servers[0].sockets[0].getsockname()[1]
-        emit('ready', port=port, bound=os.environ.get('HERMES_TURN_PIPELINE_BOUND', 'unset'))
+        emit('ready', port=port, bound=os.environ.get('HERMES_TURN_PIPELINE_BOUND', 'unset'))  # health: allow HX002 -- evidence probe knob read at import; not a shipped setting
 
         # --- the admission lanes: sustained `admissions` in flight through run_api_turn
         import gateway.session_api_turn as sat
         real_admit = sat.admit_api_turn_async
-        current_lane = __import__('contextvars').ContextVar('e3_current_lane', default=None)
+        current_lane: ContextVar[int | None] = ContextVar('e3_current_lane', default=None)
         lane_turn: dict[int, str] = {}
 
         async def recording_admit(adapter_arg, steps=None, **kwargs):
@@ -494,7 +497,7 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
                 lane_turn[lane] = turn_id
             emit('admission', turn_id=turn_id, admitted_at=time.time())
             return admitted
-        sat.admit_api_turn_async = recording_admit
+        sat.admit_api_turn_async = recording_admit  # ty: ignore[invalid-assignment]  # probe: counting wrapper, same call shape
 
         window_end = time.monotonic() + window_s
         semaphore = turn_pipeline_semaphore(adapter)
@@ -521,7 +524,7 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
                 try:
                     await run_api_turn(adapter, session_id=f'e3-lane-{lane_id}',
                                        user_message=f'stub turn {n}', conversation_history=[])
-                except Exception as exc:  # a failed turn is a failed turn; the ledger records it
+                except Exception as exc:  # a failed turn is a failed turn; the ledger records it  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
                     outcome = 'failed'
                     logging.getLogger('e3-worker').warning('lane %d turn failed: %r', lane_id, exc)
                 turn_id = lane_turn.pop(lane_id, None)
@@ -546,11 +549,11 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
         serve_task.cancel()
         try:
             await serve_task
-        except (asyncio.CancelledError, Exception):
+        except (asyncio.CancelledError, Exception):  # health: allow BLE001 S110 -- probe: a failing step must not abort the recorded scenario
             pass
         try:
             authority.db.close()
-        except Exception:
+        except Exception:  # health: allow BLE001 S110 -- probe: a failing step must not abort the recorded scenario
             pass
         return 0
 
@@ -599,7 +602,7 @@ class FleetClient:
         """Fill every slot awaiting this request with its wall latency (or the bound)."""
         try:
             latency = task.result()
-        except Exception:
+        except Exception:  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
             latency = self.timeout_s * 1000.0
         finally:
             self.inflight = None
@@ -616,7 +619,7 @@ class FleetClient:
                 ok = response.status == 200
                 if not ok:
                     self.kinds[f'http_{response.status}'] = self.kinds.get(f'http_{response.status}', 0) + 1
-        except Exception:
+        except Exception:  # health: allow BLE001 -- probe: a failing step must not abort the recorded scenario
             self.kinds['request_timeouts'] = self.kinds.get('request_timeouts', 0) + 1
             return self.timeout_s * 1000.0  # timeout / transport failure: the bound, never dropped
         if not ok:
@@ -652,7 +655,8 @@ async def run_fleet(url: str, window_s: int, fleet_size: int, timeout_s: float) 
 # ---------------------------------------------------------------- the conductor
 def spawn_worker(run_kind: str, events_path: Path, worker_log: Path, window_s: int,
                  admissions: int, workdir: Path) -> subprocess.Popen:
-    env = dict(os.environ)
+    from terminal_backends.local import served_profile_child_env
+    env = served_profile_child_env(dict(os.environ))
     env['HERMES_TURN_PIPELINE_BOUND'] = '0' if run_kind == 'red' else str(LAW['semaphore_default_bound'])
     for knob in ('E3_STUB_CHUNK_KB', 'E3_STUB_DUTY_SLEEP_MS', 'E3_STUB_SEGMENTS'):
         if knob in os.environ:

@@ -660,7 +660,9 @@ class TestCliInstallRow:
         monkeypatch.setattr("hermes_cli.skills_hub._confirm", lambda: True)
         from hermes_cli.skills_hub import do_install
         console = _console()
-        assert do_install("skills-sh/alpha", console=console, skip_confirm=False) is True
+        # hermes-index/: official v1.1.2 refuses the unsearched skills.sh/ClawHub registries at
+        # install and narrows adapters to the identifier's registry; this fixture source is the index.
+        assert do_install("hermes-index/alpha", console=console, skip_confirm=False) is True
         out = _console_out(console)
         assert "served stale" in out and "older than 14 days" in out
         assert "generated" in out
@@ -1480,7 +1482,7 @@ _DISPOSITIONS = {
     "tools/skills_hub.py":
         "path-resolver owner for the index-cache DIR (per-key adapter caches, "
         "hub state) — resolves the DIRECTORY only, never reads hermes-index.json",
-    "website/scripts/extract-skills.py":
+    "apps/docs/scripts/extract-skills.py":
         "offline website tooling over the LEGACY skills/index-cache dir — "
         "no runtime cache dependency",
     "tests/tools/test_skills_hub.py": "existing test fixture (not a reader)",
@@ -1490,7 +1492,8 @@ _DISPOSITIONS = {
     "tests/gateway/test_profile_isolation_runtime.py": "test fixture (not a reader)",
     "tests/hermes_cli/test_dashboard_admin_endpoints.py": "test fixture (not a reader)",
     "tests/hermes_cli/test_skills_provider_filter.py": "test fixture (not a reader)",
-    "tests/tools/test_search_hidden_dirs.py": "test fixture (not a reader)",
+    "tests/tools/test_search_filename_hidden_dirs.py": "test fixture (not a reader)",
+    "tests/tools/test_skill_revocation.py": "test fixture (not a reader)",
     "tests/tools/test_skills_hub_install_isolation.py": "test fixture (not a reader)",
 }
 

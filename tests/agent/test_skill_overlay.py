@@ -488,10 +488,12 @@ def test_rollback_keeps_non_local_target_and_reports(install, monkeypatch):
     assert not delta.exists()
     # _rollback: a delta that WAS removed must NOT be reported kept; a
     # surviving local delta IS reported (surviving, not just overlay-hit).
-    note, failed = smb._rollback({ "removed-name": (smb.OVERLAY_SHADOWED, None, False) },
-                                 lambda nm: {"path": main / "main-only"} if nm == "main-only"
-                                            else ({"path": delta} if False else None),
-                                 [])
+    note, failed = smb._rollback(
+        {"removed-name": (smb.OVERLAY_SHADOWED, None, False, None)},
+        [{"name": "removed-name", "action": "create", "file_path": None}],
+        [main / "main-only"],
+        {"removed-name": (main / "main-only", (None, None), (main / "main-only").resolve())},
+        lambda nm: {"path": main / "main-only"} if nm == "removed-name" else None)
     assert "removed-name" not in note          # no false kept-note
     assert failed is False
     # survivor: a local delta that survives because its dir does not exist YET
@@ -503,6 +505,10 @@ def test_rollback_keeps_non_local_target_and_reports(install, monkeypatch):
     def finder(nm):
         calls["n"] += 1
         return {"path": survivor} if calls["n"] >= 2 else None  # pre=None, post=None initially
-    note2, failed2 = smb._rollback({ "survivor-name": (smb.OVERLAY_SHADOWED, None, False) },
-                                   finder, [])
+    note2, failed2 = smb._rollback(
+        {"survivor-name": (smb.OVERLAY_SHADOWED, None, False, None)},
+        [{"name": "survivor-name", "action": "create", "file_path": None}],
+        [survivor],
+        {"survivor-name": (survivor, (None, None), survivor.resolve())},
+        finder)
     assert "kept at" in note2 and failed2 is False
