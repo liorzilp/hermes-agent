@@ -5,9 +5,12 @@ Semantics (design item-8 build 3, "Honest hub index"):
 
 * The file is ONE persistent generation: the catalog payload AND its envelope
   metadata (``catalog_digest``, ``local_refresh_time``) live atomically in the
-  same object. No sidecar metadata files and no filesystem-mtime semantics —
-  ``tools.skills_hub._read_json_if_fresh`` stays for the per-key adapter caches
-  but is never consulted for this file.
+  same object. No filesystem-mtime semantics — ``tools.skills_hub._read_json_if_fresh``
+  stays for the per-key adapter caches but is never consulted for this file.
+  The one sidecar is the ETag confirmation record (``<cache>.confirmed.json``):
+  the last ``If-None-Match`` validator that confirmed these exact bytes (bound
+  to them by sha256), never envelope metadata and never trusted across a
+  replaced cache file.
 * USABLE CATALOG PAYLOAD (:func:`is_usable_catalog_payload`): JSON-parseable and
   schema-valid — top-level ``version`` (int), ``skill_count`` (int == len(skills)),
   ``skills`` (list; every record has a non-empty string ``name``, a string
@@ -63,12 +66,23 @@ from typing import NamedTuple, Any, Dict, Optional
 import httpx
 
 from tools.skills_hub_models import hub
+from utils import atomic_json_write, read_json_or_empty
 
 logger = logging.getLogger("tools.skills_hub")
 
-HERMES_INDEX_URL = "https://hermes-agent.nousresearch.com/docs/api/skills-index.json"
+# Tried in order. deploy-site.yml mirrors the docs feed to hermes-assets after each push or
+# dispatch deploy on main (the scheduled skills-index refresh is a dispatch).
+HERMES_INDEX_URLS = (
+    "https://hermes-assets.nousresearch.com/api/skills-index.json",
+    "https://hermes-agent.nousresearch.com/docs/api/skills-index.json",
+)
+HERMES_INDEX_URL = HERMES_INDEX_URLS[-1]  # the docs feed (kept for single-URL callers)
+# ONE 15 s fetch allowance shared by the hosts: both stalling must still fit the
+# callers' 30 s search fan-out so a stale cache is served instead of no hits.
+HERMES_INDEX_FETCH_BUDGET = 15.0
 # Bounded refresh (design 2.2): a ~49 MB catalog on a slow link may chronically
 # hit the fetch timeout — the honest outcome is stale-served-with-a-stamp, never a hang.
+# Per-request ceiling; a host's effective timeout is min(this, its share of the budget).
 HERMES_INDEX_FETCH_TIMEOUT = 10.0
 HERMES_INDEX_LOCK_TIMEOUT = 30.0
 HERMES_INDEX_FETCH_TOTAL = 30.0  # GPT-r5-F2: total wall-clock budget for one fetch (holds the lock)
@@ -100,6 +114,55 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 class RefreshFailure(Exception):
     """A failed refresh: the response or the write did not meet the publication predicate."""
+
+
+# ---------------------------------------------------------------------------
+# ETag / If-None-Match revalidation (official v1.1.2 fix, ported)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Validator:
+    """The ETag ``url`` sent with the cached body, and when that URL last confirmed it."""
+    url: str
+    etag: str
+    at: float
+    sha256: str
+
+
+def _read_validator(path: Path, body: bytes) -> Optional[_Validator]:
+    """The confirmation record for EXACTLY ``body``, or None (missing/corrupt/other bytes)."""
+    raw = read_json_or_empty(path.with_suffix(".confirmed.json"))
+    url, etag, at = raw.get("url"), raw.get("etag"), raw.get("at")
+    if url not in HERMES_INDEX_URLS or not isinstance(at, (int, float)):
+        return None
+    if not isinstance(etag, str) or not etag or etag == "*" or not etag.isascii():
+        return None
+    # Another process can replace either file. Hash the bytes we parsed, not a second read of the path.
+    digest = hashlib.sha256(body).hexdigest()
+    return _Validator(url, etag, at, digest) if raw.get("sha256") == digest else None
+
+
+def _write_confirmed(path: Path, url: str, etag: str, digest: str) -> None:
+    """Record that ``url`` confirmed the cached bytes (sha256 ``digest``) at this moment."""
+    try:
+        atomic_json_write(path.with_suffix(".confirmed.json"), {
+            "url": url, "etag": etag, "at": time.time(), "sha256": digest,
+        })
+    except OSError as exc:
+        logger.debug("Hermes index confirmation write failed: %s", exc)
+
+
+@dataclass(frozen=True)
+class _Changed:
+    """A 200 from ``url``: the index and the ETag that came with it ("" when none)."""
+    body: dict
+    etag: str
+    url: str
+
+
+@dataclass(frozen=True)
+class _Unchanged:
+    """A 304 to the ETag sent: the cached index is still that URL's current one."""
 
 
 # ---------------------------------------------------------------------------
@@ -322,10 +385,26 @@ class CacheView:
     payload: Optional[dict]            # the usable catalog payload, or None
     generated_at: Optional[str]        # upstream generation, only when time-valid
     generated_moment: Optional[datetime] = field(repr=False, default=None)
+    # Epoch seconds of the last ETag confirmation bound to THESE exact bytes, or
+    # None. Only a 304 (or the download that wrote the confirmed sidecar) sets
+    # it; a replaced cache file loses it because the sidecar's sha256 is bound
+    # to the bytes that were confirmed.
+    confirmed_at: Optional[float] = field(repr=False, default=None)
 
     @property
     def payload_usable(self) -> bool:
         return self.payload is not None
+
+    @property
+    def fresh_anchor(self) -> Optional[float]:
+        """Epoch seconds the max-age clock is measured from: the later of the
+        upstream generation time and an ETag confirmation of these bytes."""
+        anchors = []
+        if self.generated_moment is not None:
+            anchors.append(self.generated_moment.timestamp())
+        if self.confirmed_at is not None:
+            anchors.append(self.confirmed_at)
+        return max(anchors) if anchors else None
 
 
 def _view_from_bytes(raw: Optional[bytes]) -> CacheView:
@@ -351,6 +430,23 @@ def _view_from_bytes(raw: Optional[bytes]) -> CacheView:
                      generated_moment=moment)
 
 
+def _attach_confirmation(view: CacheView, cache_file: Path,
+                         raw: Optional[bytes]) -> CacheView:
+    """Attach the ETag confirmation's timestamp when one is bound to exactly
+    ``raw``. Only read when the generation's own age would otherwise force a
+    refresh — a young generation needs neither the sidecar read nor the hash."""
+    if raw is None or view.payload is None or view.envelope == ENVELOPE_CORRUPT \
+            or view.generated_moment is None:
+        return view
+    age = time.time() - view.generated_moment.timestamp()
+    if age <= HERMES_INDEX_MAX_AGE.total_seconds():
+        return view
+    validator = _read_validator(Path(cache_file), raw)
+    if validator is not None:
+        view.confirmed_at = validator.at
+    return view
+
+
 def read_cache_view(cache_file: Path) -> CacheView:
     """Read + classify the persistent file. Never raises for a damaged file.
     (Thin path wrapper; the classification itself is :func:`_view_from_bytes`
@@ -359,20 +455,25 @@ def read_cache_view(cache_file: Path) -> CacheView:
         raw = Path(cache_file).read_bytes()
     except OSError:
         return CacheView(obj=None, envelope=ENVELOPE_MISSING, payload=None, generated_at=None)
-    return _view_from_bytes(raw)
+    return _attach_confirmation(_view_from_bytes(raw), Path(cache_file), raw)
 
 
 def refresh_needed(view: CacheView) -> bool:
     """REFRESH-ON-USE predicate: no usable payload at all, a corrupt envelope
     (forced), a generation time that is invalid/unknown (such a cache would
-    otherwise stay stale forever), or a valid generation older than 14 days."""
+    otherwise stay stale forever), or a valid generation older than 14 days
+    with no ETag confirmation of these bytes inside that window (a 304 to the
+    If-None-Match validator restarts the age clock)."""
     if view.payload is None:
         return True
     if view.envelope == ENVELOPE_CORRUPT:
         return True
     if view.generated_moment is None:
         return True
-    return datetime.now(UTC) - view.generated_moment > HERMES_INDEX_MAX_AGE
+    anchor = view.fresh_anchor
+    if anchor is None:
+        return True
+    return time.time() - anchor > HERMES_INDEX_MAX_AGE.total_seconds()
 
 
 # ---------------------------------------------------------------------------
@@ -520,7 +621,11 @@ def _fetch_and_prepare(cache_file: Path,
     staging AND re-checked after (discarding the staged temp); a cancellation
     landing in the final handoff window leaves an inert temp that the next
     successful publication sweeps — never a publication."""
-    data = _fetch_index_payload()
+    token = _FETCH_CACHE_FILE.set(cache_file)
+    try:
+        data = _fetch_index_payload()
+    finally:
+        _FETCH_CACHE_FILE.reset(token)
     if not is_usable_catalog_payload(data):
         raise RefreshFailure("refresh response was not a usable catalog payload")
     if generation_time(data.get("generated_at")) is None:
@@ -566,6 +671,11 @@ def _fetch_and_publish_bounded(cache_file: Path) -> RefreshOutcome:
     # would build a second SSRF-safe client. Propagate the caller's context
     # (pool, profile overrides) so the bounded fetch rides the SAME pool the
     # inspect/install opened.
+    # Shared with the worker: _fetch_index_payload fills in the URL/ETag that
+    # confirmed (or served) the payload so the lock-owning caller can write the
+    # confirmation sidecar AFTER the replace, bound to the NEW file bytes.
+    confirmation_box: dict = {}
+    _FETCH_CONFIRMATION.set(confirmation_box)
     caller_context = contextvars.copy_context()
 
     def _worker(candidate_box: list, err_box: list) -> None:
@@ -592,6 +702,11 @@ def _fetch_and_publish_bounded(cache_file: Path) -> RefreshOutcome:
     tmp = candidate_box[0]
     try:
         os.replace(tmp, cache_file)
+        if confirmation_box and "url" in confirmation_box:
+            with suppress(OSError):
+                _write_confirmed(cache_file, confirmation_box["url"],
+                                 confirmation_box.get("etag", ""),
+                                 hashlib.sha256(cache_file.read_bytes()).hexdigest())
         # F10: durability — fsync the directory so the rename survives a crash
         with suppress(OSError):
             dfd = os.open(cache_file.parent, os.O_RDONLY)
@@ -617,13 +732,79 @@ def _fetch_and_publish_bounded(cache_file: Path) -> RefreshOutcome:
     return RefreshOutcome(ok=True, published=True)
 
 
+_FETCH_CACHE_FILE: contextvars.ContextVar[Optional[Path]] = contextvars.ContextVar(
+    "hermes_index_fetch_cache_file", default=None)
+_FETCH_CONFIRMATION: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "hermes_index_fetch_confirmation", default=None)
+
+
+def _fetch_hermes_index(url: str, etag: str = "",
+                        failures: Optional[list] = None) -> Optional[_Changed | _Unchanged]:
+    """The index at ``url`` (conditional on ``etag`` when one is given), or None
+    on any failure. gzip/deflate first, then identity; Brotli is deliberately
+    NOT negotiated: the index is tens of MB and httpx's streaming Brotli decoder
+    (brotlicffi, pinned for Discord attachments) raises DecodingError on
+    payloads this size — which surfaced as a silently empty Skills Hub. The
+    identity retry covers proxies that ignore the header and return Brotli
+    anyway.
+
+    Each host gets an equal share of the ONE 15 s fetch allowance
+    (HERMES_INDEX_FETCH_BUDGET), and the identity retry counts against the same
+    host's share — two stalled hosts must still fit the 30 s search fan-out.
+    """
+    deadline = time.monotonic() + HERMES_INDEX_FETCH_BUDGET / len(HERMES_INDEX_URLS)
+    # A weak ETag (W/"...", which CDN77 sends with gzip) goes back byte for byte.
+    conditional = {"If-None-Match": etag} if etag else {}
+    last_decode_error: Optional[Exception] = None
+    for accept_encoding in ("gzip, deflate", "identity"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            resp = hub()._skills_hub_http_get(
+                url, timeout=min(remaining, HERMES_INDEX_FETCH_TIMEOUT),
+                headers={**conditional, "Accept-Encoding": accept_encoding},
+            )
+            if resp.status_code == 304 and etag:
+                return _Unchanged()
+            if resp.status_code != 200:
+                if failures is not None:
+                    failures.append(f"{url}: index endpoint returned HTTP {resp.status_code}")
+                logger.debug("Hermes index fetch from %s returned %d", url, resp.status_code)
+                return None
+            # F2 (folded, actually applied): the per-phase httpx timeouts ARE the
+            # fetch budget. A post-hoc total-deadline check was removed — it did
+            # not bound the wall clock (it ran only after the full body arrived),
+            # threw away completed downloads, and made a slow-link first run
+            # lose the catalog it had just fetched. A slow trickling body now
+            # degrades via the phase read timeout like any other failure.
+            data = resp.json()
+            if not (isinstance(data, dict) and isinstance(data.get("skills"), list)):
+                if failures is not None:
+                    failures.append(f"{url}: response was not a catalog payload")
+                return None
+            new_etag = resp.headers.get("ETag")
+            return _Changed(data, new_etag if isinstance(new_etag, str) else "", url)
+        except httpx.DecodingError as exc:
+            logger.debug("Hermes index decode failed (%s, Accept-Encoding=%s): %s",
+                         url, accept_encoding, exc)
+            last_decode_error = exc
+        except (httpx.HTTPError, ValueError, UnicodeError) as exc:  # F5: guarded guards, bad JSON/UTF-8
+            if failures is not None:
+                failures.append(f"{url}: index fetch failed: {type(exc).__name__}: {exc}")
+            return None
+    if last_decode_error is not None and failures is not None:
+        failures.append(
+            f"{url}: index decode failed on every encoding attempt: {last_decode_error}")
+    return None
+
+
 def _fetch_index_payload() -> dict:
-    """Fetch the upstream index JSON. gzip/deflate first, then identity; Brotli is
-    deliberately NOT negotiated: the index is tens of MB and httpx's streaming
-    Brotli decoder (brotlicffi, pinned for Discord attachments) raises
-    DecodingError on payloads this size — which surfaced as a silently empty
-    Skills Hub. The identity retry covers proxies that ignore the header and
-    return Brotli anyway. Raises RefreshFailure on any failure.
+    """Fetch the upstream index JSON from the first of HERMES_INDEX_URLS that
+    answers, sending each host's own If-None-Match validator when the cached
+    bytes were confirmed by it. A 304 returns the cached payload (the caller
+    re-publishes it and records the new confirmation). Raises RefreshFailure
+    on any failure.
 
     TIMEOUT SEMANTICS (DECLARED DEVIATION, GPT-r4-F2): the scalar timeout is
     httpx per-phase (connect/read/write inactivity), NOT a total wall-clock
@@ -631,35 +812,42 @@ def _fetch_index_payload() -> dict:
     principle hold the refresh lock longer. A post-hoc wall-clock deadline was
     evaluated and REJECTED (Claude-v2 F2: it bounds nothing while the lock is
     held, wastes completed downloads, and permanently starves first-run /
-    slow-link users). The accepted bounds are: 10s per phase, the 30s lock-
-    acquisition bound, the 30s total wall-clock budget (caller-only replace:
-    a timed-out worker is physically incapable of publishing), and one
-    refresh attempt per content generation (the strict memo; failed
-    generations are never retried while the bytes are unchanged)."""
-    last_decode_error: Optional[Exception] = None
-    for accept_encoding in ("gzip, deflate", "identity"):
+    slow-link users). The accepted bounds are: 15s shared by the hosts (7.5s
+    each, per phase), the 30s lock-acquisition bound, the 30s total wall-clock
+    budget (caller-only replace: a timed-out worker is physically incapable of
+    publishing), and one refresh attempt per content generation (the strict
+    memo; failed generations are never retried while the bytes are unchanged)."""
+    path = _FETCH_CACHE_FILE.get() or _hermes_index_cache_file()
+    raw = _read_bytes(path)
+    validator = _read_validator(path, raw) if raw is not None else None
+    cached_body: Optional[dict] = None
+    if validator is not None and raw is not None:
         try:
-            resp = hub()._skills_hub_http_get(
-                HERMES_INDEX_URL, timeout=HERMES_INDEX_FETCH_TIMEOUT,
-                headers={"Accept-Encoding": accept_encoding},
-            )
-            if resp.status_code != 200:
-                raise RefreshFailure(f"index endpoint returned HTTP {resp.status_code}")
-            # F2 (folded, actually applied): the per-phase httpx timeouts ARE the
-            # fetch budget. A post-hoc total-deadline check was removed — it did
-            # not bound the wall clock (it ran only after the full body arrived),
-            # threw away completed downloads, and made a slow-link first run
-            # lose the catalog it had just fetched. A slow trickling body now
-            # degrades via the phase read timeout like any other failure.
-            return resp.json()
-        except httpx.DecodingError as exc:
-            logger.debug("Hermes index decode failed (Accept-Encoding=%s): %s", accept_encoding, exc)
-            last_decode_error = exc
-        except RefreshFailure:
-            raise
-        except Exception as exc:  # F5: guarded guards, UnicodeDecodeError, url-guard refusals
-            raise RefreshFailure(f"index fetch failed: {type(exc).__name__}: {exc}") from exc
-    raise RefreshFailure(f"index decode failed on every encoding attempt: {last_decode_error}")
+            parsed = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("skills"), list):
+            cached_body = parsed
+    # Each host issues its own ETags, so a validator goes back only to the URL that issued it.
+    etags = {validator.url: validator.etag} if validator is not None else {}
+    failures: list = []
+    for url in HERMES_INDEX_URLS:
+        outcome = _fetch_hermes_index(url, etags.get(url, ""), failures)
+        if outcome is None:
+            continue
+        if isinstance(outcome, _Unchanged):
+            if cached_body is None or validator is None:
+                continue
+            confirmation = _FETCH_CONFIRMATION.get()
+            if confirmation is not None:
+                confirmation.update({"url": validator.url, "etag": validator.etag})
+            return cached_body
+        confirmation = _FETCH_CONFIRMATION.get()
+        if confirmation is not None:
+            confirmation.update({"url": outcome.url, "etag": outcome.etag})
+        return outcome.body
+    raise RefreshFailure(
+        "index fetch failed: " + ("; ".join(failures) if failures else "no host answered"))
 
 
 def _stage_validated_temp(cache_file: Path, envelope: dict) -> Path:
@@ -767,7 +955,7 @@ def load_index(cache_file: Optional[Path] = None) -> IndexLoad:
     if hit is not None:
         return hit
 
-    view = _view_from_bytes(raw)
+    view = _attach_confirmation(_view_from_bytes(raw), cache_file, raw)
     inflight_key = (key, file_digest if file_digest is not None else "missing")
     leader_slot = None
     follower_slot = None
@@ -824,7 +1012,7 @@ def load_index(cache_file: Optional[Path] = None) -> IndexLoad:
                                           reason=f"refresh raised {type(exc).__name__}: {exc}")
             served_raw = _read_bytes(cache_file)  # ONE read for the served view
             served_digest = hashlib.sha256(served_raw).hexdigest() if served_raw is not None else None
-            served = _view_from_bytes(served_raw)
+            served = _attach_confirmation(_view_from_bytes(served_raw), cache_file, served_raw)
             if served.payload is not None and not refresh_needed(served):
                 result = _served_view_result(served, status=STATUS_FRESH)
                 result_digest = served_digest
@@ -853,9 +1041,10 @@ def load_index(cache_file: Optional[Path] = None) -> IndexLoad:
         # expires at its generation's refresh deadline (generated_moment + MAX_AGE).
         expires_at = None
         if result.status == STATUS_FRESH:
-            moment = served.generated_moment if served is not None else view.generated_moment
-            if moment is not None:
-                expires_at = (moment + HERMES_INDEX_MAX_AGE).timestamp()
+            anchor_view = served if served is not None else view
+            anchor = anchor_view.fresh_anchor
+            if anchor is not None:
+                expires_at = anchor + HERMES_INDEX_MAX_AGE.total_seconds()
         token = result_digest if result_digest is not None else "missing"
         with _MEMO_LOCK:
             _LOAD_MEMO[key] = (token, expires_at, result)

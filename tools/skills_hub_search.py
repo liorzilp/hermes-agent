@@ -75,8 +75,6 @@ def hub_index_status(sources, source_filter: str = "all"):
     return None
 
 
-# External API sources the centralized index already covers; skipped when the
-
 # Registries Hermes never sources skills from: id -> (label, display form). The one place this
 # policy lives: discovery drops them, cached index rows are filtered, and explicit requests are
 # refused through the helpers below. Installed copies stay local and are no longer updated.

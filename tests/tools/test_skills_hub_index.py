@@ -297,7 +297,10 @@ class TestPublisher:
         _patch_fetch(monkeypatch, payload=make_payload(), calls=calls)
         load_index(cache_file)
         assert calls, "refresh must have fetched"
-        assert calls[0]["timeout"] == HERMES_INDEX_FETCH_TIMEOUT
+        # The 15s allowance is shared across HERMES_INDEX_URLS: a host gets its share.
+        share = hub_index.HERMES_INDEX_FETCH_BUDGET / len(hub_index.HERMES_INDEX_URLS)
+        assert calls[0]["timeout"] == pytest.approx(share, abs=0.05)
+        assert calls[0]["timeout"] <= HERMES_INDEX_FETCH_TIMEOUT
         encodings = [c["headers"]["Accept-Encoding"] for c in calls]
         assert encodings[0] == "gzip, deflate", encodings
         for accept in encodings:
@@ -455,11 +458,21 @@ class TestRefreshOnUse:
 
     def test_one_refresh_attempt_per_file_generation(self, monkeypatch, cache_file):
         calls: list = []
+        attempts: list = []
+        real_refresh = hub_index.refresh_index
+
+        def counting_refresh(cf, *args, **kwargs):
+            attempts.append(cf)
+            return real_refresh(cf, *args, **kwargs)
+
+        monkeypatch.setattr(hub_index, "refresh_index", counting_refresh)
         _patch_fetch(monkeypatch, error=httpx.ConnectError("offline"), calls=calls)
         load_index(cache_file)
         load_index(cache_file)
         load_index(cache_file)
-        assert len(calls) == 1, "no retry storm: one attempt per generation"
+        assert len(attempts) == 1, "no retry storm: one attempt per generation"
+        # ONE refresh attempt walks the host list once (mirror, then docs).
+        assert len(calls) == len(hub_index.HERMES_INDEX_URLS)
 
     def test_successful_publication_ends_the_retry_stop(self, monkeypatch, cache_file):
         calls: list = []
@@ -1489,6 +1502,8 @@ _DISPOSITIONS = {
     "tests/hermes_cli/test_skills_hub.py": "existing test fixture (not a reader)",
     "tests/hermes_cli/test_web_server_skills_profiles.py": "seed helper fixture (not a reader)",
     "tests/tools/test_skills_hub_index.py": "this drill suite (not a reader)",
+    "tests/tools/skills_hub/test_hermes_index.py":
+        "index-fetch suite ported from official v1.1.2 (not a reader)",
     "tests/gateway/test_profile_isolation_runtime.py": "test fixture (not a reader)",
     "tests/hermes_cli/test_dashboard_admin_endpoints.py": "test fixture (not a reader)",
     "tests/hermes_cli/test_skills_provider_filter.py": "test fixture (not a reader)",
