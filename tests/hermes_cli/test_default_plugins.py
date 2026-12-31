@@ -477,8 +477,7 @@ def test_a_repair_settlement_whose_stamp_write_fails_fails_closed_at_boot(tmp_pa
     import shutil
     children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
-    tmp_blocker = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
-    tmp_blocker.mkdir()  # the stamp write fails; the cache dir itself stays writable
+    tmp_blocker = _block_publication(monkeypatch, stamp)  # the stamp write fails; the cache dir itself stays writable
 
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL, \
         "a failed stamp write was reported as settled"
@@ -510,8 +509,7 @@ def test_a_settlement_with_a_blocked_marker_and_a_read_only_stamp_still_defers_t
     import shutil
     children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
-    tmp_blocker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
-    tmp_blocker.mkdir()  # the marker write fails; the cache dir itself stays writable
+    tmp_blocker = _block_publication(monkeypatch, marker)  # the marker write fails; the cache dir itself stays writable
     stamp.chmod(0o444)
 
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL, \
@@ -538,8 +536,7 @@ def test_a_repair_settlement_whose_marker_write_fails_keeps_the_default_owed_and
     import shutil
     children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
-    tmp_blocker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
-    tmp_blocker.mkdir()  # the marker write fails; the cache dir itself stays writable
+    tmp_blocker = _block_publication(monkeypatch, marker)  # the marker write fails; the cache dir itself stays writable
 
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL
     assert not marker.exists(), "the marker write was expected to fail"
@@ -625,9 +622,7 @@ def test_a_launch_that_skips_the_owed_repair_still_spawns_no_installer(tmp_path,
     children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
     checkout = tmp_path / "checkout"  # the helper's installation root
-    blockers = [path.with_name(f"{path.name}.{os.getpid()}.tmp") for path in (marker, stamp)]
-    for blocker in blockers:
-        blocker.mkdir()  # both writes fail; the cache dir itself stays writable
+    blockers = [_block_publication(monkeypatch, path) for path in (marker, stamp)]  # both writes fail
     assert default_plugins.settle_revision() == default_plugins.SETTLE_UNRECORDED
     assert not marker.exists() and stamp.read_text(encoding="utf-8").strip() == "rev-1"
     for blocker in blockers:
@@ -817,6 +812,23 @@ def test_a_raising_foreground_pass_ends_the_repair_deferral_so_a_later_bootstrap
     assert boot() == {"install_default_plugins": {"ok": True}}
     assert boot() == "skipped"
 
+
+
+def _block_publication(monkeypatch, path: Path) -> Path:
+    """Make a publication of the settlement record at *path* fail: a directory stands at the temporary
+    name that publication takes (every publication has a temporary file of its own, so the stand-in
+    points :func:`_temporary_for` at the blocker for this record only). Returns the blocker: remove it
+    (``rmdir``) to let later publications of this record succeed."""
+    import os
+    blocker = path.with_name(f"{path.name}.{os.getpid()}.blocked.tmp")
+    blocker.mkdir()
+    place = default_plugins._temporary_for
+
+    def temporary(target: Path) -> Path:
+        return blocker if target == path else place(target)
+
+    monkeypatch.setattr(default_plugins, "_temporary_for", temporary)
+    return blocker
 
 
 def _deny_unlink(monkeypatch, path: Path, state: dict):
@@ -1245,8 +1257,7 @@ def test_a_repair_settlement_supersedes_a_stale_request_when_its_stamp_write_fai
     default_plugins._request_provisioning(root)  # a foreground pass's earlier request for this revision
     denied = {"denied": True}
     _deny_unlink(monkeypatch, request, denied)
-    tmp_blocker = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
-    tmp_blocker.mkdir()  # the stamp write fails; the cache dir itself stays writable
+    tmp_blocker = _block_publication(monkeypatch, stamp)  # the stamp write fails; the cache dir itself stays writable
 
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL, \
         "a failed stamp write was reported as settled"
@@ -1509,8 +1520,7 @@ def test_an_obstructed_settlement_whose_stamp_write_fails_still_defers_the_boot(
     _deny_read(monkeypatch, request, denied_read)
     _deny_unlink(monkeypatch, request, denied_unlink)
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-3")
-    blocker = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
-    blocker.mkdir()
+    blocker = _block_publication(monkeypatch, stamp)
 
     assert default_plugins.settle_revision() == "obstructed"  # SETTLE_OBSTRUCTED
     assert _settlement_record(marker) == "rev-3\nrequest-undecided"
@@ -3067,8 +3077,7 @@ def test_a_minted_nothing_clean_pass_cannot_replace_a_newer_partial_repair_settl
     assert token and _request_record(request) == ("rev-2", token)
     stamp.unlink()
     marker.unlink(missing_ok=True)  # the pass observes no settlement record
-    blocker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
-    blocker.mkdir()  # the repair's marker write fails: only its stamp lands
+    blocker = _block_publication(monkeypatch, marker)  # the repair's marker write fails: only its stamp lands
     denied = {"denied": True}
     _deny_unlink(monkeypatch, request, denied)
     saved_wait = default_plugins._STATE_LOCK_WAIT
@@ -3129,8 +3138,7 @@ def test_an_older_clean_pass_leaves_a_newer_generations_stamp_only_repair_settle
     token_a = default_plugins._request_provisioning(root)  # an older pass's request
     token_b = default_plugins._request_provisioning(root)  # a newer pass replaces it
     assert token_a and token_b and token_a != token_b and _request_record(request) == ("rev-2", token_b)
-    blocker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
-    blocker.mkdir()  # the repair's marker write fails: only its stamp lands
+    blocker = _block_publication(monkeypatch, marker)  # the repair's marker write fails: only its stamp lands
     denied = {"denied": True}
     _deny_unlink(monkeypatch, request, denied)
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL
@@ -3180,8 +3188,7 @@ def test_an_older_clean_pass_leaves_a_marker_only_repair_settlement_standing(tmp
     token_a = default_plugins._request_provisioning(root)
     token_b = default_plugins._request_provisioning(root)
     assert token_a and token_b and token_b != token_a
-    blocker = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
-    blocker.mkdir()  # the repair's stamp write fails: only its marker lands
+    blocker = _block_publication(monkeypatch, stamp)  # the repair's stamp write fails: only its marker lands
     denied = {"denied": True}
     _deny_unlink(monkeypatch, request, denied)
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL
@@ -3227,8 +3234,7 @@ def test_one_transient_unreadable_marker_read_defers_the_boot_over_a_partial_rep
     stamp.unlink()  # the marker will be the settlement's only record
     token = default_plugins._request_provisioning(root)
     assert token and _request_record(request) == ("rev-2", token)
-    blocker = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
-    blocker.mkdir()  # the repair's stamp write fails
+    blocker = _block_publication(monkeypatch, stamp)  # the repair's stamp write fails
     denied = {"denied": True}
     _deny_unlink(monkeypatch, request, denied)
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL
@@ -3288,8 +3294,7 @@ def test_one_transient_unreadable_marker_read_leaves_a_partial_repair_settlement
     stamp.unlink()
     token = default_plugins._request_provisioning(root)
     assert token and _request_record(request) == ("rev-2", token)
-    blocker = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
-    blocker.mkdir()
+    blocker = _block_publication(monkeypatch, stamp)
     denied = {"denied": True}
     _deny_unlink(monkeypatch, request, denied)
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL
@@ -3503,8 +3508,7 @@ def test_an_older_clean_pass_leaves_a_newer_repair_owed_stamp_standing(tmp_path,
     assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
     token_a = default_plugins._request_provisioning(root)  # an older pass's request
     assert token_a and _request_record(request) == ("rev-2", token_a)
-    blocker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
-    blocker.mkdir()  # the repair's marker write fails: its stamp carries the repair-owed line alone
+    blocker = _block_publication(monkeypatch, marker)  # the repair's marker write fails: its stamp carries the repair-owed line alone
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL
     blocker.rmdir()
     assert _settlement_record(stamp) == "rev-2\nrepair-settled" and _consumed_request(stamp) == token_a
@@ -3739,8 +3743,7 @@ def test_a_plain_stamp_with_no_create_available_declines_rather_than_replace_a_r
     def boot():
         return boot_bootstrap.run_boot_bootstrap(tmp_path / "install")["home"]
 
-    blocker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
-    blocker.mkdir()  # the repair's marker write fails: its stamp carries the repair-owed line alone
+    blocker = _block_publication(monkeypatch, marker)  # the repair's marker write fails: its stamp carries the repair-owed line alone
     real_link, real_open = os.link, os.open
     landed: dict = {}
     patched = {"on": False}
@@ -3863,8 +3866,7 @@ def test_an_older_clean_pass_leaves_a_repair_settlement_that_outran_its_lock_sta
     assert token_a and token_b and token_b != token_a and _request_record(request) == ("rev-2", token_b)
     stamp.unlink()
     marker.unlink(missing_ok=True)  # no settlement record before the publications
-    blocker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
-    blocker.mkdir()  # the repair's marker write fails: its stamp is its only record
+    blocker = _block_publication(monkeypatch, marker)  # the repair's marker write fails: its stamp is its only record
     saved_wait = default_plugins._STATE_LOCK_WAIT
     monkeypatch.setattr(default_plugins, "_STATE_LOCK_WAIT", 0.05)  # the repair's lock wait
     real_write_settled = default_plugins._write_settled
@@ -4031,8 +4033,7 @@ def test_a_clean_pass_leaves_a_transiently_unreadable_stamp_standing(tmp_path, m
     assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
     token = default_plugins._request_provisioning(root)
     assert token and _request_record(request) == ("rev-2", token)
-    blocker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
-    blocker.mkdir()  # the repair's marker write fails: its stamp carries the repair-owed line alone
+    blocker = _block_publication(monkeypatch, marker)  # the repair's marker write fails: its stamp carries the repair-owed line alone
     denied = {"denied": True}
     _deny_unlink(monkeypatch, request, denied)
     assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL
@@ -4690,9 +4691,9 @@ def test_the_boot_step_scopes_an_empty_repair_marker_only_while_it_still_names_n
     spawned: dict = {}
     real_spawn = default_plugins.spawn_install
 
-    def spawn_recording_the_marker():
+    def spawn_recording_the_marker(**authority):
         spawned["marker"] = marker.read_text(encoding="utf-8").strip()
-        return real_spawn()
+        return real_spawn(**authority)
 
     monkeypatch.setattr(default_plugins, "spawn_install", spawn_recording_the_marker)
     children.clear()
@@ -5794,7 +5795,9 @@ def test_a_foreground_pass_spares_an_exclusively_created_marker_it_is_still_writ
     children.clear()
     assert boot() == {"install_default_plugins": {"ok": True, "owed": True}}
     assert children == [] and installs == [], "an installer was spawned"
-    os.utime(counter, (1, 1))  # the backoff has expired
+    # The failed pass ended while the repair's marker was still in flight: its contents unknown, a newer
+    # settlement stood over the pass (no backoff recorded), and the boot defers on the completed marker.
+    assert not counter.exists(), "a backoff was recorded over a settlement publication in flight"
     assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
     assert children == [] and installs == [], "an installer was spawned"
 
@@ -7386,3 +7389,4 @@ def test_a_repair_settlement_removes_an_abandoned_unfinished_request_record(tmp_
         "the repair settlement over an abandoned unfinished request record was not recorded"
     assert not request.exists(), "the abandoned unfinished request record was left standing"
     assert default_plugins._request_outstanding(root) is False
+
