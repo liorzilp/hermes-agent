@@ -84,6 +84,33 @@ owed), so a default left owed by a foreground pass (a fresh install, ``hermes up
 one whose pass raised, is retried by a later boot once its backoff expires. Nothing is fetched where
 ``security.allow_lazy_installs`` is off, and a failed attempt backs the next one off (an hour,
 doubling to a week).
+
+The boot step's spawn is a *conditional publication* and refusal is non-destructive across its whole
+lifecycle (:func:`_mint_request_and_unlink_settlement`, :func:`_commit_conditional_spawn`): the commit
+takes the machine lock, requires a real kernel lock there (:func:`_settle_lock`: a helper with neither
+``fcntl`` nor ``msvcrt`` excludes no other process and is no machine lock), commits only under the
+pair and request generation its decision was taken on, mints the request and then verifies the mint --
+the generation is still its own mark, the settlement pair still reads the marks it read before the mint,
+and the request record the mint replaced is the generation the decision judged. The mint keeps the
+record it replaces beside it (:func:`_preserve_request`) and marks the replacement as a transition
+(:func:`_mint_request`), so a refused mint *restores* that record -- the obligation the mint replaced
+stands again, unchanged, rather than being destroyed by a withdrawal -- and a mint that replaced nothing
+is marked refused (:data:`_REQUEST_REFUSED`: no later boot reads it as an outstanding obligation over
+the settlement that refused it) and withdrawn. A mint that cannot be written, or whose verification
+cannot read the generation or the pair, refuses as well rather than reporting an unverified commit: the
+decision is taken again. A decision taken over an unknown generation (a lost generation mark: a failed
+bump, an unreadable generation record) commits on the pair and the request record and its own
+successful mark clears the loss, so a transient generation loss never strands an installation. The
+request record a boot commit replaces is never one another pass created in the mint window: its
+exclusive create verifies the inode it wrote is the record that stands (:func:`_mint_request_if_absent`),
+and a record that lost the path reports no token. A settlement-path removal compares liveness
+(:func:`_unlink_request`: a record a publisher holds the claim on stands), and an unreadable request is
+re-read under the lock before it is judged or removed. A failed pass decides its outcome once, from one
+classification (:func:`_newer_outcome_state`: settled, unfinished, or its own) over one read of the
+request record and the pair. Ownership is *established*, never assumed: ownership unknown leaves a
+settlement unsettled (:func:`_settlement_decline`), an absent request record names no pass while a
+settlement record names another generation's token (:func:`_request_is_current`), and an undecided flag
+counts only on a record that could be this revision's.
 """
 
 from __future__ import annotations
@@ -320,10 +347,18 @@ def _settle_lock(wait: float):
     write, replacement, removal and retirement runs in this section, so a holder's read-compare-unlink
     is exclusive against every other replacement and removal (not against a publisher that holds no
     lock and creates a record where none stands: :func:`_publish_record`). Another installer holding
-    the lock past *wait* (its scan is running), or an unusable lock file, yields False: the caller then
-    writes only where it cannot displace a settlement record -- a record that stands is left exactly as
-    it is, and nothing is retired or deleted (:func:`_publish_record`) -- rather than hold a start or a
-    repair tail on a running install."""
+    the lock past *wait* (its scan is running), an unusable lock file, or a lock helper that can take
+    no kernel lock at all (neither ``fcntl`` nor ``msvcrt`` here: :func:`hermes_cli.auth._file_lock`'s
+    depth-only fallback excludes no other process, so it is no machine lock) yields False: the caller
+    then writes only where it cannot displace a settlement record -- a record that stands is left
+    exactly as it is, and nothing is retired or deleted (:func:`_publish_record`) -- rather than hold a
+    start or a repair tail on a running install. A conditional spawn commit refuses without it."""
+    from hermes_cli import auth
+
+    if not auth._file_lock_kernel_backend():
+        logger.debug("default plugins: no kernel lock backend; the state transition runs unserialized")
+        yield False
+        return
     lock = _machine_lock(wait)
     try:
         lock.__enter__()
@@ -389,6 +424,13 @@ def _current_identity() -> Optional[str]:
 #: failed clear is stale (the settlement is newer), and a settlement record that cannot be unlinked
 #: cannot outlive a newer request (it cannot name the token that request minted later).
 _CONSUMED_PREFIX = "request="
+
+#: A provisioning request's extra line recording that its token is a *refused* speculative mint: the
+#: boot step's conditional spawn commit minted it and then refused the commit (the state moved under
+#: the mint), and could not withdraw it. Such a request is not an outstanding obligation
+#: (:func:`_request_outstanding`, :func:`_provisioning_requested`): it was never published as one, so
+#: no later boot may take it as authority to override the settlement that refused it.
+_REQUEST_REFUSED = "spawn-refused"
 
 #: A settled stamp's extra line recording a repair settlement whose ``repair-settled`` marker could not
 #: be written: the boot step reads it as settled-but-owed, exactly like the marker.
@@ -464,7 +506,8 @@ _GENERATION_NAME = "default-plugins.generation"
 _GENERATION_LOST_SUFFIX = ".lost"
 
 #: The generation reading of a state record that cannot be read, or whose last bump failed: the
-#: generation cannot be known, so a spawn commit refuses to compare it. Told apart from None: the
+#: generation cannot be known, so a spawn commit cannot compare it: a decision taken at it commits on
+#: the settlement pair and the request record, and clears the loss with its own mark (:func:`_commit_conditional_spawn`). Told apart from None: the
 #: generation of a state directory that has no generation record yet (no transition has run there), a
 #: generation a commit still compares.
 _GENERATION_UNKNOWN = object()
@@ -995,12 +1038,17 @@ def _undecided_standing(root: Path, identity: Optional[str], records: Optional[d
     return flag or unknown
 
 
-def _request_text(identity: str, token: str) -> str:
+def _request_text(identity: str, token: str, *, refused: bool = False) -> str:
     """A provisioning request's text: this install's identity (empty when unreadable) and, when it names
     one, its token line, terminated by the record's blank end (:data:`_RECORD_END`). A record that names
     no token -- written without a token line, its token the empty one -- carries the identity line
-    alone, so no prefix of a request text is itself a complete record."""
-    return "\n".join([identity] + ([token] if token else [])) + _RECORD_END
+    alone, so no prefix of a request text is itself a complete record. *refused* adds the line marking
+    the token a refused speculative mint (:data:`_REQUEST_REFUSED`): the record still names its token,
+    and is no outstanding obligation."""
+    lines = [identity] + ([token] if token else [])
+    if refused and token:
+        lines.append(_REQUEST_REFUSED)
+    return "\n".join(lines) + _RECORD_END
 
 
 class _ProvisionRequest(NamedTuple):
@@ -1011,11 +1059,14 @@ class _ProvisionRequest(NamedTuple):
     ``complete`` is whether a readable record carries its blank terminator (:func:`_record_complete`):
     an incomplete one is a publication still in progress -- an exclusive create whose write has not
     ended (:func:`_create_record`) -- so the identity and token it spells are a prefix of the request,
-    not the request's own: no settlement may name them or retire the inode that holds them."""
+    not the request's own: no settlement may name them or retire the inode that holds them. ``refused``
+    is whether the record carries :data:`_REQUEST_REFUSED`: its token is a refused speculative mint,
+    which is no outstanding obligation."""
     state: str
     identity: Optional[str] = None
     token: Optional[str] = None
     complete: bool = True
+    refused: bool = False
 
 
 def _normalised_newlines(text: str) -> str:
@@ -1049,14 +1100,29 @@ def _request_state(root: Path) -> _ProvisionRequest:
         raw = path.read_bytes()
     except FileNotFoundError:
         return _ProvisionRequest("absent")
+    return _request_record_of(raw)
+
+
+def _request_record_of(raw: bytes) -> _ProvisionRequest:
+    """The provisioning-request record *raw* bytes spell (:func:`_request_state`), so a kept copy of a
+    request the mint replaced (:func:`_preserve_request`) reads as the record it was. Bytes that are
+    not UTF-8 are ``"readable"`` with an empty identity and a token derived from those bytes
+    (:func:`_raw_request_token`); the refused mark (:data:`_REQUEST_REFUSED`) is an extra line beside
+    the token, so the token is the record's first line that is not that mark."""
     try:
-        text = _normalised_newlines(raw.decode("utf-8-sig"))
+        text: Optional[str] = _normalised_newlines(raw.decode("utf-8-sig"))
     except UnicodeDecodeError:
-        logger.debug("default plugins: provisioning request %s is not UTF-8", path)
-        return _ProvisionRequest("readable", "", _raw_request_token(raw),
-                                 _record_complete(_normalised_newlines(raw.decode("utf-8-sig", errors="replace"))))
+        text = None
+    if text is None:
+        logger.debug("default plugins: provisioning request is not UTF-8")
+        lenient = _normalised_newlines(raw.decode("utf-8-sig", errors="replace"))
+        _identity, extras = _split_record(lenient)
+        return _ProvisionRequest("readable", "", _raw_request_token(raw), _record_complete(lenient),
+                                 _REQUEST_REFUSED in extras)
     identity, extras = _split_record(text)
-    return _ProvisionRequest("readable", identity, extras[0] if extras else "", _record_complete(text))
+    token = next((line for line in extras if line != _REQUEST_REFUSED), "")
+    return _ProvisionRequest("readable", identity, token, _record_complete(text),
+                             _REQUEST_REFUSED in extras)
 
 
 def _request_provisioning(root: Path, wait: float = _STATE_LOCK_WAIT) -> Optional[str]:
@@ -1080,21 +1146,142 @@ def _request_provisioning(root: Path, wait: float = _STATE_LOCK_WAIT) -> Optiona
     the request the holder may be retiring is never replaced under it."""
     with _settle_lock(wait) as locked:
         if locked:
-            return _mint_request(root)
+            token = _mint_request(root)
+            _drop_prior(_state(root, _PROVISION_REQUESTED))
+            return token
         logger.debug("default plugins: machine lock busy; recording the provisioning request only if none stands")
         return _mint_request_if_absent(root, wait=wait)
+
+
+#: Suffix of the copy a mint keeps of the request record it replaces (:func:`_preserve_request`): the
+#: record a refused conditional mint restores, so refusing a mint never destroys the obligation the
+#: mint replaced.
+_REQUEST_PRIOR_SUFFIX = ".prior"
+
+
+def _prior_path(path: Path) -> Path:
+    """Where a mint keeps the request record it replaces (:data:`_REQUEST_PRIOR_SUFFIX`), beside it."""
+    return path.with_name(path.name + _REQUEST_PRIOR_SUFFIX)
+
+
+def _preserve_request(path: Path) -> None:
+    """Keep the request record that stands at *path* right now, so a mint that replaces it can be
+    undone: a hard link beside it keeps the inode itself (its bytes need no space and are never
+    rewritten), and a copy of the bytes stands in where the filesystem cannot hard-link. Nothing
+    stands there when the link finds no record. Never raises: a mint that cannot keep the record still
+    records its own obligation."""
+    backup = _prior_path(path)
+    try:
+        backup.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("default plugins: could not clear the kept request record %s", backup, exc_info=True)
+    try:
+        os.link(path, backup)
+        return
+    except FileNotFoundError:
+        return  # nothing stands there: nothing the mint replaces
+    except OSError:
+        logger.debug("default plugins: could not link the request record %s aside", path, exc_info=True)
+    try:
+        backup.write_bytes(path.read_bytes())
+    except OSError:
+        logger.debug("default plugins: could not copy the request record %s aside", path, exc_info=True)
+
+
+def _prior_standing(path: Path) -> Optional[_ProvisionRequest]:
+    """The request record the mint kept beside *path* (:func:`_preserve_request`) as the record it
+    was, or None when no record stood there when the mint replaced the path."""
+    try:
+        raw = _prior_path(path).read_bytes()
+    except OSError:
+        return None
+    return _request_record_of(raw)
+
+
+def _drop_prior(path: Path) -> None:
+    """Let go of the request record a mint kept beside *path*: its mint stands."""
+    try:
+        _prior_path(path).unlink(missing_ok=True)
+    except OSError:
+        logger.debug("default plugins: could not drop the kept request record of %s", path, exc_info=True)
+
+
+def _restore_request(path: Path) -> bool:
+    """Put the request record a mint kept beside *path* back at *path* -- the record the mint replaced
+    stands again, unchanged (the same inode when it was hard-linked) -- and mark the restore as a
+    transition. False when there was nothing to restore or the restore failed. Never raises."""
+    backup = _prior_path(path)
+    try:
+        os.replace(backup, path)
+    except OSError:
+        logger.debug("default plugins: could not restore the request record %s", path, exc_info=True)
+        return False
+    _bump_generation(path)
+    return True
+
+
+def _mark_request_refused(root: Path, token: str) -> None:
+    """Mark the request record naming *token* as a refused speculative mint (:data:`_REQUEST_REFUSED`):
+    the mint's commit was refused and its request could not be withdrawn, so no later boot may read it
+    as an outstanding obligation over the settlement that refused it. Never raises."""
+    path = _state(root, _PROVISION_REQUESTED)
+    try:
+        current = _request_state(root)
+    except OSError:
+        logger.debug("default plugins: could not read the request record to refuse %s", token, exc_info=True)
+        return
+    if current.state != "readable" or not current.complete or (current.token or "") != token:
+        return  # not the record this mint published: not this mint's to mark
+    try:
+        _write_atomic(path, _request_text(current.identity or "", token, refused=True))
+    except OSError:
+        logger.debug("default plugins: could not mark the refused request %s", token, exc_info=True)
+        return
+    _bump_generation(path)
+
+
+def _remove_request_token(root: Path, token: str) -> None:
+    """Withdraw the request record naming *token* -- and only that record: a record another pass
+    published at the path meanwhile stands. Never raises."""
+    try:
+        current = _request_state(root)
+    except OSError:
+        return
+    if current.state != "readable" or not current.complete or (current.token or "") != token:
+        return
+    _unlink_request(root)
+
+
+def _refuse_minted_request(root: Path, path: Path, token: Optional[str],
+                           prior: Optional[_ProvisionRequest]) -> None:
+    """Undo a conditional mint whose commit refused, without destroying the obligation it replaced:
+    the request record the mint kept (:func:`_preserve_request`) is restored to the path -- the record
+    that stood before the mint stands again, its token with it -- and a mint that replaced nothing (or
+    whose restore failed) is marked refused and withdrawn, so a refused token left behind is never an
+    outstanding obligation over the settlement that refused it. Never raises."""
+    if prior is not None and _restore_request(path):
+        return  # the record the mint replaced is back: the state is what it was before the mint
+    if token is None:
+        return  # nothing was minted: whatever stands is another publisher's
+    _mark_request_refused(root, token)
+    _remove_request_token(root, token)
+    _drop_prior(path)
 
 
 def _mint_request(root: Path) -> str:
     """Write this installation's provisioning request -- an atomic replace -- and return the token it
     mints. The caller holds the machine lock (:func:`_request_provisioning` takes it), so this is the
-    only kind of write that can replace an existing request record. The mint marks its transition with
-    a generation token equal to the request's token, so a conditional commit
-    (:func:`_commit_conditional_spawn`) recognizes its own mark and sees a later mark that
+    only kind of write that can replace an existing request record. The mint keeps the record it
+    replaces beside it (:func:`_preserve_request`): the caller lets that kept copy go when its mint
+    stands (:func:`_drop_prior`) or restores it when its mint is refused
+    (:func:`_refuse_minted_request`), so a refused mint never destroys the obligation it replaced. The
+    mint marks its transition with a generation token equal to the request's token, so a conditional
+    commit (:func:`_commit_conditional_spawn`) recognizes its own mark and sees a later mark that
     superseded it."""
     identity = _identity_text()
     token = os.urandom(8).hex()
     path = _state(root, _PROVISION_REQUESTED)
+    _preserve_request(path)
     _write_atomic(path, _request_text(identity, token))
     _bump_generation(path, token)
     return token
@@ -1152,7 +1339,10 @@ def _mint_request_if_absent(root: Path, *, wait: float = _STATE_LOCK_WAIT) -> Op
     reader may recover it (:func:`_record_read`); while its write runs, the record stands unread for
     any settlement: its prefix is no token (:func:`_settle_revision_locked`), so the request stands
     outstanding -- scoped to the revision it names, or to every revision when it names none
-    (:func:`_provisioning_requested`) -- and the boot step reads it as owed."""
+    (:func:`_provisioning_requested`) -- and the boot step reads it as owed. The token it returns is
+    one whose record stands at the path: an exclusive create whose inode a lock holder's replace took
+    away meanwhile publishes nothing and reports None (as :func:`_create_record` answers for a create
+    that lost the path), never a token that names no record."""
     path = _state(root, _PROVISION_REQUESTED)
     identity = _identity_text()
     token = os.urandom(8).hex()
@@ -1187,19 +1377,27 @@ def _mint_request_if_absent(root: Path, *, wait: float = _STATE_LOCK_WAIT) -> Op
         except OSError:  # no exclusive create here either: decline rather than replace a standing record
             logger.debug("default plugins: could not exclusively create the provisioning request", exc_info=True)
             return None
+        stood = False
         try:
             payload = abstract.encode("utf-8")
-            written = 0
-            while written < len(payload):
-                written += os.write(fd, payload[written:])
-        except OSError:
-            logger.debug("default plugins: could not write the provisioning request", exc_info=True)
-            _release_claim(claim)  # the write has ended: release before the withdrawal waits for the lock
-            claim = None
-            _withdraw_created_request(root, path, fd, wait=wait)  # our inode only, never another pass's record
-            return None
+            try:
+                written = 0
+                while written < len(payload):
+                    written += os.write(fd, payload[written:])
+            except OSError:
+                logger.debug("default plugins: could not write the provisioning request", exc_info=True)
+                _release_claim(claim)  # the write has ended: release before the withdrawal waits for the lock
+                claim = None
+                _withdraw_created_request(root, path, fd, wait=wait)  # our inode only, never another pass's record
+                return None
+            # The record this create wrote must be the one that stands: a mint that replaced the path
+            # (a lock holder's atomic replace) or a withdrawal took the inode away meanwhile, and the
+            # token it would report names no record at the path (:func:`_create_record`'s own check).
+            stood = _names_inode(path, fd) or _same_record_scoped(path, abstract)
         finally:
             os.close(fd)
+        if not stood:
+            return None  # a record that replaced the path meanwhile wins: this token never stands
         _bump_generation(path)
         return token
     finally:
@@ -1208,10 +1406,17 @@ def _mint_request_if_absent(root: Path, *, wait: float = _STATE_LOCK_WAIT) -> Op
 
 
 def _unlink_request(root: Path) -> bool:
-    """Remove this installation's provisioning-request record; True when none remains. Never raises: a
-    record that cannot be unlinked is either superseded by the token a settlement records name or
-    leaves that settlement undecided (:data:`_REQUEST_UNDECIDED`), which the caller decides."""
+    """Remove this installation's provisioning-request record; True when none remains. A record a
+    publisher is writing right now (:func:`_publication_live`: an unfinished exclusive create whose
+    claim is held) stands: its inode is being written, and a removal that compared no inode would
+    unlink the request that publisher is publishing -- so it is left standing and False is answered.
+    Never raises: a record that cannot be unlinked is either superseded by the token a settlement
+    records name or leaves that settlement undecided (:data:`_REQUEST_UNDECIDED`), which the caller
+    decides."""
     path = _state(root, _PROVISION_REQUESTED)
+    if _publication_live(path):
+        logger.debug("default plugins: the provisioning request is being published; leaving it standing")
+        return False
     try:
         path.unlink(missing_ok=True)
     except OSError:
@@ -1248,17 +1453,31 @@ def _retire_request(root: Path, request: str) -> bool:
 
 
 def _request_is_current(root: Path, request: str) -> bool:
-    """Whether the provisioning-request record is still this pass's to answer: it is a complete record
+    """Whether the provisioning-request record confirms this pass's ownership: it is a complete record
     naming *request*'s token (a retirement whose unlink failed leaves it standing for the settlement
-    that names it) or is already gone. Ownership confirmation, reported apart from whether the
-    physical unlink succeeded; an incomplete record is a publication in progress, which confirms no
-    pass's ownership."""
+    that names it) or is already gone while no settlement record positively names another token (a
+    record naming another generation's request -- a repair that consumed that request -- says the
+    record that is gone was not this pass's to answer). Reported apart from whether the physical
+    unlink succeeded; an incomplete record is a publication in progress, which confirms no pass's
+    ownership, and a settlement record whose contents cannot be read leaves the absence unanswered."""
     try:
         current = _request_state(root)
     except OSError:
         logger.debug("default plugins: could not verify the provisioning request", exc_info=True)
         return False
     if current.state == "absent":
+        try:
+            records = _read_settlements(root)
+        except OSError:
+            return False
+        for name in _SETTLEMENTS:
+            contents = records[name]
+            if _record_unreadable(contents) or _record_live(contents):
+                return False  # cannot tell what the records name: absence confirms nothing
+            _identity, extras = _split_record(contents if isinstance(contents, str) else None)
+            consumed = _consumed_of(extras)
+            if consumed is not None and consumed != request:
+                return False  # a record names another generation's request: this pass is not the one in force
         return True
     if not current.complete:
         return False
@@ -1314,6 +1533,8 @@ def _request_outstanding(root: Path, records: Optional[dict] = None) -> bool:
             return False
         if not request.complete:
             return True  # still being published: nothing names its token yet
+        if request.refused:
+            return False  # a refused speculative mint: never an outstanding obligation
         return not _request_superseded(root, request.token or "", records)
     except OSError:  # unreadable: whether it stands is whether the record is there
         try:
@@ -1340,12 +1561,12 @@ def _read_request(root: Path) -> _ProvisionRequest | OSError:
 
 def _request_generation(state: _ProvisionRequest | OSError) -> tuple:
     """What one read of the provisioning-request record says about its generation: its state with the
-    identity, token and completeness it names, or that its bytes could not be read. Two reads of the
-    same request record give the same generation; a mint (an atomic replace with a fresh token) or a
-    retirement gives another."""
+    identity, token, completeness and refused mark it names, or that its bytes could not be read. Two
+    reads of the same request record give the same generation; a mint (an atomic replace with a fresh
+    token), a retirement or a refused mark (:data:`_REQUEST_REFUSED`) gives another."""
     if isinstance(state, OSError):
         return ("unreadable",)
-    return (state.state, state.identity or "", state.token or "", state.complete)
+    return (state.state, state.identity or "", state.token or "", state.complete, state.refused)
 
 
 def _snapshot_request(root: Path, request: _ProvisionRequest | OSError,
@@ -1414,7 +1635,7 @@ def _provisioning_requested(root: Path, identity: Optional[str], records: Option
         return False
     token = request.token or ""
     if request.complete:
-        if _request_superseded(root, token, records):
+        if _request_superseded(root, token, records) or request.refused:
             return False
         requested = "" if token == "" else (request.identity or "")
     else:
@@ -1436,7 +1657,8 @@ def _provisioning_requested(root: Path, identity: Optional[str], records: Option
                         # An abandoned unfinished record reads as the empty record it left: what is
                         # rebuilt is that record (the identity alone), not a complete record naming
                         # the partial token its publisher stopped in (N19.9).
-                        _write_atomic(path, _request_text(identity, token if again.complete else ""))
+                        _write_atomic(path, _request_text(identity, token if again.complete else "",
+                                                         refused=again.refused and again.complete))
                         _bump_generation(path)
                         requested = identity
         except _RECORD_UNREADABLE:  # unreadable or unwritable: keeps matching any revision
@@ -1499,65 +1721,60 @@ def _unlink_settlement_superseded_by(root: Path, name: str, token: str, *,
     _bump_generation(path)
 
 
-def _withdraw_minted_request(path: Path, identity: tuple) -> bool:
-    """Withdraw the provisioning request a conditional spawn commit just minted, when the commit's
-    authority check failed after the mint: unlink it only while *path* still names the inode *identity*
-    the mint created (the caller holds the machine lock, so no other replace or removal can have run;
-    a lockless create only fills an absent path), and mark the withdrawal as a transition
-    (:func:`_bump_generation`). False when the record could not be withdrawn -- the minted request then
-    stands as the pass's obligation. Never raises."""
-    try:
-        current = os.stat(path)
-    except OSError:
-        return True  # nothing stands there: nothing to withdraw
-    if (current.st_dev, current.st_ino) != identity:
-        return False  # a record that is not this mint's stands at the path: leave it
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        logger.debug("default plugins: could not withdraw the spawn's minted provisioning request",
-                     exc_info=True)
-        return False
-    _bump_generation(path)
-    return True
-
-
-def _commit_conditional_spawn(root: Path, *, stood: dict, observed: dict) -> bool:
+def _commit_conditional_spawn(root: Path, *, stood: dict, observed: dict,
+                              expected_request: object = _NO_REQUEST) -> bool:
     """The conditional publication of a boot decision's spawn (:func:`_mint_request_and_unlink_settlement`),
-    run in the machine lock against what it read there:
+    run in the machine lock against what it read there. Refusal is non-destructive: the request record
+    the mint replaced is kept beside it and restored, and a mint that replaced nothing is marked
+    refused and withdrawn (:func:`_refuse_minted_request`).
 
     1. mint the provisioning request (the atomic replace that publishes the obligation); the mint
-       marks its own transition with a generation token equal to the request's token
-       (:func:`_mint_request`);
-    2. verify the mint changed nothing it should not have: the generation is still the mint's own
-       mark (no other transition announced after it), and the settlement pair still reads the marks
-       it read before it (:func:`_record_mark`) -- a record that landed, was replaced, removed or
-       became a live prefix between the pair read and the check (a non-holder publisher's create is
-       not excluded by the machine lock) leaves a different mark;
-    3. when either moved, withdraw the minted request (only while the path still names its inode) and
-       return False for the decision to be taken again: nothing stays minted and no settlement record
-       is removed, so a repair settlement that completed before this mint keeps its deferral (a mint
-       that could not be withdrawn stands as the fresh obligation; the decision is taken again and,
-       the request standing unanswered, reaches the installer).
+       keeps the record it replaces (:func:`_preserve_request`) and marks its own transition with a
+       generation token equal to the request's token (:func:`_mint_request`);
+    2. verify the mint changed nothing it should not have:
+       * the generation is still the mint's own mark (no other transition announced after it);
+       * the settlement pair still reads the marks it read before it (:func:`_record_mark`) -- a
+         record that landed, was replaced, removed or became a live prefix between the pair read and
+         the check (a non-holder publisher's create is not excluded by the machine lock) leaves a
+         different mark;
+       * the request record the mint replaced is the one the decision judged (*expected_request*, the
+         snapshot's request generation): a request another pass created between the decision and the
+         mint is not silently overwritten -- it is the obligation, and it is restored below;
+    3. when anything moved, withdraw the mint: the record it replaced is restored, and a mint that
+       replaced nothing is marked refused (:data:`_REQUEST_REFUSED`) and removed -- so a refused token
+       that could not be removed is no outstanding obligation over the settlement that refused it, and
+       return False for the decision to be taken again. Nothing stays an answering mint and no
+       settlement record is removed, so a repair settlement that completed before this mint keeps its
+       deferral;
+    4. a mint that cannot be written at all (a request-write ``OSError``) refuses the commit as well:
+       the mint's authority was never verified, so the decision is taken again -- nothing was minted,
+       and the obligation the mint would have replaced is untouched.
 
-    True when the mint stands: the superseded settlement records the caller observed before the mint
-    are then unlinked (:func:`_unlink_settlement_superseded_by`). A request that cannot be written at
-    all still returns True -- the caller's start is never blocked by an unwritable request."""
+    True when the mint stands: the kept copy of the replaced record is let go
+    (:func:`_drop_prior`) and the superseded settlement records the caller observed before the mint
+    are unlinked (:func:`_unlink_settlement_superseded_by`)."""
     path = _state(root, _PROVISION_REQUESTED)
     try:
-        token = _mint_request(root)
-        minted = os.stat(path)
+        token: Optional[str] = _mint_request(root)
     except OSError:
         logger.debug("default plugins: could not record the provisioning request", exc_info=True)
-        return True
-    moved = _generation(root) != token
-    now = _read_settlements(root)
-    for name in _SETTLEMENTS:
-        if _record_mark(now[name]) != _record_mark(observed[name]):
-            moved = True
-    if moved:
-        _withdraw_minted_request(path, (minted.st_dev, minted.st_ino))
+        _refuse_minted_request(root, path, None, _prior_standing(path))
         return False
+    prior = _prior_standing(path)
+    moved = _generation(root) != token
+    if not moved and expected_request is not _NO_REQUEST \
+            and _request_generation(prior if prior is not None else _ProvisionRequest("absent")) \
+            != expected_request:
+        moved = True  # the mint replaced a request the decision never judged: another pass's obligation
+    if not moved:
+        now = _read_settlements(root)
+        for name in _SETTLEMENTS:
+            if _record_mark(now[name]) != _record_mark(observed[name]):
+                moved = True
+    if moved:
+        _refuse_minted_request(root, path, token, prior)
+        return False
+    _drop_prior(path)
     for name in _SETTLEMENTS:
         _unlink_settlement_superseded_by(root, name, token, stood=stood[name])
     return True
@@ -1586,41 +1803,52 @@ def _mint_request_and_unlink_settlement(root: Path, *, at_generation: object = _
     :func:`_request_generation`). A decision's commit is a *conditional publication*: it runs in the
     machine lock and commits only under the state it read there:
 
-    * the machine lock is required. Another installer holding it past :data:`_STATE_LOCK_WAIT` -- or
-      an unusable lock file -- refuses the commit (False): a lock-busy fallback cannot establish the
-      authority, so it is kept for the unconditional callers only (a profile create, a direct start);
-    * the decision's generation must be known (:data:`_GENERATION_UNKNOWN` refuses) and still the
-      state's: a transition announced a move since the decision -- a request minted, retired or
-      withdrawn as well as a record published, in flight before its record stands
-      (:func:`_bump_generation`) -- so nothing is minted;
+    * the machine lock must be a real one (:func:`_settle_lock`). Another installer holding it past
+      :data:`_STATE_LOCK_WAIT`, an unusable lock file, or a lock helper that can take no kernel lock
+      (no ``fcntl`` and no ``msvcrt``: its depth-only guard excludes no other process) refuses the
+      commit (False): a lock that excludes nothing cannot establish the authority, so the lock-busy
+      and no-kernel-lock fallbacks are kept for the unconditional callers only (a profile create, a
+      direct start);
+    * the decision's generation must still be the state's: a transition announced a move since the
+      decision -- a request minted, retired or withdrawn as well as a record published, in flight
+      before its record stands (:func:`_bump_generation`) -- so nothing is minted. A decision taken
+      over an unknown generation (:data:`_GENERATION_UNKNOWN`: a lost generation mark) commits on the
+      pair and the request record instead, and its own successful mark clears the loss; a known
+      decision generation compared with an unknown state generation refuses;
     * *expected_records*, when given, must still be the settlement pair: the pair is read once here
       and compared by :func:`_record_mark`; a record that landed, was replaced, was removed, or is
       now a live prefix since the decision (a marker-only repair settlement published after the
       decision's last collect included) leaves a different mark and nothing is minted;
     * the request record must still be the generation the decision judged its records against
-      (:class:`_Snapshot`'s ``request_generation``): a request minted, retired or withdrawn in the gap
-      refuses the commit even when the pair reads the same text;
-    * after the mint the commit reads the generation and the pair once more
-      (:func:`_commit_conditional_spawn`): a transition that raced the mint -- notably a non-holder
-      repair that created its records while the lock was held -- withdraws the freshly minted request
-      and refuses (False), so the repair's deferral is not superseded by a token the repair never saw.
-      The publication boundary is therefore the mint plus this verification, not a final read: a
-      record that landed before the mint leaves a mark or a generation the verification sees, and one
-      that lands after it is ordered after the fresh obligation the mint published.
+      (:class:`_Snapshot`'s ``request_generation``): a request minted, retired, withdrawn or marked
+      refused in the gap refuses the commit even when the pair reads the same text;
+    * after the mint the commit reads the generation, the pair and the record the mint replaced once
+      more (:func:`_commit_conditional_spawn`): a transition that raced the mint -- notably a
+      non-holder repair that created its records while the lock was held -- refuses the commit
+      (False) *without destroying the obligation the mint replaced*: the record the mint kept beside
+      it is restored, or a mint that replaced nothing is marked refused and withdrawn. So the
+      repair's deferral is not superseded by a token the repair never saw, and an obligation that
+      stood before the mint still stands. The publication boundary is therefore the mint plus this
+      verification, not a final read: a record that landed before the mint leaves a mark or a
+      generation the verification sees, and one that lands after it is ordered after the fresh
+      obligation the mint published.
 
     Without *at_generation* the call is unconditional: under the lock it observes, mints and unlinks;
     with the lock held elsewhere it mints only over an absent record (:func:`_mint_request_if_absent`)
     and leaves the settlement records standing (the outstanding request supersedes them in the boot
     decision, which spawns, and the next start's section removes them); a mint that could not be
     recorded removes nothing. False is returned only for a refused conditional commit (nothing minted
-    and nothing removed; the decision is taken again); True otherwise."""
+    and nothing removed -- or the request record the mint replaced restored, or the refused mint
+    marked :data:`_REQUEST_REFUSED` where it could not be withdrawn -- and the decision is taken
+    again); True otherwise."""
     conditional = at_generation is not _NO_GENERATION
     with _settle_lock(_STATE_LOCK_WAIT) as locked:
         token: Optional[str] = None
         stood: dict[str, Optional[tuple]] = {}
         if conditional:
-            if not locked or at_generation is _GENERATION_UNKNOWN:
-                return False  # the lock or a usable generation is needed to establish the authority
+            if not locked:
+                return False  # the machine lock is needed to establish the authority
+            expected_request: object = getattr(expected_records, "request_generation", _NO_REQUEST)
             try:
                 for name in _SETTLEMENTS:
                     stood[name] = _standing_record(_state(root, name))
@@ -1629,28 +1857,39 @@ def _mint_request_and_unlink_settlement(root: Path, *, at_generation: object = _
                     for name in _SETTLEMENTS:
                         if _record_mark(observed[name]) != _record_mark(expected_records[name]):
                             return False  # a settlement record moved since the decision: taken again
-                expected_request = getattr(expected_records, "request_generation", _NO_REQUEST)
                 if expected_request is not _NO_REQUEST:
                     current_request = _request_generation(_read_request(root))
                     if current_request != expected_request:
                         return False  # the request record moved since the decision: taken again
                 generation = _generation(root)
-                if generation is _GENERATION_UNKNOWN or generation != at_generation:
+                if generation is _GENERATION_UNKNOWN:
+                    if at_generation is not _GENERATION_UNKNOWN:
+                        return False  # a known decision generation cannot be compared: taken again
+                    # A decision taken over an unknown generation (a lost generation mark: a failed
+                    # bump, an unreadable record) commits on the pair and the request record, which
+                    # are the authority here, and its own successful mark below clears the loss: a
+                    # transient generation loss never strands an installation with nothing to clear it
+                    # (a generation that cannot be written still refuses: the mark check below fails).
+                elif at_generation is not _GENERATION_UNKNOWN and generation != at_generation:
                     return False  # the state moved since the decision: taken again, nothing minted
             except OSError:  # the authority cannot be read: the decision is taken again
                 logger.debug("default plugins: could not establish the spawn commit's authority", exc_info=True)
                 return False
-            return _commit_conditional_spawn(root, stood=stood, observed=observed)
+            return _commit_conditional_spawn(root, stood=stood, observed=observed,
+                                             expected_request=expected_request)
         try:
             if locked:
                 for name in _SETTLEMENTS:
                     stood[name] = _standing_record(_state(root, name))
                 token = _mint_request(root)
+                _drop_prior(_state(root, _PROVISION_REQUESTED))  # the mint stands: its kept copy is done
             else:
                 logger.debug("default plugins: machine lock busy; recording the start's obligation only if none stands")
                 token = _mint_request_if_absent(root)
         except OSError:  # the child records it again; a request that cannot be written never blocks a start
             logger.debug("default plugins: could not record the provisioning request", exc_info=True)
+            if locked:
+                _drop_prior(_state(root, _PROVISION_REQUESTED))
         if not locked or token is None:
             return True  # the lock or the request is not held: a removal here would not be exclusive
         for name in _SETTLEMENTS:
@@ -1671,8 +1910,9 @@ def spawn_install(home: Optional[Path] = None, *, at_generation: object = _NO_GE
     :func:`_mint_request_and_unlink_settlement`) the commit is conditional: without the machine lock it
     refuses at once. True when a child was started, False when the failure backoff held it back, and
     None when *at_generation* or *expected_records* was given and the commit refused -- the state moved
-    since that decision, or could not be established under the lock: nothing was minted (or a mint was
-    withdrawn), nothing removed, and the decision is taken again.
+    since that decision, or could not be established under the lock: nothing was minted (a mint was
+    withdrawn, or the request record it replaced was restored), nothing removed, and the decision is
+    taken again.
 
     It records this installation's provisioning request first, as :func:`install_and_record` does --
     before the backoff check, so the identity read that request needs happens on every spawn, a
@@ -1809,74 +2049,97 @@ def _clear_backoff(root: Path) -> None:
         logger.debug("default plugins: could not clear the failure backoff", exc_info=True)
 
 
-def _newer_outcome_stands(root: Path, request: Optional[str], records: Optional[dict] = None, *,
-                          live_unknown: bool = True) -> bool:
-    """Whether a newer outcome of this installation stands over the pass that minted *request* -- or,
-    for None, over a pass that minted nothing. Established from positive evidence, never from the
-    absence of contrary evidence:
+#: :func:`_newer_outcome_state` verdicts: a *settled* newer outcome stands over the pass (it records
+#: nothing); only an *unfinished* publication stands over it (the pass records its own backoff and
+#: leaves the records standing); or this pass owns its outcome (it invalidates its settlement and
+#: records its backoff).
+_NEWER_SETTLED = "settled"
+_NEWER_UNFINISHED = "unfinished"
+_NEWER_NONE = ""
 
-    * a settlement record names *request*'s token as superseded (:func:`_request_superseded`): a
-      settlement newer than that request, which consumed and retired it, so the record's absence
-      leaves no trace of it (each settlement record is checked on its own, so an unreadable one never
-      hides the other);
-    * a settlement record of this installation leaves the precedence of a provisioning request over it
-      undecided (:func:`_undecided_standing`: its undecided flag still stands, its own contents cannot
-      be read, or a publisher is writing it right now -- the last only when *live_unknown*, the
-      default): the newer settlement is obstructed, so this older pass must leave it standing -- asked
-      with :func:`_current_identity`, which is None when the installation's identity cannot be read, so
-      an unknown identity matches every record of this installation instead of ruling a standing flag
-      out as another revision's. *live_unknown* False asks for the *settled* evidence only: a record a
-      publisher is still writing is not yet evidence of a newer outcome that supersedes the pass's own
-      failure backoff (:func:`_end_failed_pass`);
-    * a pass that minted nothing owns nothing: any request record (a readable one, one that cannot be
-      read, or one whose state cannot be read) or any settlement record is another generation's
-      outcome;
-    * the request record is readable and names another token: a newer pass minted its own request;
-    * the request record is gone or cannot be read and a settlement record stands: a request this
-      pass minted is retired only by a settlement that named it, or by a repair settlement that could
-      not read it and removed it -- either way a settlement newer than this pass left records.
 
-    *records* is one decision's snapshot (:func:`_read_settlements`), so a settlement record that
-    cannot be read answers the same for every question asked of it here. Only a readable request
-    record naming *request*'s own token, with no settlement naming it and no settlement record leaving
-    a request's precedence undecided, says this pass still owns its publication; then its outcome is
-    the current one."""
+def _newer_outcome_state(root: Path, request: Optional[str], records: Optional[dict] = None, *,
+                         _recheck: bool = True) -> str:
+    """What a newer outcome of this installation puts over the pass that minted *request* -- or, for
+    None, over a pass that minted nothing: one coherent classification, read once
+    (:data:`_NEWER_SETTLED`, :data:`_NEWER_UNFINISHED` or :data:`_NEWER_NONE`), so every question a
+    failed pass asks about its own outcome is answered from the same evidence -- the request record's
+    state, the settlement pair and the undecided flags are read once and decide together.
+
+    :data:`_NEWER_SETTLED` -- a newer settled outcome stands, from positive evidence: a settlement
+    record names *request*'s token as superseded (:func:`_request_superseded`); a settlement record
+    leaves a request's precedence undecided or has contents that cannot be read
+    (:func:`_undecided_evidence` over a request generation asked for the *settled* evidence: a record
+    a publisher is writing right now is not settled evidence); the request record is readable and
+    names another token (a newer pass minted its own request), is an unfinished publication in
+    progress (its prefix names no token a settlement could have answered), or is absent (or cannot be
+    read) with a settlement record standing -- a request this pass minted is retired only by a
+    settlement that named it, or by a repair settlement that could not read it and removed it; and a
+    pass that minted nothing owns nothing, so any settlement record or request record is another
+    generation's outcome.
+
+    :data:`_NEWER_UNFINISHED` -- the only evidence over the pass is a settlement record a publisher is
+    writing right now (:class:`_LiveText`: its claim held, the flags it may still write not there
+    yet): the pass records its own failure backoff and leaves the records standing. It is confirmed
+    once against a fresh read of the pair: a publisher that finished while the pass looked and named
+    *request*'s token has settled the pass's own outcome after all (:data:`_NEWER_SETTLED`).
+
+    :data:`_NEWER_NONE` -- this pass owns its publication: it minted *request*, the request record
+    still names it, and no settlement record stands over it."""
     if records is None:
         records = _read_settlements(root)
     if request is None:
         try:
-            return _settlement_record_exists(root, records) or _request_state(root).state != "absent"
+            current = _request_state(root)
         except OSError:  # a standing request that cannot be read is another pass's obligation all the same
-            return True
+            return _NEWER_SETTLED
+        if _settlement_record_exists(root, records) or current.state != "absent":
+            return _NEWER_SETTLED
+        return _NEWER_NONE
     if _request_superseded(root, request, records):
-        return True
-    flag, unknown = _undecided_evidence(root, _current_identity(), records, live_unknown=live_unknown)
+        return _NEWER_SETTLED
+    flag, unknown = _undecided_evidence(root, _current_identity(), records, live_unknown=False)
     if flag or unknown:
-        return True
+        return _NEWER_SETTLED
+    if any(_record_live(records[name]) for name in _SETTLEMENTS):
+        if _recheck:
+            return _newer_outcome_state(root, request, _read_settlements(root), _recheck=False)
+        return _NEWER_UNFINISHED
     try:
         current = _request_state(root)
     except OSError:  # unreadable: leave a standing settlement alone
-        return _settlement_record_exists(root, records)
+        return _NEWER_SETTLED if _settlement_record_exists(root, records) else _NEWER_NONE
     if current.state == "absent":
-        return _settlement_record_exists(root, records)
-    return (current.token or "") != request
+        return _NEWER_SETTLED if _settlement_record_exists(root, records) else _NEWER_NONE
+    if not current.complete:
+        return _NEWER_SETTLED  # a publication in progress names no token yet: another pass's mint
+    return _NEWER_NONE if (current.token or "") == request else _NEWER_SETTLED
+
+
+def _newer_outcome_stands(root: Path, request: Optional[str], records: Optional[dict] = None, *,
+                          live_unknown: bool = True) -> str:
+    """The verdict of the one outcome classification :func:`_newer_outcome_state` -- :data:`_NEWER_SETTLED`
+    and :data:`_NEWER_UNFINISHED` say a newer outcome stands over the pass (True), :data:`_NEWER_NONE`
+    (empty, False) that this pass owns its publication. *live_unknown* False asks for a *settled* newer
+    outcome only (a record a publisher is still writing is not one)."""
+    state = _newer_outcome_state(root, request, records)
+    if state == _NEWER_UNFINISHED and not live_unknown:
+        return _NEWER_NONE
+    return state
 
 
 def _end_failed_pass(root: Path, request: Optional[str] = None, *, wait: float = _STATE_LOCK_WAIT,
                      stood: Optional[dict] = None) -> None:
     """The settlement a failed pass leaves: its previous settlement invalidated and the failure
-    backoff recorded, in one machine-lock section -- unless a newer outcome stands over this pass
-    (:func:`_newer_outcome_stands`, from positive evidence: a newer pass has minted its own request
-    since *request*, a settlement record names *request*'s token as the request it superseded, a
-    settlement record of this installation leaves a request's precedence undecided or cannot be read,
-    or a settlement record stands over a request that is gone -- the settlement is newer and has
-    already consumed and retired it, and the absence of the request record is not this pass's
-    ownership; a pass that minted nothing owns nothing, so any request record or settlement record
-    stands over it): then that newer state stands and this older pass changes nothing. A settlement
-    record that is only being *published* right now (:class:`_LiveText`: a publisher's claim held, the
-    record's flags not written yet) is not a newer outcome settled over the pass: its record is left
-    standing, while the pass's own failure still records its backoff -- a failure that a concurrent
-    unfinished publication would otherwise leave without a backoff for the next start.
+    backoff recorded, in one machine-lock section -- decided by ONE classification of the outcome the
+    pass leaves over it (:func:`_newer_outcome_state`: the request record, the settlement pair and the
+    undecided flags are read once and decide together, never by two predicates with different evidence
+    rules): a *settled* newer outcome stands and this older pass changes nothing -- not even its
+    backoff (a newer pass's failure counter is never grown by an older pass that cannot confirm it
+    still owns); an *unfinished* publication alone stands -- the pass records its own backoff and
+    leaves the settlement records standing (a failure that a concurrent unfinished publication would
+    otherwise leave without a backoff for the next start); this pass owns its outcome -- its previous
+    settlement is invalidated and its backoff recorded.
 
     The invalidation deletes only what its decision snapshot (:func:`_invalidate_settlement`) proves
     deletable: it leaves standing every settlement record that names a provisioning request (a
@@ -1893,9 +2156,14 @@ def _end_failed_pass(root: Path, request: Optional[str] = None, *, wait: float =
     try:
         with _settle_lock(wait) as locked:
             records = _read_settlements(root)
-            if _newer_outcome_stands(root, request, records):
-                if _newer_outcome_stands(root, request, records, live_unknown=False):
-                    return  # a settled newer outcome stands: nothing of this pass's is left to record
+            outcome = _newer_outcome_stands(root, request, records)
+            if outcome == _NEWER_UNFINISHED:
+                # An unfinished publication stands over the pass only while it is still unfinished:
+                # a publisher that completed meanwhile and named this pass's request settled it.
+                outcome = _newer_outcome_state(root, request, _read_settlements(root), _recheck=False)
+            if outcome == _NEWER_SETTLED:
+                return  # a settled newer outcome stands: nothing of this pass's is left to record
+            if outcome == _NEWER_UNFINISHED:
                 _record_failure(root)  # only an unfinished publication stands over the pass: backoff
                 return
             if locked:
@@ -2189,15 +2457,22 @@ def _settlement_decline(root: Path, request: str, records: dict) -> Optional[str
     publication would replace included: contents unknown, left standing). The request record still
     naming *request*'s token (complete: an unfinished one names no token yet) means no record naming
     another token is newer than this pass, so a durable record does not stand over an in-force
-    request: the pass's own settlement is the newer one. An incomplete record whose publisher is gone
-    is abandoned and reads as the empty record, which decides nothing here; a marker whose own
-    contents cannot be read stands beside the stamp, leaving the stamp's answer to it."""
+    request: the pass's own settlement is the newer one. Ownership must be *established* for durable
+    evidence to stand over the pass: a request record whose bytes cannot be read leaves it unknown, so
+    the pass answers :data:`_DECLINED_UNSETTLED` (it publishes nothing, retires nothing and clears no
+    backoff), and an undecided flag counts only on a settlement record that could be this revision's
+    (:func:`_record_revision_matches`). An incomplete record whose publisher is gone is abandoned and
+    reads as the empty record, which decides nothing here; a marker whose own contents cannot be read
+    stands beside the stamp, leaving the stamp's answer to it."""
     try:
         current: Optional[_ProvisionRequest] = _request_state(root)
-    except OSError:  # cannot confirm this pass's request is the one in force: confirm nothing
-        current = None
-    in_force = current is not None and current.state == "readable" and current.complete \
+    except OSError:  # ownership cannot be established: confirm nothing, publish nothing, keep the request
+        logger.debug("default plugins: could not read the provisioning request to decide a decline",
+                     exc_info=True)
+        return _DECLINED_UNSETTLED
+    in_force = current.state == "readable" and current.complete \
         and (current.token or "") == request
+    identity = _current_identity()
     uncertain = False
     for name in _SETTLEMENTS:
         contents = records[name]
@@ -2214,14 +2489,15 @@ def _settlement_decline(root: Path, request: str, records: dict) -> Optional[str
         if live:
             uncertain = True  # a settlement is being published in that record right now: it may still be newer
             continue
-        _identity_text, extras = _split_record(text)
+        record_identity, extras = _split_record(text)
         consumed = _consumed_of(extras)
         if consumed is not None and consumed != request and not in_force:
             return _DECLINED_EVIDENCE  # a newer generation's settlement names the request it superseded
         if _REPAIR_OWED in extras and not in_force:
             return _DECLINED_EVIDENCE  # a newer repair settlement could carry its deferral only in the stamp
         flag = _undecided_of(extras)
-        if flag is not None and _undecided_holds(root, flag):
+        if flag is not None and _record_revision_matches(record_identity, identity) \
+                and _undecided_holds(root, flag):
             return _DECLINED_EVIDENCE  # a settlement's precedence over a provisioning request is still undecided
     return _DECLINED_UNSETTLED if uncertain else None
 
@@ -2603,14 +2879,26 @@ def _settle_revision_locked(root: Path, identity: str, *, locked: bool) -> str:
     elif request.state == "readable":
         pass  # a publication in progress: it stands unread, and names nothing
     elif request.state == "unreadable":
-        # Naming it is impossible; removing it establishes the precedence -- but only a record no
-        # publisher is writing right now (:func:`_publication_live`): one being published may still
-        # complete and name a token this settlement would lose. Left standing, its precedence over
-        # these records is undecided and the repair obligation is not discharged -- bounded to the
+        # Naming it is impossible; a re-read under the lock may still establish what stands -- the
+        # first read's OSError says nothing about which record (if any) is there -- and it is removed
+        # only while no publisher holds its claim (:func:`_publication_live`; an unlink that compared
+        # no inode would unlink a request a pass is creating right now). Left standing, its precedence
+        # over these records is undecided and the repair obligation is not discharged -- bounded to the
         # record observed here (its inode, modification time and size), so a newer request, or its
         # removal, resolves the flag.
         path = _state(root, _PROVISION_REQUESTED)
-        if not (locked and not _publication_live(path) and _unlink_request(root)):
+        again = request
+        if locked and not _publication_live(path):
+            try:
+                again = _request_state(root)
+            except OSError:
+                again = _ProvisionRequest("unreadable")
+        if again.state == "readable" and again.complete:
+            superseded = again.token or ""  # readable after all: named like any complete request
+        elif locked and again.state != "readable" and not _publication_live(path) \
+                and _unlink_request(root):
+            pass  # gone (or removed): no token to name, and no precedence left undecided
+        else:
             undecided = _request_fingerprint(path) or ""
     if abandoned and locked:
         _unlink_request(root)
@@ -2980,10 +3268,15 @@ def step_install_default_plugins() -> dict:
             # Owed, twice over: the spawn is committed under the machine lock at this decision's
             # authority -- the generation it was taken at and the settlement pair it read
             # (:func:`_mint_request_and_unlink_settlement`). A settlement, request or removal that
-            # moved since -- or is in flight -- makes the commit refuse (None): nothing is minted,
-            # nothing removed, and the decision is taken again. The commit is a conditional
-            # publication verified after its mint; no finite sequence of collects is relied on for it
-            # (B19.2), and the loop allows it at most one attempt (B20.1/B20.2).
+            # moved since -- or is in flight -- makes the commit refuse (None): the obligation the
+            # mint replaced stands again (the mint keeps it: :func:`_preserve_request`), a mint that
+            # replaced nothing is marked refused (:data:`_REQUEST_REFUSED`) where it cannot be
+            # withdrawn, no settlement record is removed, and the decision is taken again. The
+            # commit is a conditional publication verified after its mint; no finite sequence of
+            # collects is relied on for it (B19.2), and the loop allows it at most one attempt
+            # (B20.1/B20.2). A decision taken over an unknown generation (a lost generation mark)
+            # is committed the same way: the pair and the request record are its authority there and
+            # the commit's own mark clears the loss (:func:`_commit_conditional_spawn`).
             spawned = spawn_install(at_generation=at_generation, expected_records=records)
             if spawned is not None:
                 return {"ok": True, "spawned": spawned, "owed": True}

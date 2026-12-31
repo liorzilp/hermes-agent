@@ -644,14 +644,22 @@ def _clear_stamped_lock_holder_pid(lock_file: Any) -> None:
         pass
 
 
+def _file_lock_kernel_backend() -> bool:
+    """Whether :func:`_file_lock` can take a real kernel lock here: ``fcntl`` (POSIX) or ``msvcrt``
+    (Windows) is importable. Without either it falls back to a depth-only guard that excludes no
+    other process, so a caller that needs the lock to exclude another process must ask this first."""
+    return fcntl is not None or msvcrt is not None
+
+
 @contextmanager
 def _file_lock(
     lock_path: Path, holder: threading.local, timeout_seconds: float, timeout_message: str):
     """Cross-process advisory flock helper, reentrant per-thread via ``holder.depth``.
 
-    Falls back to a depth-only guard when neither ``fcntl`` nor ``msvcrt`` is available. Callers
-    supply their own ``threading.local`` so independent locks (profile store vs global root vs the
-    shared Nous store) track reentrancy separately."""
+    Falls back to a depth-only guard when neither ``fcntl`` nor ``msvcrt`` is available
+    (:func:`_file_lock_kernel_backend` says which). Callers supply their own ``threading.local`` so
+    independent locks (profile store vs global root vs the shared Nous store) track reentrancy
+    separately."""
     if getattr(holder, "depth", 0) > 0:
         holder.depth += 1
         try:
