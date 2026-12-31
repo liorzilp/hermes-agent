@@ -1681,7 +1681,6 @@ export function ambientOwnerConnectionId(): string | undefined {
  *  underneath it. (It used to omit the key for 'local', which made the pin
  *  unable to beat the ambient tag; helpers then had to bypass this wrapper.) */
 export function hermesApi<T>(request: HermesApiRequest): Promise<T> {
-export function hermesApi<T>(request: HermesApiRequest): Promise<T> {
   // I9: one id per HTTP request.  The Electron main proxy must send it as the
   // `X-Hermes-Request-Id` header and print it in its "Timed out connecting to Hermes
   // backend after Nms" line, so that line joins the gateway's `stall-dx http id=...` line.
