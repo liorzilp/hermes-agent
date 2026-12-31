@@ -7777,10 +7777,14 @@ def test_a_short_written_stamp_whose_write_fails_leaves_the_repair_unrecorded(tm
     payload = default_plugins._settled_text("rev-4", owed=False, consumed=token)
     ready, resume = threading.Event(), threading.Event()
     result: list = []
+    errors: list = []
     writer: list = []
 
     def short_write_then_enospc():
-        result.append(default_plugins._write_settled(root, token, locked=False))
+        try:
+            result.append(default_plugins._write_settled(root, token, locked=False))
+        except BaseException as exc:  # health: allow BLE001 -- a worker's exception is asserted below
+            errors.append(exc)
 
     def paused_write(fd, data):
         if writer and threading.current_thread() is writer[0] and default_plugins._names_inode(stamp, fd):
@@ -7804,6 +7808,7 @@ def test_a_short_written_stamp_whose_write_fails_leaves_the_repair_unrecorded(tm
     resume.set()
     writer[0].join(20)
     assert not writer[0].is_alive(), "the stamp writer never finished"
+    assert not errors, f"the stamp writer raised: {errors!r}"
     monkeypatch.setattr(os, "write", real_write)
     assert result == [False], "a settlement whose remaining write failed was reported as published"
     assert not stamp.exists(), "the failed writer's withdrawal left its torn stamp standing"
