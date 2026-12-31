@@ -3598,10 +3598,12 @@ def test_a_minted_nothing_clean_pass_keeps_the_backoff_of_an_outstanding_request
 
 
 def test_a_plain_stamps_write_error_cleanup_leaves_a_repair_settlement_standing(tmp_path, monkeypatch):
-    """No hard links and the exclusive create's write fails after a real repair settlement replaced the
-    empty inode that create had just made: the write-error cleanup withdraws only the inode its own
-    descriptor holds, so the repair's stamp (another inode at the path) stands, the repair's plain
-    settlement governs the boot, and the plain publication reports that it published nothing."""
+    """No hard links and the exclusive create's write fails after a real repair settlement began in the
+    empty inode that create had just made: the repair spares the in-flight stamp (its publisher's claim
+    is held, B20.5) and settles what it can -- its marker, :data:`SETTLE_PARTIAL` -- and the
+    write-error cleanup withdraws only the inode its own descriptor holds: the path is left empty of a
+    stamp, the repair's marker governs the boot, and the plain publication reports that it published
+    nothing."""
     import errno
     import os
 
@@ -3641,23 +3643,24 @@ def test_a_plain_stamps_write_error_cleanup_leaves_a_repair_settlement_standing(
     monkeypatch.setattr(os, "link", link_fails)
     monkeypatch.setattr(os, "open", open_hook)
     monkeypatch.setattr(os, "write", write_hook)
-    published = default_plugins._publish_plain_stamp(root, "rev-2")
+    published = default_plugins._publish_plain_stamp(root, "rev-2\n\n")
     monkeypatch.setattr(os, "link", real_link)
     monkeypatch.setattr(os, "open", real_open)
     monkeypatch.setattr(os, "write", real_write)
 
-    assert created.get("outcome") == default_plugins.SETTLE_RECORDED, \
+    assert created.get("outcome") == default_plugins.SETTLE_PARTIAL, \
         "the repair settlement did not land in the exclusive create's window"
     assert published is False
-    assert stamp.exists() and _settlement_record(stamp) == "rev-2", \
-        "the plain stamp's write-error cleanup deleted the repair settlement's stamp"
-    assert _consumed_request(stamp) == ""
+    assert not stamp.exists(), \
+        "the plain stamp's write-error cleanup did not withdraw its own torn inode"
+    assert _consumed_request(marker) == ""
     assert marker.exists() and _settlement_record(marker) == "rev-2"
-    assert default_plugins.provisioning_owed("rev-2") is False
+    assert default_plugins.provisioning_owed("rev-2") is True, \
+        "a marker-only repair settlement reads settled although its stamp never stood"
     fresh = tmp_path / "fresh-a"
     fresh.mkdir()
-    assert boot() == {"install_default_plugins": {"ok": True}}, \
-        "the boot spawned over the repair settlement the plain publication was to replace"
+    assert boot() == {"install_default_plugins": {"ok": True, "owed": True}}, \
+        "the boot spawned over the repair settlement the plain publication began in"
     assert children == [] and installs == []
 
 
@@ -4749,11 +4752,13 @@ def test_provisioning_owed_reads_an_unknown_identity_as_owed_with_no_settlement_
     assert len(children) == 1 and installs == []
 
 
-def test_a_plain_stamps_exclusive_create_that_loses_its_path_to_a_repair_reports_it_published_nothing(
+def test_a_plain_stamps_exclusive_create_keeps_its_pending_inode_over_a_repair_settlement(
         tmp_path, monkeypatch):
-    """A plain stamp created exclusively (no hard links) whose write completes after a real repair
-    settlement replaced the empty inode it was writing has published nothing: the path no longer names
-    the descriptor's inode, so the publication reports False and the repair's stamp stands."""
+    """A plain stamp created exclusively (no hard links) whose write is in flight when a real repair
+    settlement runs: the repair spares the in-flight stamp (its publisher's claim is held, B20.5) and
+    publishes its marker alone (:data:`SETTLE_PARTIAL`); the plain write then completes into the inode
+    the path still names, so the plain publication reports that it published, its stamp stands, and the
+    boot settles over it."""
     import errno
     import os
 
@@ -4793,14 +4798,14 @@ def test_a_plain_stamps_exclusive_create_that_loses_its_path_to_a_repair_reports
     monkeypatch.setattr(os, "link", link_fails)
     monkeypatch.setattr(os, "open", open_hook)
     monkeypatch.setattr(os, "write", write_hook)
-    published = default_plugins._publish_plain_stamp(root, "rev-2")
+    published = default_plugins._publish_plain_stamp(root, "rev-2\n\n")
     monkeypatch.setattr(os, "link", real_link)
     monkeypatch.setattr(os, "open", real_open)
     monkeypatch.setattr(os, "write", real_write)
 
-    assert landed.get("repair") == default_plugins.SETTLE_RECORDED
-    assert published is False, \
-        "the plain publication reported a stamp it published after the repair replaced its inode"
+    assert landed.get("repair") == default_plugins.SETTLE_PARTIAL
+    assert published is True, \
+        "the plain publication reported no stamp although the repair spared its in-flight inode"
     assert _settlement_record(stamp) == "rev-2" and _consumed_request(stamp) == ""
     assert marker.exists() and _settlement_record(marker) == "rev-2"
     assert default_plugins.provisioning_owed("rev-2") is False
@@ -5795,9 +5800,10 @@ def test_a_foreground_pass_spares_an_exclusively_created_marker_it_is_still_writ
     children.clear()
     assert boot() == {"install_default_plugins": {"ok": True, "owed": True}}
     assert children == [] and installs == [], "an installer was spawned"
-    # The failed pass ended while the repair's marker was still in flight: its contents unknown, a newer
-    # settlement stood over the pass (no backoff recorded), and the boot defers on the completed marker.
-    assert not counter.exists(), "a backoff was recorded over a settlement publication in flight"
+    # The failed pass ended while the repair's marker was still in flight: its record stood spare and
+    # the pass recorded its own backoff anyway (B20.7) -- an unfinished publication is not a settled
+    # newer outcome that supersedes the failure -- and the boot defers on the completed marker.
+    assert counter.exists(), "the failed pass did not record its backoff while a publication was in flight"
     assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
     assert children == [] and installs == [], "an installer was spawned"
 
@@ -6863,7 +6869,7 @@ def test_an_older_clean_publication_spares_a_stamp_a_repair_completed_under_it(t
     assert a and b and a != b
     ready, resume = threading.Event(), threading.Event()
     real_link, real_write, real_create = os.link, os.write, default_plugins._create_record
-    real_publishable = default_plugins._settlement_publishable
+    real_decline = default_plugins._settlement_decline
     results: list = []
     worker: list = []
 
@@ -6892,7 +6898,7 @@ def test_an_older_clean_publication_spares_a_stamp_a_repair_completed_under_it(t
             resume.set()
             worker[0].join(20)
             assert not worker[0].is_alive(), "the repair never finished its write"
-        return real_publishable(r, token, records)
+        return real_decline(r, token, records)
 
     monkeypatch.setattr(os, "link", no_link)
     monkeypatch.setattr(os, "write", paused_write)
@@ -6901,10 +6907,10 @@ def test_an_older_clean_publication_spares_a_stamp_a_repair_completed_under_it(t
         worker.append(threading.Thread(target=repair))
         worker[0].start()
         assert ready.wait(20), "the repair never created its stamp through the exclusive create"
-    monkeypatch.setattr(default_plugins, "_settlement_publishable", completion_before_the_decision)
+    monkeypatch.setattr(default_plugins, "_settlement_decline", completion_before_the_decision)
     default_plugins._settle_clean(root, a, wait=5)
     worker[0].join(20)
-    monkeypatch.setattr(default_plugins, "_settlement_publishable", real_publishable)
+    monkeypatch.setattr(default_plugins, "_settlement_decline", real_decline)
     monkeypatch.setattr(default_plugins, "_create_record", real_create)
     monkeypatch.setattr(os, "link", real_link)
     monkeypatch.setattr(os, "write", real_write)
@@ -7243,9 +7249,9 @@ def test_an_abandoned_stamp_naming_the_request_answers_nothing_at_boot(tmp_path,
 
 
 def test_a_clean_publication_defers_to_settlement_while_its_request_record_is_unfinished(tmp_path, monkeypatch):
-    """B18.1: :func:`_settlement_publishable` -- a request record still being published names no
-    token yet, even when the prefix it holds happens to carry this pass's token: it is no proof that
-    no newer settlement stands, so a clean publication defers to a stamp naming another token."""
+    """B18.1: :func:`_settlement_decline` -- a request record still being published names no token
+    yet, even when the prefix it holds happens to carry this pass's token: it is no proof that no
+    newer settlement stands, so a clean publication defers to a stamp naming another token."""
     import pm.environments
     _children, _installs, stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
     root = Path(pm.environments.dependency_home_root())
@@ -7254,12 +7260,13 @@ def test_a_clean_publication_defers_to_settlement_while_its_request_record_is_un
     stamp.write_text("rev-1\nrequest=newtok\n\n", encoding="utf-8")  # a newer settlement answered newtok
     records = default_plugins._read_settlements(root)
     assert default_plugins._request_state(root).complete is False
-    assert default_plugins._settlement_publishable(root, "abc123", records) is False, \
+    assert default_plugins._settlement_decline(root, "abc123", records) \
+        == default_plugins._DECLINED_EVIDENCE, \
         "an unfinished request record put this pass's publication in force over a newer settlement"
     # the request record complete and naming this pass's token: nothing newer stands, publishable
     request.write_text("rev-1\nabc123\n\n", encoding="utf-8")
     records = default_plugins._read_settlements(root)
-    assert default_plugins._settlement_publishable(root, "abc123", records) is True
+    assert default_plugins._settlement_decline(root, "abc123", records) is None
 
 
 def test_a_retirement_and_an_ownership_check_refuse_an_unfinished_request_record(tmp_path):
@@ -7917,11 +7924,17 @@ def test_a_clean_pass_declined_for_newer_evidence_still_retires_its_request(tmp_
 
 
 def test_two_readers_testing_one_free_claim_both_see_it_free(tmp_path):
-    """N19.2: :func:`_publication_live` tests a claim with a shared lock: two readers testing one free
-    claim at once both read it free (neither sees the other's test as a publisher), while a claim a
-    publisher holds exclusively reads live."""
+    """N19.2 / B20.9: :func:`_publication_live` tests a claim with the platform's shared lock. On the
+    POSIX flock it shares: two readers testing one free claim at once both read it free (neither sees
+    the other's test as a publisher), a publisher can still claim past their tests, and a reader's
+    test of a free claim reads free. On Windows msvcrt has no shared lock: a shared test takes the
+    lock exclusively, so a second reader's test reads the claim as published (live) and a publisher's
+    claim attempt fails -- each platform is asserted for the behaviour its implementation has, and a
+    claim a publisher holds exclusively reads live on both."""
     import os
+    import sys
 
+    windows = sys.platform == "win32"
     path = tmp_path / "state" / "settled"
     path.parent.mkdir(parents=True, exist_ok=True)
     claim = default_plugins._claim_path(path)
@@ -7929,18 +7942,26 @@ def test_two_readers_testing_one_free_claim_both_see_it_free(tmp_path):
     second = os.open(claim, os.O_RDWR, 0o644)
     try:
         assert default_plugins._claim_try(first, shared=True) is True
-        assert default_plugins._claim_try(second, shared=True) is True, \
-            "a reader testing the claim saw another reader's test as a publisher"
+        if windows:
+            assert default_plugins._claim_try(second, shared=True) is False, \
+                "msvcrt's shared test is exclusive: the second reader's test must read the claim held"
+        else:
+            assert default_plugins._claim_try(second, shared=True) is True, \
+                "a reader testing the claim saw another reader's test as a publisher"
         assert default_plugins._claim_try(second) is False, "the shared tests let no publisher claim"
     finally:
         os.close(first)
         os.close(second)
     assert default_plugins._publication_live(path) is False
-    reader = os.open(claim, os.O_RDWR, 0o644)  # another reader, its shared test held on the same claim
+    reader = os.open(claim, os.O_RDWR, 0o644)  # another reader, its test held on the same claim
     try:
         assert default_plugins._claim_try(reader, shared=True) is True
-        assert default_plugins._publication_live(path) is False, \
-            "a reader's test of the claim saw another reader's test as a publisher"
+        if windows:
+            assert default_plugins._publication_live(path) is True, \
+                "an msvcrt shared test holds the lock exclusively: a second test must read the claim held"
+        else:
+            assert default_plugins._publication_live(path) is False, \
+                "a reader's test of the claim saw another reader's test as a publisher"
     finally:
         os.close(reader)
     held = default_plugins._take_claim(path, 1.0)
@@ -8060,3 +8081,438 @@ def test_an_interrupted_exclusive_create_closes_its_descriptor(tmp_path, monkeyp
     assert path.exists() and default_plugins._record_complete(path.read_text(encoding="utf-8")) is False
     assert default_plugins._create_record(path, "rev-2\n\n", locked=False, wait=1.0) is False, \
         "the abandoned torn record did not stop a second exclusive create"
+
+
+def test_a_boot_spawn_defers_to_a_repair_that_completed_before_its_mint(tmp_path, monkeypatch):
+    """B20.1: the boot decision's spawn is a conditional publication verified after its mint. A repair
+    that cannot take the machine lock the boot holds publishes both records after the decision's
+    snapshots and before the boot's mint; the commit withdraws the fresh request it minted and refuses,
+    so the boot defers over the repair settlement it found: both records stand, no request stands, and
+    no child starts."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    root = Path(pm.environments.dependency_home_root())
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    monkeypatch.setattr(default_plugins, "_STATE_LOCK_WAIT", 0.05)
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    request = default_plugins._state(root, "provision-requested")
+    landed: dict = {}
+    real_mint = default_plugins._mint_request
+
+    def mint_then_repair(r):
+        landed["repair"] = default_plugins.settle_revision()  # a non-holder repair inside the lock section
+        return real_mint(r)
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_then_repair)
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    assert landed.get("repair") == default_plugins.SETTLE_RECORDED
+    assert children == [] and installs == [], "an installer was spawned over the completed repair"
+    assert _settlement_record(stamp) == "rev-4" and _settlement_record(marker) == "rev-4", \
+        "the boot's commit deleted the repair settlement that completed before its mint"
+    assert not request.exists(), "the boot's refused mint was not withdrawn"
+    assert default_plugins.provisioning_owed("rev-4") is False
+
+
+def test_a_boot_spawn_defers_while_the_machine_lock_is_held(tmp_path, monkeypatch):
+    """B20.2: a conditional boot commit requires the machine lock. While another installer holds it the
+    commit establishes no authority and refuses without minting: the decision is taken again and the
+    boot defers (settled-but-owed, nothing minted, no child) -- it does not fall back to the lock-busy
+    unconditional path a profile create may use."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    root = Path(pm.environments.dependency_home_root())
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    monkeypatch.setattr(default_plugins, "_STATE_LOCK_WAIT", 0.05)
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    request = default_plugins._state(root, "provision-requested")
+    children.clear()
+    with default_plugins._machine_lock(5.0):
+        assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [] and installs == []
+    assert not request.exists(), "the lock-busy boot commit minted a request without its authority"
+
+
+def test_a_boot_spawn_defers_when_the_generation_cannot_be_known(tmp_path, monkeypatch):
+    """B20.3: a generation that cannot be known refuses the conditional boot commit. A directory at the
+    generation record's name leaves :func:`_generation` :data:`_GENERATION_UNKNOWN` (told apart from
+    None, no generation yet): the boot defers over the standing repair settlement, mints nothing, and
+    keeps both records."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    root = Path(pm.environments.dependency_home_root())
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    monkeypatch.setattr(default_plugins, "_STATE_LOCK_WAIT", 0.05)
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    token = default_plugins._request_provisioning(root)
+    generation = default_plugins._state(root, "generation")
+    generation.unlink(missing_ok=True)
+    generation.mkdir()
+    request = default_plugins._state(root, "provision-requested")
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert default_plugins._generation(root) is default_plugins._GENERATION_UNKNOWN
+    assert children == [] and installs == []
+    assert _settlement_record(stamp) == "rev-4" and _settlement_record(marker) == "rev-4"
+    assert _request_record(request) == ("rev-4", token), "the unknown generation committed a mint"
+
+
+def test_a_failed_generation_mark_reads_unknown_not_unchanged(tmp_path, monkeypatch):
+    """B20.3: a generation bump that cannot be written does not leave the older token standing as if
+    nothing happened. An absent generation reads None; a failed bump writes the lost sidecar, which
+    makes the generation :data:`_GENERATION_UNKNOWN` (never equal to an earlier token or to None) until
+    a later bump succeeds and clears it."""
+    import errno
+    root = tmp_path / "home"
+    stamp = default_plugins._state(root, "settled")
+    stamp.parent.mkdir(parents=True)
+    assert default_plugins._generation(root) is None, "an absent generation is a known generation"
+    real_write = default_plugins._write_atomic
+
+    def failing_bump(path, text, **kwargs):
+        if path == default_plugins._generation_file(stamp):
+            raise OSError(errno.ENOSPC, "the generation record cannot be written")
+        return real_write(path, text, **kwargs)
+
+    monkeypatch.setattr(default_plugins, "_write_atomic", failing_bump)
+    assert default_plugins._bump_generation(stamp) is False
+    assert default_plugins._generation(root) is default_plugins._GENERATION_UNKNOWN
+    assert default_plugins._generation_lost(stamp).exists()
+    monkeypatch.setattr(default_plugins, "_write_atomic", real_write)
+    assert default_plugins._bump_generation(stamp) is True
+    token = default_plugins._generation(root)
+    assert token is not None and token is not default_plugins._GENERATION_UNKNOWN
+    assert not default_plugins._generation_lost(stamp).exists(), "a successful bump left the lost sidecar"
+    monkeypatch.setattr(default_plugins, "_write_atomic", failing_bump)
+    assert default_plugins._bump_generation(stamp) is False
+    assert default_plugins._generation(root) is default_plugins._GENERATION_UNKNOWN, \
+        "a failed bump left the older token standing as an unchanged generation"
+
+
+def test_a_claim_that_cannot_be_tested_spares_the_live_request(tmp_path, monkeypatch):
+    """B20.4: a reader's failed liveness test is not evidence that no publisher holds the claim: the
+    shared claim test raising leaves :func:`_publication_live` True (fail-closed), so a repair spares
+    the request record a publisher is writing -- its inode is not unlinked and the request can still
+    complete and name its token."""
+    import errno
+    import os
+
+    import pm.environments
+
+    root = tmp_path / "home"
+    monkeypatch.setattr(pm.environments, "dependency_home_root", lambda: root)
+    request = default_plugins._state(root, "provision-requested")
+    request.parent.mkdir(parents=True)
+    request.write_text("rev-4\n1234", encoding="utf-8")  # an unfinished publication
+    claim = default_plugins._take_claim(request, 1.0)
+    assert claim is not None
+    fd = os.open(request, os.O_WRONLY)
+    real_try = default_plugins._claim_try
+
+    def no_shared_test(handle, *, shared=False):
+        if shared:
+            raise OSError(errno.ENOLCK, "no locks available")
+        return real_try(handle, shared=shared)
+
+    monkeypatch.setattr(default_plugins, "_claim_try", no_shared_test)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    try:
+        assert default_plugins._publication_live(request) is True, \
+            "a failed liveness test read the claim as free"
+        assert default_plugins.settle_revision() == default_plugins.SETTLE_UNRECORDED
+        assert request.exists(), "the repair unlinked the request record a publisher was writing"
+        assert os.fstat(fd).st_nlink == 1, "the live request's inode was unlinked"
+        assert request.read_text(encoding="utf-8") == "rev-4\n1234"
+        assert _settlement_record(default_plugins._state(root, "repair-settled")) == "rev-4", \
+            "the repair recorded no deferral over the request it spared"
+    finally:
+        os.close(fd)
+        default_plugins._release_claim(claim)
+    assert default_plugins._publication_live(request) is True, \
+        "a failed liveness test on a free claim read it as free (fail-closed is False only on a clean test)"
+
+
+def test_a_live_marker_prefix_is_not_durable_repair_evidence(tmp_path, monkeypatch):
+    """B20.5: a marker a publisher is still writing names no revision durably: a non-holder repair
+    counts it for nothing (its stamp cannot replace the old one either) and leaves the live marker's
+    inode standing, returning :data:`SETTLE_UNRECORDED` -- not a partial deferral the tail accepts."""
+    import os
+
+    import pm.environments
+
+    root = tmp_path / "home"
+    monkeypatch.setattr(pm.environments, "dependency_home_root", lambda: root)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    monkeypatch.setattr(default_plugins, "_STATE_LOCK_WAIT", 0.05)
+    stamp = default_plugins._state(root, "settled")
+    marker = default_plugins._state(root, "repair-settled")
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("rev-3\n\n", encoding="utf-8")
+    claim = default_plugins._take_claim(marker, 1.0)
+    assert claim is not None
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    os.write(fd, b"rev-4\n")  # the marker's publisher paused inside its write
+    try:
+        assert default_plugins._record_names_revision(marker, "rev-4") is False, \
+            "a live marker prefix counted as durable repair evidence"
+        with default_plugins._machine_lock(5.0):
+            assert default_plugins.settle_revision() == default_plugins.SETTLE_UNRECORDED
+        assert os.fstat(fd).st_nlink == 1, "the lockless repair unlinked a marker being written"
+        assert marker.read_text(encoding="utf-8") == "rev-4\n"
+        assert stamp.read_text(encoding="utf-8") == "rev-3\n\n"
+    finally:
+        os.close(fd)
+        default_plugins._release_claim(claim)
+
+
+def test_a_lock_holder_spares_a_stamp_a_publisher_is_writing(tmp_path, monkeypatch):
+    """B20.5: a publisher holding its claim is writing that inode: a lock holder's repair leaves a live
+    stamp standing instead of replacing it (the active inode's link count stays one) and records the
+    deferral in its marker alone (:data:`SETTLE_PARTIAL`)."""
+    import os
+
+    import pm.environments
+
+    root = tmp_path / "home"
+    monkeypatch.setattr(pm.environments, "dependency_home_root", lambda: root)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    stamp = default_plugins._state(root, "settled")
+    marker = default_plugins._state(root, "repair-settled")
+    stamp.parent.mkdir(parents=True)
+    claim = default_plugins._take_claim(stamp, 1.0)
+    assert claim is not None
+    fd = os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    os.write(fd, b"rev-4\n")
+    try:
+        assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL
+        assert os.fstat(fd).st_nlink == 1, "the locked repair replaced the inode a publisher is writing"
+        assert stamp.read_text(encoding="utf-8") == "rev-4\n"
+        assert _settlement_record(marker) == "rev-4"
+    finally:
+        os.close(fd)
+        default_plugins._release_claim(claim)
+
+
+def test_a_clean_pass_keeps_its_request_when_a_settlement_publication_is_in_flight(tmp_path, monkeypatch):
+    """B20.6: an in-flight settlement record is uncertain evidence, not a durable newer outcome: a
+    clean pass declines unsettled -- its request and backoff stand, it retires nothing -- while a
+    durable newer settlement (a complete repair-owed stamp over a retired request) declines evidence:
+    the request is retired and the backoff cleared."""
+    import os
+
+    root = tmp_path / "home"
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    stamp = default_plugins._state(root, "settled")
+    stamp.parent.mkdir(parents=True)
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+    token = default_plugins._request_provisioning(root)
+    default_plugins._record_failure(root)
+    claim = default_plugins._take_claim(stamp, 1.0)
+    assert claim is not None
+    fd = os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    os.write(fd, b"rev-4\n")  # a publisher paused inside its stamp write
+    try:
+        records = default_plugins._read_settlements(root)
+        assert default_plugins._settlement_decline(root, token, records) \
+            == default_plugins._DECLINED_UNSETTLED
+        default_plugins._settle_clean(root, token, wait=0.1)
+        assert _request_record(request) == ("rev-4", token), \
+            "the clean pass retired its request over an in-flight publication"
+        assert counter.exists(), "the clean pass cleared a backoff over an in-flight publication"
+        assert os.fstat(fd).st_nlink == 1 and stamp.read_text(encoding="utf-8") == "rev-4\n"
+    finally:
+        os.close(fd)
+        default_plugins._release_claim(claim)
+    other = tmp_path / "other"
+    stamp = default_plugins._state(other, "settled")
+    stamp.parent.mkdir(parents=True)
+    token = default_plugins._request_provisioning(other)
+    default_plugins._retire_request(other, token)
+    stamp.write_text("rev-4\nrepair-settled\n\n", encoding="utf-8")
+    records = default_plugins._read_settlements(other)
+    assert default_plugins._settlement_decline(other, token, records) \
+        == default_plugins._DECLINED_EVIDENCE
+
+
+def test_a_failed_pass_records_its_backoff_under_a_live_publication_only(tmp_path, monkeypatch):
+    """B20.7: a failed pass records its backoff while a settlement record is merely being written (an
+    unfinished publication is not a settled newer outcome), leaves that record standing, and records
+    no backoff when a durable newer settlement stands over it."""
+    import os
+
+    root = tmp_path / "home"
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    stamp = default_plugins._state(root, "settled")
+    stamp.parent.mkdir(parents=True)
+    counter = root / "cache" / "left-core-default-plugins.failed"
+    token = default_plugins._request_provisioning(root)
+    claim = default_plugins._take_claim(stamp, 1.0)
+    assert claim is not None
+    fd = os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    os.write(fd, b"rev-4\n")
+    try:
+        default_plugins._end_failed_pass(root, token)
+        assert counter.exists(), "the failed pass recorded no backoff under an in-flight publication"
+        assert os.fstat(fd).st_nlink == 1 and stamp.read_text(encoding="utf-8") == "rev-4\n"
+    finally:
+        os.close(fd)
+        default_plugins._release_claim(claim)
+    other = tmp_path / "other"
+    stamp = default_plugins._state(other, "settled")
+    stamp.parent.mkdir(parents=True)
+    token = default_plugins._request_provisioning(other)
+    default_plugins._retire_request(other, token)
+    stamp.write_text("rev-4\nrepair-settled\n\n", encoding="utf-8")
+    default_plugins._end_failed_pass(other, token)
+    assert not (other / "cache" / "left-core-default-plugins.failed").exists(), \
+        "a failed pass recorded a backoff over a durable newer settlement"
+
+
+def test_a_repair_whose_publications_both_fail_keeps_its_readable_request(tmp_path, monkeypatch):
+    """B20.8: a repair retires a readable request only once a settlement record it published names it:
+    when both record writes fail the obligation is still :data:`SETTLE_UNRECORDED` and the readable
+    request record stands."""
+    import errno
+
+    root = tmp_path / "home"
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    stamp = default_plugins._state(root, "settled")
+    marker = default_plugins._state(root, "repair-settled")
+    request = default_plugins._state(root, "provision-requested")
+    token = default_plugins._request_provisioning(root)
+    real_write_bytes = Path.write_bytes
+
+    def failing_write(path, data):
+        if path.name.startswith((stamp.name + ".", marker.name + ".")):
+            raise OSError(errno.ENOSPC, "no space left on device")
+        return real_write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", failing_write)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_UNRECORDED
+    assert _request_record(request) == ("rev-4", token), \
+        "the repair retired a readable request no settlement record named"
+
+
+def test_the_spawn_commit_refuses_a_pair_that_moved_without_a_generation_mark(tmp_path, monkeypatch):
+    """The conditional commit's settlement-pair guard alone (B20.1 class): a record that landed since
+    the decision -- here written without any generation mark or request change -- refuses the commit;
+    nothing is minted and the record stands."""
+    root = tmp_path / "home"
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    request = default_plugins._state(root, "provision-requested")
+    marker = default_plugins._state(root, "repair-settled")
+    marker.parent.mkdir(parents=True)
+    generation = default_plugins._generation(root)
+    expected = default_plugins._read_settlements(root)
+    default_plugins._write_atomic(marker, "rev-4\n\n")  # a record landed; no mark, no request
+    assert default_plugins._generation(root) == generation
+    assert default_plugins._mint_request_and_unlink_settlement(
+        root, at_generation=generation, expected_records=expected) is False
+    assert not request.exists()
+    assert marker.read_text(encoding="utf-8") == "rev-4\n\n"
+
+
+def test_the_spawn_commit_refuses_a_generation_only_move(tmp_path, monkeypatch):
+    """The conditional commit's generation guard alone (B20.1 class): a transition that only announced
+    itself (a generation mark, neither record nor request changed) refuses the commit; nothing is
+    minted."""
+    root = tmp_path / "home"
+    stamp = default_plugins._state(root, "settled")
+    request = default_plugins._state(root, "provision-requested")
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    generation = default_plugins._generation(root)
+    expected = default_plugins._read_settlements(root)
+    assert default_plugins._bump_generation(stamp) is True
+    assert default_plugins._generation(root) != generation
+    assert default_plugins._mint_request_and_unlink_settlement(
+        root, at_generation=generation, expected_records=expected) is False
+    assert not request.exists()
+
+
+def test_the_spawn_commit_withdraws_a_mint_a_later_transition_marks(tmp_path, monkeypatch):
+    """The conditional commit's post-mint generation guard and its withdrawal alone (B20.1 class): a
+    transition that marks the generation after the mint's own mark makes the commit withdraw the fresh
+    request and refuse -- the mint is not left standing."""
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    request.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    generation = default_plugins._generation(root)
+    expected = default_plugins._read_settlements(root)
+    real_mint = default_plugins._mint_request
+
+    def mint_then_mark(r):
+        token = real_mint(r)
+        default_plugins._bump_generation(default_plugins._state(r, "settled"))  # another transition announces
+        return token
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_then_mark)
+    assert default_plugins._mint_request_and_unlink_settlement(
+        root, at_generation=generation, expected_records=expected) is False
+    assert not request.exists(), "the refused mint was not withdrawn"
+
+
+def test_the_spawn_commit_withdraws_a_mint_a_record_landed_over(tmp_path, monkeypatch):
+    """The conditional commit's post-mint pair guard and its withdrawal alone (B20.1 class): a record
+    that lands during the mint without marking the generation makes the commit withdraw the fresh
+    request and refuse; the record stands."""
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    marker = default_plugins._state(root, "repair-settled")
+    marker.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    generation = default_plugins._generation(root)
+    expected = default_plugins._read_settlements(root)
+    real_mint = default_plugins._mint_request
+
+    def mint_then_land(r):
+        token = real_mint(r)
+        default_plugins._write_atomic(default_plugins._state(r, "repair-settled"), "rev-4\n\n")
+        return token
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_then_land)
+    assert default_plugins._mint_request_and_unlink_settlement(
+        root, at_generation=generation, expected_records=expected) is False
+    assert not request.exists(), "the refused mint was not withdrawn"
+    assert marker.read_text(encoding="utf-8") == "rev-4\n\n"
+
+
+def test_a_boot_scoping_an_empty_marker_over_an_unreadable_second_read_still_decides(tmp_path, monkeypatch):
+    """The boot's locked scoping re-read classifies an undecodable marker instead of raising: the
+    undecodable re-read is skipped (the marker is scoped by a later start), the boot decides from the
+    empty marker, and no error result escapes the step."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    stamp.unlink()
+    marker.write_text("", encoding="utf-8")
+    real_settlements = default_plugins._read_settlements
+    real_text = default_plugins._state_text
+    state = {"calls": 0, "undecodable": False}
+
+    def flaky_settlements(r):
+        state["calls"] += 1
+        if state["calls"] == 2:  # the scoped re-read inside the lock
+            state["undecodable"] = True
+            return {"settled": None, "repair-settled": ""}
+        return real_settlements(r)
+
+    def flaky_text(path):
+        if state["undecodable"] and path == marker:
+            state["undecodable"] = False
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return real_text(path)
+
+    monkeypatch.setattr(default_plugins, "_read_settlements", flaky_settlements)
+    monkeypatch.setattr(default_plugins, "_state_text", flaky_text)
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}, \
+        "the unreadable scoping re-read raised out of the boot decision"
+    assert children == [] and installs == []
+    assert marker.read_text(encoding="utf-8") == "", "the marker was scoped from a read it could not classify"
