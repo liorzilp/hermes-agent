@@ -7966,3 +7966,41 @@ def test_an_interrupted_claim_wait_closes_its_descriptor(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         default_plugins._take_claim(path, 5.0)
     assert closed, "an interrupted claim wait leaked the claim descriptor it opened"
+
+
+def test_a_two_generation_snapshot_defers_even_where_no_generation_record_moved(tmp_path, monkeypatch):
+    """B19.2, the mixed verdict's own authority: a snapshot whose two request reads are two generations
+    authorises nothing and confirms nothing even when nothing replaced the generation record between
+    them (a request record replaced by a writer of a previous build, or one whose generation write
+    failed). The mixed snapshot is not one of the two agreeing verdicts the spawn commits against: it is
+    discarded and the decision taken again, so three mixed snapshots defer the boot -- settled-but-owed,
+    nothing spawned, nothing minted -- rather than commit a spawn on a snapshot that proved nothing."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-2")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    stamp.unlink()  # no settlement record stands: they name no request generation
+    marker.unlink(missing_ok=True)
+    first = default_plugins._request_provisioning(root)
+    generation = default_plugins._generation(root)
+    real_read = default_plugins._read_request
+    reads: list = []
+    other = default_plugins._ProvisionRequest("readable", "rev-2", "0" * 16, True)
+
+    def two_generations(r):
+        reads.append(1)
+        return real_read(r) if len(reads) % 2 else other  # the snapshot's second request read
+
+    monkeypatch.setattr(default_plugins, "_read_request", two_generations)
+    children.clear()
+    result = default_plugins.step_install_default_plugins()
+    monkeypatch.setattr(default_plugins, "_read_request", real_read)
+
+    assert result == {"ok": True, "owed": True}, "the mixed snapshot was taken as a verdict of its own"
+    assert children == [] and installs == [], "an installer was spawned on a mixed snapshot"
+    assert isinstance(request, Path) and _request_record(request) == ("rev-2", first), \
+        "the boot minted over the standing request"
+    assert default_plugins._generation(root) == generation, \
+        "the generation record moved: the snapshots were not two text generations alone"
+    assert len(reads) >= 4, "the cell did not read two generations in more than one snapshot"
