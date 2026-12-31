@@ -173,7 +173,9 @@ describe('restorePendingClarifyFromSnapshot', () => {
     })
 
     const state = restorePendingClarifyFromSnapshot(
-      { prompts: [{ kind: 'approval', prompt_id: 'a9', execution_generation: 3, command: 'build', choices: ['once'] }] },
+      {
+        prompts: [{ kind: 'approval', prompt_id: 'a9', execution_generation: 3, command: 'build', choices: ['once'] }]
+      },
       'sess-9',
       resumeStartedAt,
       'p-settled'
