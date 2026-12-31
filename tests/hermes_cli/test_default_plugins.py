@@ -6,6 +6,7 @@ that places the plugin directory (the live install is exercised end to end outsi
 
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 
 import pytest
@@ -2250,7 +2251,7 @@ def test_a_failed_pass_leaves_a_newer_plain_repair_settlement_standing(tmp_path,
     assert _settlement_record(stamp) == "rev-2" and _settlement_record(marker) == "rev-2"
     assert _consumed_request(stamp) == "" and _consumed_request(marker) == ""
 
-    assert default_plugins._newer_outcome_stands(root, token) is True, \
+    assert default_plugins._newer_outcome_stands(root, token) == default_plugins._NEWER_SETTLED, \
         "a settlement newer than the pass's recorded request was not recognised"
     default_plugins._end_failed_pass(root, token, wait=1.0)
     assert _settlement_record(stamp) == "rev-2", "the failed pass invalidated the newer plain repair settlement"
@@ -2293,7 +2294,7 @@ def test_a_failed_pass_leaves_a_repair_that_consumed_a_newer_generation_standing
     assert _consumed_request(stamp) == token_b and _consumed_request(marker) == token_b
     assert _settlement_record(stamp) == "rev-2" and not request.exists()
 
-    assert default_plugins._newer_outcome_stands(root, token_a) is True
+    assert default_plugins._newer_outcome_stands(root, token_a) == default_plugins._NEWER_SETTLED
     default_plugins._end_failed_pass(root, token_a, wait=1.0)
     assert _consumed_request(stamp) == token_b and _consumed_request(marker) == token_b, \
         "the failed pass invalidated the newer repair settlement that consumed another generation"
@@ -2338,7 +2339,7 @@ def test_a_failed_pass_leaves_a_repair_that_removed_an_unreadable_request_standi
     assert not request.exists(), "the unreadable request the repair superseded was left standing"
     denied_read["denied"] = False
 
-    assert default_plugins._newer_outcome_stands(root, token) is True, \
+    assert default_plugins._newer_outcome_stands(root, token) == default_plugins._NEWER_SETTLED, \
         "the repair that removed the unreadable request was not recognised as newer"
     default_plugins._end_failed_pass(root, token, wait=1.0)
     assert _settlement_record(stamp) == "rev-2", "the failed pass invalidated the plain repair settlement"
@@ -2380,7 +2381,7 @@ def test_a_failed_pass_consults_the_other_settlement_record_when_one_is_unreadab
     denied_text = {"denied": True}
     _deny_text(monkeypatch, stamp, denied_text)
 
-    assert default_plugins._newer_outcome_stands(root, token) is True, \
+    assert default_plugins._newer_outcome_stands(root, token) == default_plugins._NEWER_SETTLED, \
         "the readable marker naming the pass's token was not consulted"
     default_plugins._end_failed_pass(root, token, wait=1.0)
     assert _consumed_request(marker) == token and _settlement_record(marker) == "rev-2", \
@@ -2426,7 +2427,7 @@ def test_a_failed_pass_leaves_a_newer_clean_settlement_standing(tmp_path, monkey
     children.clear()
     assert boot() == "skipped"
 
-    assert default_plugins._newer_outcome_stands(root, token_a) is True
+    assert default_plugins._newer_outcome_stands(root, token_a) == default_plugins._NEWER_SETTLED
     default_plugins._end_failed_pass(root, token_a, wait=1.0)
     assert _settlement_record(stamp) == "rev-2" and _consumed_request(stamp) == token_b, \
         "the older failure destroyed the newer clean settlement"
@@ -2718,7 +2719,7 @@ def test_a_failed_pass_leaves_a_standing_undecided_settlement_standing(tmp_path,
     denied_read["denied"] = False  # the same record becomes readable again: no replacement
     denied_unlink["denied"] = False
     assert default_plugins._undecided_standing(root, "rev-2") is True
-    assert default_plugins._newer_outcome_stands(root, token) is True, \
+    assert default_plugins._newer_outcome_stands(root, token) == default_plugins._NEWER_SETTLED, \
         "the standing undecided settlement was not recognised as newer than the failed pass"
     default_plugins._end_failed_pass(root, token, wait=1.0)
     assert _settlement_record(stamp) == "rev-2\nrequest-undecided", \
@@ -2767,7 +2768,7 @@ def test_a_failed_pass_leaves_settlement_records_it_cannot_read_standing(tmp_pat
     denied_text = {"denied": True}
     _deny_text(monkeypatch, stamp, denied_text)
     _deny_text(monkeypatch, marker, denied_text)
-    assert default_plugins._newer_outcome_stands(root, token) is True, \
+    assert default_plugins._newer_outcome_stands(root, token) == default_plugins._NEWER_SETTLED, \
         "settlement records whose contents cannot be read did not stand over the failed pass"
     default_plugins._end_failed_pass(root, token, wait=1.0)
     denied_text["denied"] = False
@@ -2962,14 +2963,14 @@ def test_a_failed_pass_that_minted_nothing_does_not_grow_a_standing_requests_bac
     assert counter.read_text(encoding="utf-8").strip() == "1"
     denied_read = {"denied": True}
     _deny_read(monkeypatch, request, denied_read)
-    assert default_plugins._newer_outcome_stands(root, None) is True, \
+    assert default_plugins._newer_outcome_stands(root, None) == default_plugins._NEWER_SETTLED, \
         "an unreadable standing request was not recognised as another pass's obligation"
     default_plugins._end_failed_pass(root, None, wait=1.0)
     assert counter.read_text(encoding="utf-8").strip() == "1", \
         "a pass that minted nothing grew another pass's failure backoff"
     assert _request_record(request)[1] == token
     denied_read["denied"] = False
-    assert default_plugins._newer_outcome_stands(root, None) is True
+    assert default_plugins._newer_outcome_stands(root, None) == default_plugins._NEWER_SETTLED
     assert children == [] and installs == []
 
 
@@ -3002,7 +3003,7 @@ def test_an_unreadable_settlement_record_keeps_the_other_records_standing_flag(t
 
     assert default_plugins._undecided_standing(root, "rev-2") is True, \
         "an unreadable stamp hid the marker's standing undecided flag"
-    assert default_plugins._newer_outcome_stands(root, token) is True
+    assert default_plugins._newer_outcome_stands(root, token) == default_plugins._NEWER_SETTLED
     assert default_plugins.provisioning_owed("rev-2") is True
     children.clear()
     fresh = tmp_path / "fresh-a"
@@ -3038,7 +3039,7 @@ def test_a_non_utf8_settlement_record_is_unreadable_not_an_exception(tmp_path, m
     assert default_plugins._request_superseded(root, token) is True, \
         "the readable marker naming the pass's request was not consulted past the undecodable stamp"
     assert default_plugins._undecided_standing(root, "rev-2") is True
-    assert default_plugins._newer_outcome_stands(root, token) is True
+    assert default_plugins._newer_outcome_stands(root, token) == default_plugins._NEWER_SETTLED
     default_plugins._end_failed_pass(root, token, wait=1.0)
     assert _consumed_request(marker) == token
     assert not counter.exists()
@@ -3367,7 +3368,7 @@ def test_an_unknown_install_identity_keeps_a_standing_undecided_settlement_stand
     assert default_plugins._current_identity() is None
     assert default_plugins._undecided_standing(root, None) is True, \
         "an unknown identity ruled the standing flag out as another revision's"
-    assert default_plugins._newer_outcome_stands(root, token) is True
+    assert default_plugins._newer_outcome_stands(root, token) == default_plugins._NEWER_SETTLED
     default_plugins._end_failed_pass(root, token, wait=1.0)
     assert _undecided_fingerprint(stamp) == fingerprint, "an unknown identity let the failed pass delete the stamp"
     assert _undecided_fingerprint(marker) == fingerprint, "an unknown identity let the failed pass delete the marker"
@@ -8543,3 +8544,393 @@ def test_a_boot_scoping_an_empty_marker_over_an_unreadable_second_read_still_dec
         "the unreadable scoping re-read raised out of the boot decision"
     assert children == [] and installs == []
     assert marker.read_text(encoding="utf-8") == "", "the marker was scoped from a read it could not classify"
+
+
+# ── round 21: refusal is non-destructive across the publication lifecycle (B21.1–B21.9) ──
+
+
+def _boot_env(tmp_path, monkeypatch, *, revision: str = "rev-4", lock_wait: float = 0.05):
+    """A fetch-allowed home with no settlement records, the installer recorded instead of run and the
+    installation identity pinned: the state the round-21 cells build their own records on. Returns
+    (children, installs, stamp, marker, root, request, counter)."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    root = Path(pm.environments.dependency_home_root())
+    monkeypatch.setattr(default_plugins, "_identity", lambda: revision)
+    monkeypatch.setattr(default_plugins, "_STATE_LOCK_WAIT", lock_wait)
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+    children.clear()
+    return children, installs, stamp, marker, root, request, counter
+
+
+def test_a_refused_boot_mint_restores_the_outstanding_request_it_replaced(tmp_path, monkeypatch):
+    """B21.1: refusal is not destructive. A settled rev-4 stamp naming the request a clean pass consumed
+    (an older valid stamp), an owed pass's request B standing over it and its backoff expired: a boot's
+    conditional mint that a competing lockless create moves the generation under refuses -- and B stands
+    again, unchanged, as the outstanding obligation. A healthy boot spends it at the installer."""
+    import os
+    children, installs, stamp, _marker, root, request, counter = _boot_env(tmp_path, monkeypatch)
+
+    token_a = default_plugins._request_provisioning(root)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert _consumed_request(stamp) == token_a and not request.exists()
+
+    token_b = default_plugins._request_provisioning(root)  # the owed pass
+    default_plugins._end_failed_pass(root, token_b, wait=1.0)
+    assert counter.read_text(encoding="utf-8") == "1"
+    os.utime(counter, (1, 1))  # the backoff expires
+    assert default_plugins.provisioning_owed("rev-4") is True
+    assert _request_record(request) == ("rev-4", token_b)
+
+    real_mint = default_plugins._mint_request
+    raced: dict = {}
+
+    def mint_then_competing_create(r):
+        token = real_mint(r)
+        # A pass that timed out on the machine lock: its `os.link` finds the record the mint wrote and
+        # it publishes nothing, but it bumped the generation before its link.
+        raced["competing"] = default_plugins._mint_request_if_absent(root, wait=0.05)
+        raced["minted"] = token
+        return token
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_then_competing_create)
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    assert raced["competing"] is None and raced["minted"] not in (None, token_b)
+    assert children == [] and installs == []
+    assert _request_record(request) == ("rev-4", token_b), \
+        "the refused boot mint destroyed the request it replaced"
+    assert default_plugins.provisioning_owed("rev-4") is True
+
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}, \
+        "the restored obligation did not reach the installer"
+    assert len(children) == 1 and installs == []
+    assert _request_record(request)[1] not in ("", token_b)
+
+
+def test_a_refused_boot_mint_that_cannot_be_withdrawn_marks_the_request_refused(tmp_path, monkeypatch):
+    """B21.3: a refused mint that cannot be withdrawn (its unlink fails) is marked refused, so no later
+    boot reads the token the repair never saw as an outstanding obligation over the repair: the
+    repair's deferral stands with the filesystem healthy, and the refused request is no owe."""
+    children, installs, stamp, marker, root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    real_mint = default_plugins._mint_request
+
+    def mint_then_repair(r):
+        assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+        return real_mint(r)
+
+    denied = {"denied": True}
+    _deny_unlink(monkeypatch, request, denied)
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_then_repair)
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [] and installs == []
+    assert _settlement_record(stamp) == "rev-4" and _settlement_record(marker) == "rev-4"
+    assert request.exists() and "spawn-refused" in request.read_text(encoding="utf-8"), \
+        "a refused mint that could not be withdrawn was left as an outstanding obligation"
+    assert default_plugins._request_outstanding(root) is False
+    assert default_plugins.provisioning_owed("rev-4") is False
+
+    denied["denied"] = False
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True}, \
+        "a later boot spawned over the repair the refused mint deferred to"
+    assert children == [] and installs == []
+
+
+def test_a_boot_mint_that_cannot_be_written_refuses_without_spawning(tmp_path, monkeypatch):
+    """B21.2: a request that cannot be written refuses the commit instead of reporting it committed:
+    the repair that landed inside the lock keeps its deferral, nothing is marked, no child starts."""
+    children, installs, stamp, marker, _root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    real_mint = default_plugins._mint_request
+    real_write = default_plugins._write_atomic
+
+    def mint_then_repair(r):
+        assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+        return real_mint(r)
+
+    def full_request(path, text, **kwargs):
+        if path == request:
+            raise OSError(errno.ENOSPC, "no space left on device")
+        return real_write(path, text, **kwargs)
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_then_repair)
+    monkeypatch.setattr(default_plugins, "_write_atomic", full_request)
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [] and installs == []
+    assert _settlement_record(stamp) == "rev-4" and _settlement_record(marker) == "rev-4", \
+        "a commit whose mint could not be written spawned over the completed repair"
+    assert not request.exists()
+    assert default_plugins.provisioning_owed("rev-4") is False
+
+
+def test_a_boot_mint_whose_verification_cannot_read_the_generation_refuses(tmp_path, monkeypatch):
+    """B21.2/B21.1: the verification reads the generation after its mint; when that read fails the
+    commit refuses rather than reporting an unverified mint, and the request the mint replaced stands
+    again: the obligation the boot found is still the one a healthy boot spends at the installer."""
+    children, installs, _stamp, _marker, root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    token = default_plugins._request_provisioning(root)
+    assert default_plugins.provisioning_owed("rev-4") is True
+
+    real_mint = default_plugins._mint_request
+    real_text = default_plugins._state_text
+    generation = default_plugins._state(root, "generation")
+    seen = {"minted": False}
+
+    def mint_then_track(r):
+        token_minted = real_mint(r)
+        seen["minted"] = True
+        return token_minted
+
+    def unreadable_generation(path):
+        if seen["minted"] and path == generation:
+            raise OSError(errno.EIO, "reading the fresh mark")
+        return real_text(path)
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_then_track)
+    monkeypatch.setattr(default_plugins, "_state_text", unreadable_generation)
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    monkeypatch.setattr(default_plugins, "_state_text", real_text)
+    assert children == [] and installs == []
+    assert _request_record(request) == ("rev-4", token), \
+        "a mint whose verification could not read the generation destroyed the request it replaced"
+    assert default_plugins.provisioning_owed("rev-4") is True
+
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1 and installs == []
+
+
+def test_a_boot_commit_clears_a_lost_generation_and_spends_the_obligation(tmp_path, monkeypatch):
+    """B21.8: a transition whose generation bump failed leaves the lost sidecar and an unknown
+    generation. A healthy boot's conditional commit commits on the settlement pair and the request
+    record and clears the loss with its own mark: the installation is not stranded -- the child
+    starts, the request stands outstanding, and the lost mark is gone."""
+    children, installs, stamp, _marker, root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    real_write = default_plugins._write_atomic
+    generation = default_plugins._state(root, "generation")
+
+    def full_generation(path, text, **kwargs):
+        if path == generation:
+            raise OSError(errno.ENOSPC, "the generation record cannot be written")
+        return real_write(path, text, **kwargs)
+
+    monkeypatch.setattr(default_plugins, "_write_atomic", full_generation)
+    assert default_plugins._bump_generation(stamp) is False
+    monkeypatch.setattr(default_plugins, "_write_atomic", real_write)
+    assert default_plugins._generation(root) is default_plugins._GENERATION_UNKNOWN
+    assert default_plugins._generation_lost(stamp).exists()
+
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}, \
+        "a lost generation stranded the installation"
+    assert len(children) == 1 and installs == []
+    assert not default_plugins._generation_lost(stamp).exists(), "the commit left the generation lost"
+    assert default_plugins._generation(root) not in (None, default_plugins._GENERATION_UNKNOWN)
+    assert _request_record(request)[0] == "rev-4" and _request_record(request)[1], \
+        "the boot's commit published no obligation"
+    assert default_plugins.provisioning_owed("rev-4") is True
+
+
+def test_a_boot_spawn_refuses_without_a_kernel_lock_backend(tmp_path, monkeypatch):
+    """B21.9: a lock helper with neither fcntl nor msvcrt is a depth-only guard that excludes no other
+    process, so it is no machine lock: the state transition yields locked False, the conditional
+    commit refuses without minting a token over the repair it cannot exclude a publisher from, and the
+    boot defers with the records it found."""
+    from hermes_cli import auth
+    children, installs, stamp, marker, root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    token = default_plugins._request_provisioning(root)  # an outstanding obligation over the records
+
+    monkeypatch.setattr(auth, "fcntl", None)
+    monkeypatch.setattr(auth, "msvcrt", None)
+    with default_plugins._settle_lock(0.1) as locked:
+        assert locked is False, "a lock helper that excludes nothing was taken for the machine lock"
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [] and installs == []
+    assert _request_record(request) == ("rev-4", token), \
+        "a commit without a machine lock replaced the standing request"
+    assert _settlement_record(stamp) == "rev-4" and _settlement_record(marker) == "rev-4"
+
+
+def test_an_exclusive_create_that_lost_the_path_reports_no_token(tmp_path, monkeypatch):
+    """B21.4: the exclusive-create minter verifies the inode it wrote is the record that stands, as
+    :func:`_create_record` does. A lock holder's replace that takes the path away while it writes
+    leaves its token naming no record: it reports None, and the standing record is the replacement."""
+    import os
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    request.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+
+    def no_hard_links(source, target):
+        raise OSError(errno.ENOTSUP, "no hard links here")
+
+    monkeypatch.setattr(os, "link", no_hard_links)  # the exclusive-create fallback
+    real_write = os.write
+    replaced: dict = {}
+
+    def write_replacing(fd, data):
+        if not replaced:
+            replaced["token"] = default_plugins._request_provisioning(root)  # a lock holder's replace
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", write_replacing)
+    assert default_plugins._mint_request_if_absent(root, wait=0.5) is None, \
+        "an exclusive create that lost the path reported a token that names no record"
+    assert _request_record(request) == ("rev-4", replaced["token"])
+
+
+def test_a_request_removal_spares_a_record_a_publisher_is_writing(tmp_path, monkeypatch):
+    """B21.5: a settlement-path removal compares liveness: a request record whose publication claim is
+    held (a pass creating it right now, its text still a prefix) stands, with its inode, so a removal
+    that compared no inode never unlinks a live writer's record. Released, it is removed."""
+    import os
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    request.parent.mkdir(parents=True)
+    claim = default_plugins._take_claim(request, 1.0)  # the publisher's claim, held while it writes
+    assert claim is not None
+    request.write_text("rev-4\n0123", encoding="utf-8")  # a prefix of the request: its write is running
+    inode = os.stat(request).st_ino
+    assert default_plugins._unlink_request(root) is False, \
+        "a removal unlinked the request record a publisher is writing"
+    assert request.exists() and os.stat(request).st_ino == inode
+    default_plugins._release_claim(claim)  # the write has ended (its record is abandoned)
+    assert default_plugins._unlink_request(root) is True
+    assert not request.exists()
+
+
+def test_a_clean_pass_that_cannot_read_the_request_retires_nothing_and_keeps_the_backoff(
+        tmp_path, monkeypatch):
+    """B21.6: ownership must be established. A clean pass whose request read fails confirms nothing
+    over an older revision's stamp naming another generation's request: it publishes no stamp, retires
+    the pass's request and clears no backoff -- and the boot defers over the recorded backoff."""
+    children, installs, stamp, _marker, root, request, counter = _boot_env(tmp_path, monkeypatch)
+    stamp.write_text("rev-3\nrequest=0123456789abcdef\n\n", encoding="utf-8")  # an older valid stamp
+    token = default_plugins._request_provisioning(root)
+    default_plugins._record_failure(root)
+    assert counter.read_text(encoding="utf-8") == "1"
+    real_request = default_plugins._request_state
+    reads = {"n": 0}
+
+    def unreadable(root_path):  # one transient EIO on the request read inside the decline decision
+        reads["n"] += 1
+        if reads["n"] == 1:
+            raise OSError(errno.EIO, "transient read failure")
+        return real_request(root_path)
+
+    monkeypatch.setattr(default_plugins, "_request_state", unreadable)
+    default_plugins._settle_clean(root, token, wait=1.0)
+    monkeypatch.setattr(default_plugins, "_request_state", real_request)
+    assert reads["n"] >= 1
+    assert _request_record(request) == ("rev-4", token), \
+        "a settlement whose ownership could not be established retired the pass's request"
+    assert _settlement_record(stamp) == "rev-3", \
+        "a settlement whose ownership could not be established published a stamp"
+    assert counter.read_text(encoding="utf-8") == "1", "an unestablished settlement cleared the backoff"
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": False, "owed": True}
+    assert children == [] and installs == []
+
+
+def test_an_absent_request_does_not_confirm_a_pass_a_record_names_another_token_for(tmp_path):
+    """B21.6: an absent request record is not proof of ownership: a settlement record that names
+    another generation's request says the record that is gone was that generation's to answer."""
+    root = tmp_path / "home"
+    stamp = default_plugins._state(root, "settled")
+    marker = default_plugins._state(root, "repair-settled")
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("rev-4\nrequest=0123456789abcdef\n\n", encoding="utf-8")
+    assert default_plugins._request_is_current(root, "0123456789abcdef") is True
+    assert default_plugins._request_is_current(root, "fedcba9876543210") is False, \
+        "an absent request record confirmed a pass another generation's settlement names"
+    stamp.unlink()
+    marker.write_text("rev-4\nrepair-settled\nrequest=0123456789abcdef\n\n", encoding="utf-8")
+    assert default_plugins._request_is_current(root, "fedcba9876543210") is False
+    marker.unlink()
+    assert default_plugins._request_is_current(root, "fedcba9876543210") is True
+
+
+def test_a_failed_pass_decides_its_outcome_once(tmp_path, monkeypatch):
+    """B21.7: one classification decides a failed pass's outcome. A newer pass's failure keeps its
+    backoff (an older pass cannot grow it and sees a settled outcome over its own token); a publication
+    only being written right now is unfinished -- the pass records its backoff and leaves the record
+    standing -- and one that completes naming the pass's request while the pass looks settles it after
+    all, so nothing is recorded."""
+    root = tmp_path / "home"
+    _request = default_plugins._state(root, "provision-requested")
+    stamp = default_plugins._state(root, "settled")
+    stamp.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+
+    token_a = default_plugins._request_provisioning(root)
+    token_b = default_plugins._request_provisioning(root)  # a newer pass replaces A's record
+    default_plugins._end_failed_pass(root, token_b, wait=1.0)
+    assert counter.read_text(encoding="utf-8") == "1"
+    assert default_plugins._newer_outcome_stands(root, token_a) == default_plugins._NEWER_SETTLED
+    default_plugins._end_failed_pass(root, token_a, wait=1.0)
+    assert counter.read_text(encoding="utf-8") == "1", "an older pass grew a newer pass's failure count"
+
+    counter.unlink()
+    token_b = default_plugins._request_provisioning(root)
+    claim = default_plugins._take_claim(stamp, 1.0)  # a publisher writing the stamp right now
+    assert claim is not None
+    stamp.write_text("rev-4\n", encoding="utf-8")  # a live prefix
+    assert default_plugins._newer_outcome_stands(root, token_b) == default_plugins._NEWER_UNFINISHED
+    default_plugins._end_failed_pass(root, token_b, wait=1.0)
+    assert counter.read_text(encoding="utf-8") == "1", \
+        "a failure under an unfinished publication left no backoff for the next start"
+    assert stamp.read_text(encoding="utf-8") == "rev-4\n", "the failed pass removed the live publication"
+
+    counter.unlink()
+    real_stands = default_plugins._newer_outcome_stands
+    finished = {"fired": False}
+
+    def finish_it_while_the_pass_looks(r, request_token, records=None, **kwargs):
+        outcome = real_stands(r, request_token, records, **kwargs)
+        if outcome == default_plugins._NEWER_UNFINISHED and not finished["fired"]:
+            finished["fired"] = True
+            stamp.write_text(f"rev-4\nrequest={token_b}\n\n", encoding="utf-8")  # the publisher completes
+            default_plugins._release_claim(claim)
+            default_plugins._bump_generation(stamp)
+        return outcome
+
+    monkeypatch.setattr(default_plugins, "_newer_outcome_stands", finish_it_while_the_pass_looks)
+    default_plugins._end_failed_pass(root, token_b, wait=1.0)
+    monkeypatch.setattr(default_plugins, "_newer_outcome_stands", real_stands)
+    assert finished["fired"], "the failed pass never asked the live publication about its outcome"
+    assert not counter.exists(), \
+        "a pass whose request the finished publication names recorded a backoff"
+    assert stamp.read_text(encoding="utf-8") == f"rev-4\nrequest={token_b}\n\n"
+
+
+def test_another_revisions_undecided_flag_does_not_decline_a_clean_pass(tmp_path, monkeypatch):
+    """B21.6: an undecided flag counts on a settlement record that could be this revision's: a
+    previous revision's record cannot leave this pass's precedence undecided."""
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    stamp = default_plugins._state(root, "settled")
+    stamp.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    token = default_plugins._request_provisioning(root)
+    fingerprint = _observed_fingerprint(request)
+    stamp.write_text(f"rev-3\nrequest-undecided={fingerprint}\n\n", encoding="utf-8")
+    records = default_plugins._read_settlements(root)
+    assert default_plugins._settlement_decline(root, token, records) is None, \
+        "a previous revision's undecided flag declined this pass"
+    stamp.write_text(f"rev-4\nrequest-undecided={fingerprint}\n\n", encoding="utf-8")
+    records = default_plugins._read_settlements(root)
+    assert default_plugins._settlement_decline(root, token, records) == default_plugins._DECLINED_EVIDENCE
