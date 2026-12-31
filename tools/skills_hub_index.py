@@ -675,8 +675,10 @@ def _fetch_and_publish_bounded(cache_file: Path) -> RefreshOutcome:
     # confirmed (or served) the payload so the lock-owning caller can write the
     # confirmation sidecar AFTER the replace, bound to the NEW file bytes.
     confirmation_box: dict = {}
-    _FETCH_CONFIRMATION.set(confirmation_box)
+    confirmation_token = _FETCH_CONFIRMATION.set(confirmation_box)
     caller_context = contextvars.copy_context()
+    # The worker reads the box from its copied context; leave the caller's clean.
+    _FETCH_CONFIRMATION.reset(confirmation_token)
 
     def _worker(candidate_box: list, err_box: list) -> None:
         try:
@@ -812,8 +814,8 @@ def _fetch_index_payload() -> dict:
     principle hold the refresh lock longer. A post-hoc wall-clock deadline was
     evaluated and REJECTED (Claude-v2 F2: it bounds nothing while the lock is
     held, wastes completed downloads, and permanently starves first-run /
-    slow-link users). The accepted bounds are: 15s shared by the hosts (7.5s
-    each, per phase), the 30s lock-acquisition bound, the 30s total wall-clock
+    slow-link users). The accepted bounds are: 15s shared by the hosts (a 7.5s
+    per-host deadline, at most 10s per request), the 30s lock-acquisition bound, the 30s total wall-clock
     budget (caller-only replace: a timed-out worker is physically incapable of
     publishing), and one refresh attempt per content generation (the strict
     memo; failed generations are never retried while the bytes are unchanged)."""
