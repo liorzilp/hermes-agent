@@ -8,14 +8,14 @@ from pathlib import Path
 LANE = Path(__file__).resolve().parent
 output = (LANE / 't1-suite.output').read_text()
 
-flows = []
+flows: list[tuple[str, set[str]]] = []
 current = None
 for line in output.splitlines():
     header = re.match(r'^_{3,} (test_[a-z_]+) _{3,}$', line.strip()) or \
         re.match(r'^_{5,} (.+?) _{5,}$', line.strip())
     if header and line.startswith('_'):
         current = header.group(1).strip()
-        flows.append([current, set()])
+        flows.append((current, set()))
         continue
     if current and 'state.db was touched on the event loop thread:' in line:
         sites = re.findall(r"'(read|write)@([^':]+):([^']+)'", line)

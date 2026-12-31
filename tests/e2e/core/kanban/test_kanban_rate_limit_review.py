@@ -1,5 +1,7 @@
 """A rate-limited implementer run must stay a neutral, once-billed requeue — and must not strand the
-card's later review handoff (#119070).
+card's later review handoff (#119070 — the stale ``last_failure_error`` stamp
+used to park the review spawn as ``blocker_auth``; the guard now judges the
+latest run's own ``error``).
 
 Real processes end to end: every tick is a real ``hermes kanban dispatch`` process, every worker a
 real ``hermes chat -q`` process spawned by it, talking to the recording fake provider (the only
@@ -21,6 +23,7 @@ result, and the request stream the fake provider recorded — never from log wor
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,7 +35,7 @@ from tests.e2e.core.kanban._helpers import Board
 from tests.fakes.fake_llm_provider import Error, FakeLLMServer, Text, ToolCall
 
 pytestmark = [
-    pytest.mark.platforms("linux"),
+    pytest.mark.skipif(sys.platform != "linux", reason="worker liveness reads /proc"),
     # Teardown SIGKILLs the dispatcher-spawned workers (our grandchildren, outside the pytest subtree).
     pytest.mark.live_system_guard_bypass,
 ]
@@ -44,10 +47,6 @@ REVIEW_SKILL = "sdlc-review"
 REVIEW_MARK = "E2E_REVIEW_LANE_SKILL_5d21c9"
 RATE_LIMIT_EXIT_CODE = 75  # KANBAN_RATE_LIMIT_EXIT_CODE — documented worker exit contract
 MAX_TICKS = 6  # a healthy rate-limited card is done on tick 3; the rest prove "forever"
-
-
-class ReviewerNeverSpawned(AssertionError):
-    """The card reached ``review`` but the review lane never started a reviewer (#119070)."""
 
 
 # fake provider -----------------------------------------------------------------------------------
@@ -227,12 +226,8 @@ def test_rate_limited_then_review_handoff_reaches_the_reviewer(rate_limited_flow
     assert f.run_outcomes()[:2] == ["rate_limited", "review_requested"], diag
     reviewers = f.model.by_role("review")
     guarded = [g for t in f.ticks for g in t["guarded"]]
-    if not reviewers or b.task(tid)["status"] != "done":
-        raise ReviewerNeverSpawned(
-            f"rate_limited_then_review: status={b.task(tid)['status']} after {len(f.ticks)} ticks, "
-            f"reviewer attempts={len(reviewers)}, respawn_guarded={guarded}\n{diag}")
-    # The handoff wiped the stale requeue stamp, so the whole contract holds,
-    # not just "something spawned".
+    assert reviewers and b.task(tid)["status"] == "done", diag
+    # Once fixed, the whole contract must hold, not just "something spawned".
     assert f.run_outcomes() == ["rate_limited", "review_requested", "completed"], diag
     # The reviewer starts on the tick right after the handoff (cooldown 0), billed one tool turn.
     assert [a.tick for a in reviewers] == [3] and one_terminal_turn(reviewers[0], "kanban_complete"), diag

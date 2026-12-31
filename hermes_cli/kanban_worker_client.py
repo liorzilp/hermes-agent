@@ -4,10 +4,9 @@
 # so a task workspace on the cwd made every stdlib-name file there importable: one
 # leftover ``inspect.py`` crashed workers twice, deterministically, inside
 # ``import hermes_bootstrap`` (``AttributeError: module 'inspect' has no attribute
-# 'signature'``; log t_c4dbaf17). The dispatcher now spawns this process from outside
-# the workspace and passes ``-P`` where the interpreter knows it, but those are
-# per-version tools — this guard is the version-independent half for every vector
-# that survives to module-exec time: it runs before any other import so no shadowed
+# 'signature'``; log t_c4dbaf17). The dispatcher now passes ``-P``, which keeps the
+# spawn cwd (the workspace) off ``sys.path``; this guard is the second layer for every
+# vector that survives to module-exec time: it runs before any other import so no shadowed
 # module can load first. It cannot see interpreter startup itself: ``site`` imports
 # ``sitecustomize`` from PYTHONPATH before any module code (and ``-P`` does not
 # ignore PYTHONPATH), which is why the dispatcher also strips the workspace from
@@ -47,7 +46,17 @@ def _refuse_workspace_imports() -> None:
                 entry = _os.getcwd()
             except OSError:
                 continue  # a deleted cwd cannot be the workspace; the bootstrap recovers it
+        if entry.endswith("__path_hook__"):
+            # A path-hook marker, not a directory: setuptools' editable installs put
+            # ``__editable__.<dist>-<ver>.finder.__path_hook__`` on sys.path and the
+            # import system hands it to its own hook, never to a file finder. Its text
+            # names nothing on disk, so ``realpath`` would resolve it against the cwd —
+            # now the task workspace (official's spawn cwd) — and read that as an
+            # importable entry, refusing every worker of an editable install.
+            continue
         resolved = _os.path.normcase(_os.path.realpath(entry))
+        if not _os.path.exists(resolved):
+            continue  # a missing entry serves no import (relative names resolve against the cwd)
         if resolved == root or resolved.startswith(root + sep):
             _sys.stderr.write(
                 "hermes kanban worker: refusing to start: task workspace "
@@ -73,6 +82,7 @@ import asyncio
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import time
 from typing import Optional
@@ -181,7 +191,10 @@ async def _await_receipt(client, params, board_db, claim):
         receipt = await _receipt(client, claim)
     claim.answered = time.monotonic()
     while receipt['status'] not in {'terminal', 'unknown'}:
-        await asyncio.sleep(.2)
+        # 1 s, not 0.2 s: every poll is an RPC the owner dispatches on its loop, and N workers
+        # polling 5x/s is precisely the loop load that stalls fleet hosts (#145022 field data:
+        # 21 profiles on one gateway, one tick spawned=6/crashed=6).
+        await asyncio.sleep(1)
         receipt = await _receipt(client, claim)
         claim.answered = time.monotonic()
     return receipt
@@ -203,23 +216,48 @@ async def _receipt(client, claim):
     return await client.rpc('prompt.receipt', session_id=claim.session_id, admission_id=claim.admission_id)
 
 
+def _register_worker(params, board_db) -> bool:
+    """Adopt this worker's pid on its run if the dispatcher died before ``_set_worker_pid``.
+
+    Returns False when the run is already reclaimed/closed so the caller exits without
+    contacting the owner or appending a trailer to the replacement run's log.
+    """
+    path = Path(board_db).resolve(strict=True)
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    with kbc.connect_closing(path) as conn:
+        return kbd.adopt_worker_pid(
+            conn, params['task_id'], params['run_id'], os.getpid(), claim_lock=params['claim_lock'],
+        )
+
+
 def main():
     # The dead-worker sweep books this process's exit from the trailer in its log (it never
     # reaps us), so every exit path writes it — the same contract as a quiet one-shot worker.
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
     rc = 1
+    write_trailer = True
     try:
-        rc = _submit()
+        submitted = _submit()
+        if submitted is None:
+            write_trailer = False
+            return 0
+        rc = submitted
     finally:
-        print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)}', file=sys.stderr, flush=True)
+        if write_trailer:
+            print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)}', file=sys.stderr, flush=True)
     return rc
 
 
-def _submit():
+def _submit() -> Optional[int]:
     try:
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         board_db = os.environ['HERMES_KANBAN_DB']
+        if not _register_worker(params, board_db):
+            # No exit trailer: the task log now belongs to the run that replaced this one.
+            print("kanban: this worker's run was reclaimed before it started; exiting", file=sys.stderr)
+            return None
         # Owner startup must never inherit this worker's task/tool/goal identity.
         for key in list(os.environ):
             # The busy timeout is a host tuning knob, not task identity: the answer budget reads it.
@@ -228,7 +266,7 @@ def _submit():
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
-    except (KeyError, ValueError, OSError) as exc:
+    except (KeyError, ValueError, OSError, sqlite3.Error) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
         return 1
 

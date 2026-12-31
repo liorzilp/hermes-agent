@@ -38,7 +38,7 @@ check("coerce('9') -> 9 (legit override)", c == 9, f"got {c!r}")
 
 # --- the runtime resolution chain (session_api_turn.turn_pipeline_bound) -----
 class _Runner:
-    pass
+    config: object
 
 
 r = _Runner()

@@ -4,20 +4,16 @@ Regression coverage for #34619 and #41312 (same root cause): ``_default_spawn``
 launched the worker subprocess with ``cwd=workspace`` and set
 ``HERMES_KANBAN_WORKSPACE``, but did NOT set ``TERMINAL_CWD``. Because
 ``TERMINAL_CWD`` takes precedence over the process cwd in both
-``tools/file_tools.py::_resolve_base_dir`` (relative ``write_file`` paths) and
+``tools/builtin/files/tool.py::_resolve_base_dir`` (relative ``write_file`` paths) and
 ``agent_init``'s context-file loader (``AGENTS.md`` discovery), workers inherited
 the dispatching gateway's cwd — relative writes landed in the gateway user's
 home (#41312) and the wrong profile's ``AGENTS.md`` was loaded (#34619).
-Pinning ``TERMINAL_CWD`` to the workspace fixes both. Because that pin is what
-anchors the worker, the process cwd is free to be the dispatcher's checkout root
-(``_worker_spawn_cwd``) — never the workspace, which with ``python -m`` would sit
-on ``sys.path[0]`` and let its stdlib-name files shadow the stdlib.
+Pinning ``TERMINAL_CWD`` to the workspace fixes both.
 """
 
 from __future__ import annotations
 
 import subprocess
-from pathlib import Path
 
 
 def _make_task(kb, *, assignee: str = "w"):
@@ -43,8 +39,6 @@ def _make_task(kb, *, assignee: str = "w"):
 
 def _capture_spawn_env(kb, monkeypatch, workspace: str) -> dict:
     from hermes_cli import kanban_db_dispatch as kbd
-
-    monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["hermes"])
 
     captured: dict = {}
 
@@ -78,12 +72,8 @@ def test_terminal_cwd_pinned_to_workspace(monkeypatch, tmp_path):
     captured = _capture_spawn_env(kb, monkeypatch, str(workspace))
 
     assert captured["env"]["TERMINAL_CWD"] == str(workspace)
-    # The subprocess cwd is the dispatcher checkout root, never the task workspace (with
-    # ``python -m`` the cwd is ``sys.path[0]``, so a task-controlled workspace there would
-    # make its stdlib-name files importable); TERMINAL_CWD is what anchors the workspace.
-    from hermes_cli import kanban_db_dispatch as kbd
-
-    assert captured["cwd"] == str(Path(kbd.__file__).resolve().parent.parent)
+    # The subprocess cwd and TERMINAL_CWD must agree — both anchor the workspace.
+    assert captured["cwd"] == str(workspace)
     assert captured["env"]["HERMES_KANBAN_WORKSPACE"] == str(workspace)
 
 

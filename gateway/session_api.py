@@ -2,7 +2,6 @@
 import asyncio
 import hashlib
 import logging
-from functools import partial
 
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _is_path_unsafe
@@ -225,10 +224,7 @@ def bind_api_steps(authority, session_id, *, hosted_dispatch=None, declared_key=
         persistence.bindings.bind_api(epoch=authority.epoch, binding=binding, gate=authority.gate_refusal(),
                                       walked_from=walked_from)
     yield write
-    # The restore's receipt/row/lineage reads ride the same off-loop steps as the binding
-    # write; only the live publication runs in the drive's resume on the loop (#145999).
-    restored = yield partial(_restore_api_session_snapshot, authority, session_id)
-    return _publish_restored_api_session(authority, session_id, *restored)
+    return restore_api_session(authority, session_id)
 
 
 def _heal_replacement(persistence, caller, holder):
@@ -265,19 +261,7 @@ def api_storage_source(store, session_id, fallback):
 
 
 def restore_api_session(authority, session_id):
-    """Sync door: snapshot (reads) + publication in the caller's thread (tests, CLI, startup
-    recovery, ``to_thread`` callers). Callers running on the owner loop must drive
-    :func:`restore_api_session_steps` — the admission drives do — so the reads leave the
-    loop (#145999)."""
-    return _publish_restored_api_session(
-        authority, session_id, *_restore_api_session_snapshot(authority, session_id))
-
-
-def _restore_api_session_snapshot(authority, session_id):
-    """Read-half of :func:`restore_api_session`: binding receipt, session row and compression
-    lineage — every state.db read the restore needs, no live-state mutation, safe to run in a
-    worker thread (the admission drives resume their generators on the owner loop; an inline
-    read there is the #145999 stall class)."""
+    from gateway.session_authority import LiveSession
     persistence = authority_persistence(authority)
     receipt = persistence.bindings.api_binding(session_id)
     if receipt is None:
@@ -299,32 +283,43 @@ def _restore_api_session_snapshot(authority, session_id):
     if receipt.storage_source == 'bot_room':
         identity = receipt.room_identity
         expected = room_session_id(identity, receipt.room_generation)
-        if expected != session_id or row.title != 'Group: ' + identity[1] or not row.hidden:
+        # The id is the digest of the room identity; the title only labels it. Compaction in older
+        # releases moved the label to a continuation, and such a member must still answer.
+        if expected != session_id or not row.hidden:
             raise AuthorityRefusal('admission_conflict')
-    # The store's lazy routing load rides the same off-loop step: its first touch otherwise
-    # lands on the loop in the publication's ``_ensure_loaded_locked`` (the #145999 class).
-    authority.runner.session_store._ensure_loaded()
-    lineage = persistence.lineage.lineage(session_id)
-    target = persistence.lineage.tip(session_id) or session_id
-    return entry, source, lineage, target
-
-
-def _publish_restored_api_session(authority, session_id, entry, source, lineage, target):
-    """Loop half of :func:`restore_api_session`: installs the store entry and the LiveSession
-    (loop-owned maps — run in the drive's resume on the owner loop, or in the caller's thread
-    for the sync door). The single remaining storage touch is the rare heal-replacement's one
-    indexed point lookup, guarded by a live routing conflict (classified in
-    docs/audit/onloop-state-db-access-2026-11-19.md)."""
-    from gateway.session_authority import LiveSession
     store = authority.runner.session_store
+    target = authority.physical_target(SessionRef(authority.profile_id, session_id))
     entry.session_id = target
-    with store._lock:
-        store._ensure_loaded_locked()
-        current = store._entries.get(entry.session_key)
-        if current is not None and current.session_id not in lineage:
-            if not _heal_replacement(authority_persistence(authority), session_id, current.session_id):
+    import json
+    store._ensure_loaded()
+    entry_json = json.dumps(entry.to_dict())
+    while True:
+        with store._lock:
+            current = store._entries.get(entry.session_key)
+            if current is None or current.session_id == target:
+                if current is None:
+                    store._publish_route_locked(entry, entry_json)
+                break
+            observed_sid = current.session_id
+        # Perform SQLite lineage and replacement checks outside SessionStore._lock, then
+        # revalidate under _lock before either accepting or refusing so concurrent route
+        # changes or removals are never overwritten or falsely rejected.
+        allowed = (
+            observed_sid in persistence.lineage.lineage(session_id)
+            or _heal_replacement(persistence, session_id, observed_sid)
+        )
+        with store._lock:
+            now_current = store._entries.get(entry.session_key)
+            if now_current is None:
+                continue  # route was concurrently removed; re-evaluate cleanly
+            if now_current.session_id == target:
+                break
+            if now_current.session_id != observed_sid:
+                continue  # route changed concurrently; re-verify against new holder
+            if not allowed:
                 raise AuthorityRefusal('admission_conflict')
-        store._entries[entry.session_key] = current if current is not None and current.session_id == target else entry
+            store._publish_route_locked(entry, entry_json)
+            break
     from gateway.session_history_mount import is_history_mount
     live = authority.sessions.get(session_id)
     if live is None:
@@ -334,30 +329,3 @@ def _publish_restored_api_session(authority, session_id, entry, source, lineage,
         # so its viewers keep their subscriptions and event stream.
         live.source, live.route = source, entry.session_key
     return SessionRef(authority.profile_id, session_id)
-
-
-def restore_api_session_steps(authority, session_id):
-    """:func:`restore_api_session` as write steps: the reads run in a worker (the admission
-    drives resume their generators on the owner loop — an inline read there is the #145999
-    stall class), and the publication runs in the drive's resume on the loop, which owns the
-    live maps."""
-    restored = yield partial(_restore_api_session_snapshot, authority, session_id)
-    return _publish_restored_api_session(authority, session_id, *restored)
-
-
-async def run_steps_in_workers(steps):
-    """Drive a write-step generator with each yielded callable in a worker thread, WITHOUT the
-    per-authority admission serialization (``run_steps_off_loop`` owns that ordering for
-    admissions; this driver is for non-admission drives — the claim pump's re-check, a turn's
-    prepare — that must not queue behind one). The generator resumes between steps on the
-    caller's loop, so loop-owned publication in the step bodies keeps its ordering."""
-    result = error = None
-    while True:
-        try:
-            step = steps.throw(error) if error is not None else steps.send(result)
-        except StopIteration as done:
-            return done.value
-        try:
-            result, error = await asyncio.to_thread(step), None
-        except Exception as exc:  # health: allow BLE001 -- thrown back into the steps, which re-raise
-            result, error = None, exc

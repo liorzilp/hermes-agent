@@ -13,7 +13,7 @@ interactive creation label to 'local' on peer refresh) and can never serve as th
 the truthful per-session value is the creation receipt's label, normalized by
 ``created_surface`` (``gui`` -> ``desktop``; ``tool``/``oneshot`` keep their own denied
 labels). These tests pin the bridge contract: a local chat's serving turn binds its
-creation surface, the marker transport (``tools/mcp_tool_session_env``) snapshots it, and
+creation surface, the marker transport (``tools/mcp/session_env``) snapshots it, and
 every unreadable, adopted or non-local case stays bound-empty (fail-closed, as before).
 """
 from types import SimpleNamespace
@@ -104,7 +104,7 @@ async def test_the_marker_snapshot_carries_the_surface(tmp_path, monkeypatch):
         ref = _create(owner, connection, home, request_id='bridge-cli-2', source='cli')
         tokens = _bind_local_turn(owner, ref)
         try:
-            from tools.mcp_tool_session_env import session_source_snapshot
+            from tools.mcp.session_env import session_source_snapshot
             assert session_source_snapshot() == {'HERMES_SESSION_SOURCE': 'cli'}
         finally:
             _clear(tokens)
@@ -171,7 +171,7 @@ async def test_unreadable_session_binds_empty_fail_closed(tmp_path, monkeypatch)
         tokens = _bind_local_turn(owner, ghost)
         try:
             from gateway.session_context import get_session_env
-            from tools.mcp_tool_session_env import session_source_snapshot
+            from tools.mcp.session_env import session_source_snapshot
             assert get_session_env('HERMES_SESSION_SOURCE') == ''
             assert session_source_snapshot() == {'HERMES_SESSION_SOURCE': ''}
         finally:

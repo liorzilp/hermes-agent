@@ -218,11 +218,6 @@ def test_probe_miss_on_transport_failure(monkeypatch):
 
 # --- fetcher integration -------------------------------------------------------
 
-def _gate_exempt(monkeypatch):
-    import agent.account_usage_cache as auc
-    monkeypatch.setattr(auc, "gate_exempt", lambda: True)
-
-
 def _oauth_token(monkeypatch):
     monkeypatch.setattr(account_usage, "resolve_anthropic_token", lambda: "sk-ant-oat01-t")
 
@@ -237,7 +232,6 @@ _ENDPOINT_PAYLOAD = {
 
 
 def test_fetcher_probe_wins_and_endpoint_is_not_called(monkeypatch):
-    _gate_exempt(monkeypatch)
     _oauth_token(monkeypatch)
     monkeypatch.setattr(account_usage.httpx, "Client", _canned(200, _LIVE_HEADERS))
 
@@ -254,7 +248,6 @@ def test_fetcher_probe_wins_and_endpoint_is_not_called(monkeypatch):
 
 
 def test_fetcher_probe_miss_falls_back_to_endpoint(monkeypatch):
-    _gate_exempt(monkeypatch)
     _oauth_token(monkeypatch)
     monkeypatch.setattr(account_usage.httpx, "Client", _canned(404, _LIVE_HEADERS))
     calls = {"n": 0}
@@ -277,7 +270,6 @@ def test_fetcher_probe_miss_falls_back_to_endpoint(monkeypatch):
 
 
 def test_fetcher_probe_transport_failure_falls_back_to_endpoint(monkeypatch):
-    _gate_exempt(monkeypatch)
     _oauth_token(monkeypatch)
 
     class _DeadClient:
@@ -304,7 +296,6 @@ def test_fetcher_probe_transport_failure_falls_back_to_endpoint(monkeypatch):
 
 
 def test_fetcher_probe_wins_on_429_when_account_capped(monkeypatch):
-    _gate_exempt(monkeypatch)
     _oauth_token(monkeypatch)
     headers = dict(_LIVE_HEADERS)
     headers["anthropic-ratelimit-unified-5h-utilization"] = "1.0"
@@ -315,3 +306,34 @@ def test_fetcher_probe_wins_on_429_when_account_capped(monkeypatch):
     assert snapshot.source == "messages_header_probe"
     assert snapshot.windows[0].used_percent == 100.0
     assert any("rejected" in d for d in snapshot.details)
+
+
+# --- poll pacing ----------------------------------------------------------------
+
+def test_anthropic_success_paces_at_provider_interval_failure_at_generic(monkeypatch, tmp_path):
+    """A good Anthropic reading holds the slot for the 15-minute budget interval; a
+    failed fetch after it falls back to the generic interval (official's recovery)."""
+    import time
+
+    import agent.account_usage_cache as cache
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    tables = [cache._snapshots, cache._started, cache._last_try, cache._inflight,
+              cache._failed, cache._rate_limited_until]
+    for table in tables:
+        table.clear()
+    monkeypatch.setattr(cache, "_login_id", lambda _: "acct")
+    key = cache._key("anthropic", "acct")
+    t0 = time.monotonic()
+    good = account_usage.AccountUsageSnapshot(
+        provider="anthropic", source="messages_header_probe", fetched_at=datetime.now(UTC),
+        windows=(account_usage.AccountUsageWindow(label="Current session", used_percent=30.0),))
+    cache.remember_account_usage("anthropic", good, identity_id="acct", started_monotonic=t0)
+
+    assert not cache._claim_refresh(key, t0 + 130)
+    assert cache._claim_refresh(key, t0 + 901)
+    cache._release_refresh(key)
+    cache._failed[key] = t0 + 901
+    assert cache._claim_refresh(key, t0 + 901 + 130)
+    for table in tables:
+        table.clear()

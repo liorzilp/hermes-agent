@@ -27,7 +27,7 @@ def _pinned(authority, session_id, live):
     task = live.task
     return (authority.sessions.get(session_id) is not live
             or live.source is None or live.source.platform not in _RETIRABLE
-            or live.subscribers or live.event_stream.observers or live.rescan or live.settling
+            or live.subscribers or live.event_stream.observers or live.rescan or live.settling or live.shown
             or live.detached or live.detaching or is_history_mount(live)
             or live.mutation_lock.locked() or live.claim_gate.locked()
             or (task is not None and not task.done() and task is not asyncio.current_task())
@@ -42,21 +42,16 @@ def _reviewing(live):
     return run is not None and not run.request_done.is_set()
 
 
-async def retire_idle(authority, session_id, live, target):
-    """Drop *live* when nothing pins it. Called with no await since the last check before it; the
-    busy read below runs off the loop (#145999) and the pinned check re-runs after it — a viewer
-    that attached while the read ran keeps the session — so the verdict and the removal are still
-    one step on the loop. Input committed before the read shows as a queued row (or a worker as
-    registered) and keeps the session; input committing after it is followed by a loop-side
-    ``_schedule``/``_publish_pending``, which restores the conversation (``restore_retired``)
-    before anything indexes it."""
+def retire_idle(authority, session_id, live, target):
+    """Drop *live* when nothing pins it. Called with no await since the last check before it, and
+    with none inside: the FIFO read below and the removal are one step on the loop. Input committed
+    before that read shows as a queued row (or a worker as registered) and keeps the session; input
+    committing after it is followed by a loop-side ``_schedule``/``_publish_pending``, which
+    restores the conversation (``restore_retired``) before anything indexes it."""
     if _pinned(authority, session_id, live):
         return False
     from gateway.session_viewer_close import _busy
-    # Off the loop: the ledger-busy verdict is a state.db read (the #145999 stall class).
-    if await asyncio.to_thread(_busy, authority, session_id, target):
-        return False
-    if _pinned(authority, session_id, live):
+    if _busy(authority, session_id, target):
         return False
     del authority.sessions[session_id]
     authority.launch_sources.pop(session_id, None)  # a cache: re-read from the row on demand
@@ -66,36 +61,33 @@ async def retire_idle(authority, session_id, live, target):
     return True
 
 
-async def retire_closed(authority, session_id, live, target, idle_stamp):
+def retire_closed(authority, session_id, live, target, idle_stamp):
     """A closed local conversation nobody views and nothing runs in. A turn claimed since the close
     found the FIFO idle (*idle_stamp* replaced) reopened its row: it stays. A close whose retirement a
     running drain pinned is retired by that drain's idle exit (``retire_at_idle``)."""
     live.closed_stamp = (idle_stamp,)
     if live.event_stream.execution is not idle_stamp:
         return False
-    return await retire_idle(authority, session_id, live, target)
+    return retire_idle(authority, session_id, live, target)
 
 
-async def retire_at_idle(authority, ref, live):
+def retire_at_idle(authority, ref, live):
     """The drain's idle exit: an API conversation between requests, or a closed local one whose
-    close ran while this drain was alive. The lineage target is a state.db read, gathered off
-    the owner loop (#145999) before the in-memory retirement runs on it."""
+    close ran while this drain was alive."""
     platform = live.source.platform if live.source is not None else None
     if platform == Platform.API_SERVER:
-        target = await asyncio.to_thread(authority.physical_target, ref)
-        return await retire_idle(authority, ref.session_id, live, target)
+        return retire_idle(authority, ref.session_id, live, authority.physical_target(ref))
     stamp = live.closed_stamp
     if platform == Platform.LOCAL and stamp is not None and stamp[0] is live.event_stream.execution:
         from gateway.session_viewer_close import _physical_target
-        target = await asyncio.to_thread(_physical_target, authority, ref.session_id)
-        return await retire_idle(authority, ref.session_id, live, target)
+        return retire_idle(authority, ref.session_id, live, _physical_target(authority, ref.session_id))
     return False
 
 
-async def retire_after_review(authority, ref, live):
+def retire_after_review(authority, ref, live):
     """A cold ``/refine`` review ended (loop side): a close it pinned retires the conversation now."""
     if authority.sessions.get(ref.session_id) is live and live.closed_stamp is not None:
-        await retire_at_idle(authority, ref, live)
+        retire_at_idle(authority, ref, live)
 
 
 def restore_retired(authority, session_id):
@@ -136,22 +128,16 @@ def touch_restored(authority, session_id):
 
 
 def _retire_restored(authority, session_id, live):
-    """The ``call_later`` arm: the retire itself awaits (its reads are off the loop, #145999),
-    so it runs as a task on the loop this timer fired on."""
     live.retire_timer = None
-    asyncio.get_running_loop().create_task(_retire_restored_off_loop(authority, session_id, live))
-
-
-async def _retire_restored_off_loop(authority, session_id, live):
     if authority.sessions.get(session_id) is not live or live.subscribers or live.source is None:
         return  # deleted or restored anew, or watched: that viewer's close retires it
     from gateway.session_contract import SessionRef
     if live.source.platform == Platform.API_SERVER:
-        target = await asyncio.to_thread(authority.physical_target, SessionRef(authority.profile_id, session_id))
+        target = authority.physical_target(SessionRef(authority.profile_id, session_id))
     else:
         from gateway.session_viewer_close import _physical_target
-        target = await asyncio.to_thread(_physical_target, authority, session_id)
-    if not await retire_idle(authority, session_id, live, target):
+        target = _physical_target(authority, session_id)
+    if not retire_idle(authority, session_id, live, target):
         touch_restored(authority, session_id)  # running work pins it: check again later
 
 

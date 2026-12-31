@@ -51,6 +51,7 @@ import sys
 import tempfile
 import time
 import zlib
+from contextvars import ContextVar
 from pathlib import Path
 
 
@@ -464,7 +465,9 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
             for _ in range(max(1, round(loop_hold / _LOOP_HOLD_UNIT_S))):
                 _busy_hold(_LOOP_HOLD_UNIT_S)
                 await asyncio.sleep(0)
-            execution_result.get()['result'] = {'final_response': 'stub turn complete', 'messages': []}
+            current_result = execution_result.get()
+            assert current_result is not None  # probe: the runtime installs the result dict before the turn
+            current_result['result'] = {'final_response': 'stub turn complete', 'messages': []}
             return 'stub turn complete'
         runner._handle_message = stub_handle_message
 
@@ -483,7 +486,7 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
         # --- the admission lanes: sustained `admissions` in flight through run_api_turn
         import gateway.session_api_turn as sat
         real_admit = sat.admit_api_turn_async
-        current_lane = __import__('contextvars').ContextVar('e3_current_lane', default=None)
+        current_lane: ContextVar[int | None] = ContextVar('e3_current_lane', default=None)
         lane_turn: dict[int, str] = {}
 
         async def recording_admit(adapter_arg, steps=None, **kwargs):
@@ -494,7 +497,7 @@ def run_worker(events_path: str, window_s: int, admissions: int) -> int:
                 lane_turn[lane] = turn_id
             emit('admission', turn_id=turn_id, admitted_at=time.time())
             return admitted
-        sat.admit_api_turn_async = recording_admit
+        sat.admit_api_turn_async = recording_admit  # ty: ignore[invalid-assignment]  # probe: counting wrapper, same call shape
 
         window_end = time.monotonic() + window_s
         semaphore = turn_pipeline_semaphore(adapter)
@@ -652,7 +655,7 @@ async def run_fleet(url: str, window_s: int, fleet_size: int, timeout_s: float) 
 # ---------------------------------------------------------------- the conductor
 def spawn_worker(run_kind: str, events_path: Path, worker_log: Path, window_s: int,
                  admissions: int, workdir: Path) -> subprocess.Popen:
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
     env = served_profile_child_env(dict(os.environ))
     env['HERMES_TURN_PIPELINE_BOUND'] = '0' if run_kind == 'red' else str(LAW['semaphore_default_bound'])
     for knob in ('E3_STUB_CHUNK_KB', 'E3_STUB_DUTY_SLEEP_MS', 'E3_STUB_SEGMENTS'):

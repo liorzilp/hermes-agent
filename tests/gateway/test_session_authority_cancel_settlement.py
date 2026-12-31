@@ -70,13 +70,10 @@ async def test_cancelling_the_head_of_a_paused_fifo_resumes_its_successor(tmp_pa
     db, authority = _authority(tmp_path, monkeypatch, platform=Platform.API_SERVER)
     executed = []
 
-    def check_api_turn_steps(authority, ref, payload):
-        # The drain drives the step generator with run_steps_in_workers (off-loop law); the
-        # refusal is raised before any step, as the sync door it replaced did.
+    def check_api_turn(authority, ref, payload):
         if payload['text'] == 'blocked':
             raise AuthorityRefusal('permission_denied')
-        yield lambda: None
-    monkeypatch.setattr(session_api_turn, 'check_api_turn_steps', check_api_turn_steps)
+    monkeypatch.setattr(session_api_turn, 'check_api_turn', check_api_turn)
 
     async def execute(authority, ref, row):
         executed.append(row['payload']['text'])
@@ -215,7 +212,8 @@ def _wire_turn_agent(authority, generation, agent):
         process_baseline=None, run_generation=0, voice_turn=False)
     holder = SimpleNamespace(
         _ctx=ctx, _approval_owner=(authority, 's', generation),
-        _runner=SimpleNamespace(_service_tier=None, _consume_pending_turn_sidecar_notes=lambda key: []),
+        _runner=SimpleNamespace(_service_tier=None, _consume_pending_turn_sidecar_notes=lambda key: [],
+                                _reply_will_be_spoken=lambda source, message_type: False),
         _make_bg_review_callbacks=lambda: (lambda message: None, lambda: None),
         _merge_turn_request_overrides=TurnRunner._merge_turn_request_overrides,
         _clarify_callback_sync=lambda *a, **k: None, _notice_callback_sync=lambda *a, **k: None,

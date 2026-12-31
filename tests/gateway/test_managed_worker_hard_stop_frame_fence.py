@@ -42,7 +42,7 @@ def test_worker_stop_hard_cancels_the_agent_before_and_after_construction(tmp_pa
 
     class Store:
         def __init__(self, *args): pass
-        def get_messages_as_conversation(self, sid): return []
+        def get_messages_as_conversation(self, sid, **_kwargs): return []
         def flush_token_counts(self): pass
         def finish(self): pass
         def close(self): pass
@@ -61,7 +61,7 @@ def test_worker_stop_hard_cancels_the_agent_before_and_after_construction(tmp_pa
     monkeypatch.setattr(worker, 'WorkerControls', Latched)
     monkeypatch.setattr('agent.runtime_session_store.WorkerRPC', lambda home: lambda *a, **k: {'owner_epoch': 1})
     monkeypatch.setattr('agent.runtime_session_store.RuntimeSessionStore', Store)
-    monkeypatch.setattr('tools.process_registry.process_registry.recover_from_checkpoint', lambda: None)
+    monkeypatch.setattr('terminal_backends.process_registry.process_registry.recover_from_checkpoint', lambda: None)
     monkeypatch.setattr('run_agent.AIAgent', _Agent)
     monkeypatch.setattr('agent.title_generator.wait_for_title_upgrades', lambda: None)
     worker.execute(frame, SimpleNamespace(send=lambda kind, **payload: None))
@@ -116,7 +116,7 @@ def test_worker_frames_read_no_ledger_per_frame(tmp_path, monkeypatch):
     async def scenario():
         await authority.submit(actor, Submission('turn', ref, {'text': 'go'}, 'queue'))
         row = admission_row(db.admissions.claim(epoch=authority.epoch, session_id='s'))
-        await authority._stamp_claim(ref, live, row)  # the drain's claim stamp
+        authority._stamp_claim(ref, live, row)  # the drain's claim stamp
         log.clear()
         with pytest.raises(managed.ManagedExecutionUnknown):  # the closing bogus frame revokes the worker
             async with asyncio.timeout(30):

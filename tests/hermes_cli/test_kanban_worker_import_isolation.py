@@ -11,12 +11,10 @@ spawned there. Observed twice, deterministically (2026-11-04): a leftover
 Claude advisory #1 (owner election "follow claude", 2026-11-04) prescribes the
 invariant, not just a flag:
 
-1. spawn the worker from a cwd OUTSIDE the workspace (cron's external worker
-   already launches from the checkout root for the same reason, #112729);
-2. ``-P`` keeps the spawn cwd off ``sys.path`` — passed only where the interpreter
-   knows the flag (3.11+; older ones hard-reject it). ``PYTHONSAFEPATH`` the env var
-   is silently ignored below 3.11, so an env-only fix would ship a no-op that looks
-   like a fix;
+1. ``-P`` keeps the spawn cwd (the task workspace) off ``sys.path`` (the declared
+   floor is 3.11, where every interpreter knows the flag);
+2. no PYTHONPATH entry the child inherits resolves inside the workspace, and a
+   workspace overlapping the dispatcher checkout is refused at dispatch;
 3. the client fails closed at startup — version-independent — when any
    ``sys.path`` entry resolves inside the task workspace.
 
@@ -181,12 +179,10 @@ def test_worker_spawned_with_the_workspace_on_sys_path_never_imports_it(tmp_path
         f"{proc.stderr}")
 
 
-def test_worker_is_spawned_from_a_cwd_outside_the_task_workspace(tmp_path, monkeypatch):
-    """The dispatcher must not hand the task workspace to ``python -m`` as its cwd.
-
-    ``TERMINAL_CWD`` — not the process cwd — anchors the worker's file tools and
-    context-file loading on the workspace, so moving the spawn cwd must not move
-    where the task's work happens.
+def test_worker_spawned_in_the_task_workspace_keeps_it_off_sys_path(tmp_path, monkeypatch):
+    """The worker runs in its task workspace, but ``-P`` precedes ``-m`` so that cwd is never
+    ``sys.path[0]``; ``TERMINAL_CWD`` anchors the worker's file tools and context-file loading
+    on the same workspace.
     """
     ws = tmp_path / "workspaces" / "t_outside"
     ws.mkdir(parents=True)
@@ -209,14 +205,10 @@ def test_worker_is_spawned_from_a_cwd_outside_the_task_workspace(tmp_path, monke
     pid = kanban_db_dispatch._default_spawn(_task(), str(ws))
 
     assert pid == 424242
-    cwd = Path(str(captured["cwd"])).resolve()
-    ws_resolved = ws.resolve()
-    assert cwd.is_dir(), f"spawn cwd does not exist: {cwd}"
-    assert not cwd.is_relative_to(ws_resolved), (
-        f"spawn cwd {cwd} is inside the task workspace {ws_resolved}: with ``-m`` the "
-        "cwd is sys.path[0] and every stdlib-name file there shadows the stdlib")
-    # The anchoring contract must survive the cwd move: file writes and context
-    # loading still resolve against the workspace.
+    assert Path(str(captured["cwd"])).resolve() == ws.resolve()
+    cmd = captured["cmd"]
+    assert "-P" in cmd and cmd.index("-P") < cmd.index("-m"), (
+        f"with ``-m`` alone the workspace cwd is sys.path[0] and its stdlib-name files shadow the stdlib: {cmd}")
     assert captured["env"]["TERMINAL_CWD"] == str(ws), captured["env"].get("TERMINAL_CWD")
     assert captured["env"]["HERMES_KANBAN_WORKSPACE"] == str(ws)
 
@@ -224,10 +216,7 @@ def test_worker_is_spawned_from_a_cwd_outside_the_task_workspace(tmp_path, monke
 def test_worker_argv_keeps_the_spawn_cwd_off_sys_path():
     """``-P`` before ``-m``: with ``python -m`` alone the cwd is ``sys.path[0]``.
 
-    ``_worker_argv`` gates the flag on interpreter support (below 3.11 the flag is a
-    hard argv error, so it is omitted there and the safe cwd plus the client guard
-    hold the invariant). This suite runs on the declared floor (3.11+), where the
-    flag must be present and must precede ``-m``.
+    The spawn cwd is the task workspace, so the flag must be present and must precede ``-m``.
     """
     argv = kanban_db_dispatch._worker_argv(_task(), "default", None)
     assert argv[0] == sys.executable and "-m" in argv, argv
@@ -241,10 +230,9 @@ def test_worker_spawned_like_the_dispatcher_boots_clean_over_a_hostile_workspace
     """Canary for the safe spawn: the dispatcher-shaped argv and cwd must boot the
     real client cleanly — imports resolve, the bootstrap runs, the exit trailer is
     written — with a hostile workspace sitting right there, never imported."""
-    from hermes_cli.kanban_db_dispatch import _worker_spawn_cwd
     ws = _hostile_workspace(tmp_path)
     proc = _spawn_client(
-        ws, tmp_path / "home", cwd=Path(_worker_spawn_cwd()),
+        ws, tmp_path / "home", cwd=ws,
         argv=kanban_db_dispatch._worker_argv(_task(), "default", None))
     _assert_never_imported_the_shadow(proc)
     assert "Kanban owner refused" in proc.stderr, (
@@ -350,11 +338,11 @@ def test_worker_boots_clean_over_a_hostile_sitecustomize_through_the_dispatcher_
 def test_worker_boots_clean_through_a_relative_pythonpath_entry(
         tmp_path, monkeypatch):
     """The round-2 relative-entry attack, end to end: the dispatcher process runs
-    from a DIFFERENT cwd than the spawn cwd, and the inherited PYTHONPATH entry
-    is a relative name that resolves — from the spawn cwd (the checkout root)
-    — through an attacker-planted symlink into the workspace. The scrubbed
-    child env must carry no such entry (dropped or made absolute against the
-    spawn cwd), so the child boots clean over the hostile sitecustomize."""
+    from a DIFFERENT cwd than the checkout root, and the inherited PYTHONPATH entry
+    is a relative name that resolves — from the checkout root — through an
+    attacker-planted symlink into the workspace. The child env must carry no such
+    entry (anchored absolute against the dispatcher's cwd, then scrubbed), so the
+    child boots clean over the hostile sitecustomize."""
     ws = _sitecustomize_workspace(tmp_path)
     link_name = f".wslink-r3-{os.getpid()}"
     link = REPO_ROOT / link_name
@@ -423,20 +411,20 @@ def test_dispatcher_refuses_every_checkout_workspace_overlap(tmp_path, monkeypat
     assert "cmd" in captured, "the dotted non-importable workspace must still spawn"
 
 
-def test_scrub_checks_relative_entries_the_way_the_child_resolves_them(tmp_path):
-    """Relative PYTHONPATH entries are interpreted against the spawn cwd — the
-    child's resolution base — not the scrubbing process's cwd: a checkout-
-    relative symlink to the workspace must be dropped, and every kept
-    relative entry handed down absolute so nothing downstream can re-read it
-    against a different base."""
+def test_scrub_checks_relative_entries_the_way_the_anchor_resolves_them(tmp_path, monkeypatch):
+    """A relative PYTHONPATH entry is interpreted against the dispatcher's cwd — the base
+    ``anchor_pythonpath`` hands the child — so a relative symlink to the workspace must be
+    dropped, and every kept relative entry handed down absolute so nothing downstream can
+    re-read it against a different base (the child's cwd is the workspace itself)."""
     ws = _sitecustomize_workspace(tmp_path)
     spawn_cwd = tmp_path / "spawn-cwd"
     spawn_cwd.mkdir()
     (spawn_cwd / "wslink").symlink_to(ws, target_is_directory=True)
     (spawn_cwd / "kept-rel").mkdir()
     env = {"PYTHONPATH": os.pathsep.join([str(REPO_ROOT), "wslink", "kept-rel"])}
+    monkeypatch.chdir(spawn_cwd)
 
-    kanban_db_dispatch._scrub_workspace_from_pythonpath(env, str(ws), str(spawn_cwd))
+    kanban_db_dispatch._scrub_workspace_from_pythonpath(env, str(ws))
 
     entries = env["PYTHONPATH"].split(os.pathsep)
     root = os.path.normcase(os.path.realpath(ws))

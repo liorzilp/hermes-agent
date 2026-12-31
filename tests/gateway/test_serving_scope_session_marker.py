@@ -83,14 +83,14 @@ async def test_the_drain_scope_snapshots_the_receipt_surface(tmp_path, monkeypat
         assert owner.runner is not None  # production authorities carry their runner
         var, token = bind_served_source_marker(owner, live_source)
         try:
-            from tools.mcp_tool_session_env import session_source_snapshot
+            from tools.mcp.session_env import session_source_snapshot
             assert var is not None and token is not None
             assert session_source_snapshot() == {'HERMES_SESSION_SOURCE': 'cli'}
         finally:
             if var is not None and token is not None:
                 var.reset(token)
         # Restored: an unbound scope after the token reset fails closed again.
-        from tools.mcp_tool_session_env import session_source_snapshot
+        from tools.mcp.session_env import session_source_snapshot
         assert session_source_snapshot() is None
     finally:
         _cleanup(owner, connection)

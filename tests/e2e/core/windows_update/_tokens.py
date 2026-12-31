@@ -215,9 +215,9 @@ def grant_user_profile_acl(profile: Path) -> None:
     """Give a fake profile the DACL Windows gives a real one: the user, SYSTEM and Administrators
     full control, inherited by everything below.
 
-    Without it a profile the elevated harness made under the profiles root (CI: ``D:\\Users``)
-    inherits only ``Users:(RX)`` plus CREATOR OWNER (= Administrators for an elevated creator), so
-    no non-elevated process of the same user could write its own home: a harness artefact, never a
+    Without it a profile the elevated harness made under ``C:\\Users`` inherits only
+    ``Users:(RX)`` plus CREATOR OWNER (= Administrators for an elevated creator), so no
+    non-elevated process of the same user could write its own home: a harness artefact, never a
     user's machine."""
     profile.mkdir(parents=True, exist_ok=True)
     aces = [f"*{sid}:(OI)(CI)F" for sid in (current_user_sid(), _SYSTEM, _ADMINISTRATORS)]

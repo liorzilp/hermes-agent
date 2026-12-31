@@ -68,9 +68,9 @@ async def main() -> int:  # health: allow CC -- recorded probe linear main; spli
     except TimeoutError:
         wedged = False  # correct: at the bound, further admissions queue
     for _ in range(BOUND):
-        sem.release_once() if hasattr(sem, "release_once") else sem.release()
+        sem.release_once() if hasattr(sem, "release_once") else sem.release()  # ty: ignore[not-callable]  # probe: release_once only on the handle-carrying semaphore
     await asyncio.wait_for(sem.acquire(), timeout=ACQUIRE_TIMEOUT_S)
-    sem.release_once() if hasattr(sem, "release_once") else sem.release()
+    sem.release_once() if hasattr(sem, "release_once") else sem.release()  # ty: ignore[not-callable]  # probe: release_once only on the handle-carrying semaphore
     results["no_wedge"] = (wedged is False)
 
     # --- 2. PER-HANDLE RELEASE-ONCE IDEMPOTENCE ---
@@ -185,7 +185,7 @@ async def main() -> int:  # health: allow CC -- recorded probe linear main; spli
 
     _stub_authority = _types.SimpleNamespace()
     _orig_raa = _gsa.require_active_authority
-    _gsa.require_active_authority = lambda *a, **k: _stub_authority
+    _gsa.require_active_authority = lambda *a, **k: _stub_authority  # ty: ignore[invalid-assignment]  # probe stub answers any signature
     try:
         # exception path, through the REAL admit: the sentinel must propagate
         sentinel_propagated = False
@@ -199,6 +199,7 @@ async def main() -> int:  # health: allow CC -- recorded probe linear main; spli
         drive_ok = False
         try:
             _sem = sat.turn_pipeline_semaphore(_exc_adapter)
+            assert _sem is not None  # probe: a configured bound always yields a semaphore
             for _ in range(BOUND):
                 await asyncio.wait_for(_sem.acquire(), timeout=ACQUIRE_TIMEOUT_S)
             try:
@@ -218,6 +219,7 @@ async def main() -> int:  # health: allow CC -- recorded probe linear main; spli
             # abandonment path is FIELD 3's test, not this arm's)
             _admitted = await sat.admit_api_turn_async(_ok_adapter, steps=_ok_steps())
             _sem2 = sat.turn_pipeline_semaphore(_ok_adapter)
+            assert _sem2 is not None  # probe: a configured bound always yields a semaphore
             # arithmetically correct window arm: one admission holds ONE permit, so
             # exactly BOUND-1 permits remain free — drain them, then the BOUND-th
             # acquire must TIME OUT (the admitted window holds the last permit).

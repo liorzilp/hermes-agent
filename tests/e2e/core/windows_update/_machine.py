@@ -23,17 +23,17 @@ exactly like the real installer.
 Each machine is a fake user profile: ``USERPROFILE``/``HOME``/``LOCALAPPDATA``/``APPDATA``
 point inside it and ``HERMES_HOME`` is NOT set, so the installer and every ``hermes``
 command resolve the default ``%LOCALAPPDATA%\\hermes`` the way a real user's do. CI
-puts the profiles in ``D:\\Users`` itself (``HERMES_E2E_PROFILES_ROOT``): the same depth
-as ``C:\\Users`` (the checkout's longest path is 154 characters, so still no deeper than a
-user's profile and inside MAX_PATH), on the runner's large temp drive - windows-2025's C:
-has ~30 GB free and seven machine profiles alive at once filled it (run 52290271528,
-Errno 28). The installer also prepends its bin dir to the user PATH in HKCU; the machine
-restores that value on teardown.
+puts the profiles in ``C:\\Users`` itself (``HERMES_E2E_PROFILES_ROOT``): the checkout
+carries 159-character paths, so a profile any deeper than a real one would hit MAX_PATH
+where no user does. The installer also prepends its bin dir to the user PATH in HKCU;
+the machine restores that value on teardown.
 
 Machines run in parallel. Updates and gateway lifetimes take a job-wide lock
 (``gateway_phase``) so each journey's gateway hand-off is deterministic; installs, turns and
 everything else stay parallel. One install's update sparing another's gateway (#124659) is
-its own journey (test_update_spares_other_installs.py).
+its own journey (test_update_spares_other_installs.py). CI runs each file in its own job
+(windows-install-update-e2e.yml): with every file on one runner, journeys spent most of the
+job waiting for this lock.
 
 The suite mutates HKCU and downloads a toolchain per machine, so it only runs where
 ``HERMES_E2E_WINDOWS_INSTALL=1`` (the CI job sets it).
@@ -63,6 +63,7 @@ from tests.e2e.core.windows._helpers import (
     _decode,
     describe,
     kill_tree,
+    live_processes,
     wait_until,
 )
 from tests.fakes.fake_llm_provider import write_hermes_home
@@ -596,12 +597,9 @@ class Machine:
 
         roots = {os.path.normcase(os.path.normpath(str(p))) for p in (self.root, self.profile)}
         home = os.path.normcase(os.path.normpath(str(self.hermes_home)))
-        me = os.getpid()
         owned = []
-        for proc in psutil.process_iter():
+        for proc in live_processes(since=self.started):  # fresh handles: never a reused PID's cached one
             try:
-                if proc.pid == me or proc.create_time() < self.started - 1.0:
-                    continue
                 env = {k.upper(): v for k, v in proc.environ().items()}
                 hh = os.path.normcase(os.path.normpath(env.get("HERMES_HOME", "") or "-"))
                 blob = os.path.normcase(" ".join([proc.exe() or "", proc.cwd() or "", *proc.cmdline()]))
@@ -691,7 +689,7 @@ def new_machine(tmp_root: Path, base_url: str, *, label: str, person: str = "",
                 system_git: bool = False, base_ref: str = "") -> Machine:
     """A staged machine. Its work dir (serve.git, transcripts) lives under
     ``HERMES_E2E_MACHINE_ROOT`` (else ``tmp_root``); its user profile under
-    ``HERMES_E2E_PROFILES_ROOT`` (CI: ``D:\\Users``), named ``[<person> ]hermes-e2e-<id>``."""
+    ``HERMES_E2E_PROFILES_ROOT`` (CI: ``C:\\Users``), named ``[<person> ]hermes-e2e-<id>``."""
     sfx = uuid.uuid4().hex[:4]
     base = Path(os.environ.get("HERMES_E2E_MACHINE_ROOT") or tmp_root)
     profiles = os.environ.get("HERMES_E2E_PROFILES_ROOT")

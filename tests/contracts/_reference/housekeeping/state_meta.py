@@ -5,7 +5,8 @@ Registered onto the assembled backend as the ``state_meta`` attribute per the ap
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+import string
+from typing import Callable, Dict, Optional
 
 from persistence import ProfileScope
 from persistence.housekeeping.state_meta import StateMetaEntry
@@ -13,6 +14,13 @@ from persistence.housekeeping.state_meta import StateMetaEntry
 from ..backend import InMemoryBackend, register_repository
 
 __all__ = ["InMemoryStateMetaRepository", "state_meta_table"]
+
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _fold(text: str) -> str:
+    """ASCII letters lowered, every other character kept: the case rule of SQLite's built-in ``LIKE``."""
+    return text.translate(_ASCII_LOWER)
 
 
 def state_meta_table(backend: InMemoryBackend, scope: ProfileScope) -> dict[str, str]:
@@ -38,23 +46,46 @@ class InMemoryStateMetaRepository:
         require_key(key)
         return state_meta_table(self._backend, scope).get(key)
 
+    def get_many(self, keys: tuple[str, ...]) -> tuple[Optional[str], ...]:
+        if not keys:
+            raise ValueError("state_meta get_many requires at least one key")
+        for key in keys:
+            require_key(key)
+        table = state_meta_table(self._backend, self._backend.scope)
+        return tuple(table.get(key) for key in keys)
+
     def set(self, key: str, value: str) -> None:
         scope = self._backend.scope
         require_key(key)
         state_meta_table(self._backend, scope)[key] = value
 
+    def replace(self, key: str, expected: str, value: str) -> bool:
+        scope = self._backend.scope
+        require_key(key)
+        table = state_meta_table(self._backend, scope)
+        if table.get(key) != expected:
+            return False
+        table[key] = value
+        return True
+
+    def set_at_admission_boundary(self, key: str, encode: Callable[[int], str], *, expected: str | None = None) -> bool:
+        from .._authority import authority_state
+
+        require_key(key)
+        state = authority_state(self._backend, self._backend.scope)
+        with state.guarded():
+            if expected is not None and self.get(key) != expected:
+                return False
+            self.set(key, encode(state.snapshot["meta"].get("admissions_seq", 0)))
+            return True
+
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
         scope = self._backend.scope
         require_key(prefix)
         table = state_meta_table(self._backend, scope)
-        # Exact literal prefix (BINARY, ASCII case-sensitive), in key order: the SQLite range
-        # scan reads the BINARY PRIMARY KEY order, not insertion order; sorted() on non-surrogate
-        # str compares codepoints, which is the same order as UTF-8 bytes.
-        return tuple(
-            StateMetaEntry(key=key, value=table[key])
-            for key in sorted(table)
-            if key.startswith(prefix)
-        )
+        folded = _fold(prefix)
+        # Insertion order (``set`` on a stored key keeps its place), as the SQLite table scan reads.
+        return tuple(StateMetaEntry(key=key, value=value) for key, value in table.items() if _fold(key[:len(prefix)]) == folded)
 
 
 register_repository("state_meta", InMemoryStateMetaRepository)
