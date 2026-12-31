@@ -7390,3 +7390,579 @@ def test_a_repair_settlement_removes_an_abandoned_unfinished_request_record(tmp_
     assert not request.exists(), "the abandoned unfinished request record was left standing"
     assert default_plugins._request_outstanding(root) is False
 
+
+# ── round 19: the class cells (B19.1–B19.7) ──────────────────────────────────
+
+
+def test_an_abandonment_re_read_that_fails_is_unreadable_not_an_empty_record(tmp_path, monkeypatch):
+    """B19.1: :func:`_record_read` re-reads an unfinished record whose publication claim is free once
+    more, to tell a publisher that just finished (a complete record) from one that is gone (the empty
+    record it left). A failure of that recovery read is the record's contents unknown -- never the
+    empty record -- so a clean pass declines to replace the record that stands there and leaves it as
+    it is."""
+    import errno
+
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    marker.unlink(missing_ok=True)
+    stamp.unlink(missing_ok=True)
+    request = default_plugins._state(root, "provision-requested")
+    token_a = default_plugins._request_provisioning(root)
+    token_b = default_plugins._request_provisioning(root)  # a newer pass replaced A's request
+    assert token_a and token_b and token_b != token_a
+    completed = f"rev-4\nrepair-settled\nrequest={token_b}\n\n"
+    stamp.write_text(completed, encoding="utf-8")
+    prefix = completed[: len("rev-4\nrepair-settled\nrequest=") + 3]  # the repair's write, sampled mid-way
+    claim = default_plugins._take_claim(stamp, 1.0)  # its publication claim, held while it writes
+    assert claim is not None
+    real_text = default_plugins._state_text
+    real_live = default_plugins._publication_live
+    reads = {"text": 0, "live": 0}
+
+    def sampled_then_unreadable(path):
+        if path == stamp:
+            reads["text"] += 1
+            if reads["text"] <= 3:
+                return prefix
+            if reads["text"] == 4:  # the one recovery read fails: the repair finished, its bytes unknown
+                raise OSError(errno.EIO, "transient read failure")
+        return real_text(path)
+
+    def released_before_the_test(path):
+        if path == stamp and reads["live"] < 3:
+            reads["live"] += 1
+            if reads["live"] == 3:  # the repair's write ends between the read and the liveness test
+                default_plugins._release_claim(claim)
+        return real_live(path)
+
+    monkeypatch.setattr(default_plugins, "_state_text", sampled_then_unreadable)
+    monkeypatch.setattr(default_plugins, "_publication_live", released_before_the_test)
+    default_plugins._settle_clean(root, token_a, wait=1.0)  # A's clean settlement
+    monkeypatch.setattr(default_plugins, "_state_text", real_text)
+    monkeypatch.setattr(default_plugins, "_publication_live", real_live)
+    assert reads["text"] >= 4, "the recovery read did not run"
+    assert default_plugins._state_text(stamp) == completed, \
+        "A's clean settlement replaced the completed repair stamp whose recovery read failed"
+    assert _request_record(request) == ("rev-4", token_b), "the clean pass retired a request it did not own"
+
+    # the failure itself is the unreadable classification: _record_read raises, the collect records it
+    def unreadable(path):
+        if path == stamp:
+            raise OSError(errno.EIO, "transient read failure")
+        return real_text(path)
+
+    monkeypatch.setattr(default_plugins, "_state_text", unreadable)
+    with pytest.raises(OSError):
+        default_plugins._record_read(stamp, prefix)
+    assert isinstance(default_plugins._read_settlements(root)["settled"], OSError), \
+        "a failing abandonment re-read read as an abandoned record, not as contents unknown"
+    monkeypatch.setattr(default_plugins, "_state_text", real_text)
+    assert default_plugins.provisioning_owed("rev-4") is True
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert children == [] and installs == [], "the boot spawned over the repair's completion"
+
+
+def test_a_request_life_landing_after_the_confirming_collect_refuses_the_spawn_commit(tmp_path, monkeypatch):
+    """B19.2: the spawn a boot decision authorises is committed under the machine lock at the
+    generation the decision was taken at (:func:`_generation`) and against the settlement pair it read.
+    An entire request life -- a pass mints, a repair answers it in a stamp-only settlement and retires
+    it -- lands after the confirming collect of the second snapshot and before its second request
+    read: the snapshot agrees with itself, the commit refuses, nothing is minted, the repair's stamp
+    stands and the boot defers over it."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    stamp.unlink()  # no settlement record: the install is owed
+    marker.unlink(missing_ok=True)
+    blocker = _block_publication(monkeypatch, marker)  # the repair's marker publication fails
+    real_held = default_plugins._settlements_held
+    calls: list = []
+    landed: dict = {}
+
+    def held_then_a_request_life(root_, records_):
+        got = real_held(root_, records_)
+        calls.append(got)
+        if len(calls) == 2:  # the confirming collect: a whole request life lands after it
+            landed["mint"] = default_plugins._request_provisioning(root_)
+            landed["repair"] = default_plugins.settle_revision()
+            blocker.rmdir()
+        return got
+
+    monkeypatch.setattr(default_plugins, "_settlements_held", held_then_a_request_life)
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_settlements_held", real_held)
+    assert landed.get("repair") == default_plugins.SETTLE_PARTIAL
+    assert children == [] and installs == [], "the boot spawned over the repair settlement that landed"
+    assert not request.exists(), "the boot minted a request over the repair settlement"
+    expected = default_plugins._settled_text("rev-4", owed=True, consumed=landed["mint"])
+    assert default_plugins._state_text(stamp) == expected, \
+        "the boot removed or replaced the repair's stamp"
+    assert default_plugins._request_outstanding(root) is False
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+
+
+def test_a_marker_only_landing_inside_the_reversed_collect_refuses_the_spawn_commit(tmp_path, monkeypatch):
+    """B19.2: a marker-only repair settlement -- a pass mints b, a real repair publishes only its
+    marker (its stamp publication fails) and retires b -- lands between the reversed collect's marker
+    read and its stamp read: both collects saw the pair absent and agree. The commit re-reads the pair
+    under the machine lock and refuses; the repair's marker stands and the boot defers over it."""
+    import sys
+
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    stamp.unlink()  # no settlement record: the install is owed
+    marker.unlink(missing_ok=True)
+    blocker = _block_publication(monkeypatch, stamp)  # the repair's stamp publication fails
+    real_text = default_plugins._state_text
+    landed: dict = {}
+    who: list = []
+
+    def during(path):
+        if path == stamp and sys._getframe(1).f_code.co_name == "_settlements_held":
+            who.append(1)
+            if len(who) == 2:  # the confirming collect's stamp read: the marker-only repair lands before it
+                landed["mint"] = default_plugins._request_provisioning(root)
+                landed["repair"] = default_plugins.settle_revision()
+                blocker.rmdir()
+        return real_text(path)
+
+    monkeypatch.setattr(default_plugins, "_state_text", during)
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_state_text", real_text)
+    assert landed.get("repair") == default_plugins.SETTLE_PARTIAL
+    assert children == [] and installs == [], "the boot spawned over the marker-only repair settlement"
+    assert not request.exists(), "the boot minted a request over the repair settlement"
+    assert default_plugins._state_text(marker) == f"rev-4\nrequest={landed['mint']}\n\n", \
+        "the boot removed the repair's marker"
+    assert default_plugins._request_outstanding(root) is False
+
+
+def test_a_repair_names_a_request_whose_write_ended_before_its_liveness_test(tmp_path, monkeypatch):
+    """B19.3: a repair whose :func:`_request_state` read an unfinished request record re-reads it
+    through :func:`_record_read` before it decides: a publisher whose write ended and whose claim was
+    released in between left a complete record, which the repair names in both settlement records and
+    retires -- never a complete request it deletes without naming."""
+    import os
+
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    request.parent.mkdir(parents=True, exist_ok=True)
+    token = "0123456789abcdef"
+    claim = default_plugins._take_claim(request, 1.0)  # the pass's exclusive create: claim held
+    assert claim is not None
+    fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    os.write(fd, b"rev-4\n0123")  # the write has not ended: a partial token line
+    real_live = default_plugins._publication_live
+    finished = {"done": False}
+
+    def finish_before_the_test(path):
+        if path == request and not finished["done"]:
+            finished["done"] = True
+            os.write(fd, token[4:].encode() + b"\n\n")
+            os.close(fd)
+            default_plugins._release_claim(claim)  # the write ended: the claim is released
+        return real_live(path)
+
+    monkeypatch.setattr(default_plugins, "_publication_live", finish_before_the_test)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    monkeypatch.setattr(default_plugins, "_publication_live", real_live)
+    assert finished["done"] and not request.exists(), "the repair left the completed request standing"
+    assert default_plugins._state_text(marker) == f"rev-4\nrequest={token}\n\n", \
+        "the repair did not name the request it retired in its marker"
+    assert default_plugins._state_text(stamp) == f"rev-4\nrequest={token}\n\n", \
+        "the repair did not name the request it retired in its stamp"
+    assert default_plugins._request_outstanding(root) is False
+    assert default_plugins.provisioning_owed("rev-4") is False
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+    assert children == [] and installs == []
+
+
+def test_a_repair_leaves_an_unreadable_live_request_and_flags_it_undecided(tmp_path, monkeypatch):
+    """B19.3: a request record a publisher is writing right now (:func:`_publication_live`) is not
+    the repair's to remove even when its bytes cannot be read: the settlement names no token (it
+    cannot), carries the undecided flag bounded to the record observed, and returns obstructed; the
+    publisher's inode stays linked at the path. Once the write ends and the record is readable, the
+    next repair names and retires it."""
+    import os
+
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    request.parent.mkdir(parents=True, exist_ok=True)
+    held = default_plugins._take_claim(request, 1.0)  # the publisher's claim, held while it writes
+    assert held is not None
+    fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    os.write(fd, b"rev-4\nab")
+    inode = os.fstat(fd).st_ino
+    denied = {"denied": True}
+    _deny_read(monkeypatch, request, denied)  # the record is there but its bytes cannot be read
+    assert default_plugins._publication_live(request) is True
+
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_OBSTRUCTED, \
+        "a repair over an unreadable live request was reported as settled"
+    assert request.exists() and request.stat().st_ino == inode and os.fstat(fd).st_nlink == 1, \
+        "the repair unlinked the request record a publisher is writing"
+    fingerprint = _observed_fingerprint(request)
+    assert _undecided_fingerprint(marker) == fingerprint and _undecided_fingerprint(stamp) == fingerprint, \
+        "the records did not carry the undecided flag bounded to the live request observed"
+    assert default_plugins._request_outstanding(root) is True
+
+    os.write(fd, b"cd\n\n")  # the publisher's write ends: the token is abcd
+    os.close(fd)
+    default_plugins._release_claim(held)
+    denied["denied"] = False
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert not request.exists(), "the repair left the completed request standing"
+    assert default_plugins._state_text(marker) == "rev-4\nrequest=abcd\n\n"
+    assert default_plugins._state_text(stamp) == "rev-4\nrequest=abcd\n\n"
+    assert default_plugins._request_outstanding(root) is False
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+    assert children == [] and installs == []
+
+
+def test_an_unfinished_request_prefix_answers_no_settlement_record(tmp_path):
+    """B19.3: :func:`_request_outstanding` -- a settlement record naming the token an unfinished
+    request record's prefix happens to carry does not name the request the record will be: the
+    unfinished request still stands outstanding, as :func:`_provisioning_requested` refuses the same
+    inference."""
+    root = tmp_path / "home"
+    root.mkdir()
+    request = default_plugins._state(root, "provision-requested")
+    stamp = default_plugins._state(root, "settled")
+    request.parent.mkdir(parents=True, exist_ok=True)
+    request.write_text("rev-4\nabcdef0123456789", encoding="utf-8")  # unfinished: no terminator
+    stamp.write_text("rev-4\nrequest=abcdef0123456789\n\n", encoding="utf-8")
+    assert default_plugins._request_state(root).complete is False
+    records = default_plugins._read_settlements(root)
+    assert default_plugins._request_superseded(root, "abcdef0123456789", records) is True
+    assert default_plugins._request_outstanding(root, records) is True, \
+        "an unfinished request prefix counted as answered"
+    request.write_text("rev-4\nabcdef0123456789\n\n", encoding="utf-8")
+    assert default_plugins._request_outstanding(root) is False
+
+
+def test_a_crlf_request_record_is_complete_and_is_named_and_retired(tmp_path, monkeypatch):
+    """B19.4: a request record written by a Windows text-mode writer ends ``\\r\\n\\r\\n``; the parsers
+    normalise its newlines as :func:`_state_text` reads them, so it is the complete request it is --
+    its token unanswered, and the repair names and retires it."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    request.parent.mkdir(parents=True, exist_ok=True)
+    request.write_bytes(b"rev-4\r\nabcdef0123456789\r\n\r\n")
+    state = default_plugins._request_state(root)
+    assert state.state == "readable" and state.token == "abcdef0123456789" and state.complete is True, \
+        "a CRLF request record read as a permanently incomplete one"
+    assert default_plugins._record_complete(default_plugins._record_text_lenient(request)) is True
+    assert default_plugins._request_outstanding(root) is True
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert not request.exists(), "the repair left the CRLF request standing"
+    assert default_plugins._state_text(stamp) == "rev-4\nrequest=abcdef0123456789\n\n"
+    assert default_plugins._state_text(marker) == "rev-4\nrequest=abcdef0123456789\n\n"
+    assert default_plugins._request_outstanding(root) is False
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+    assert children == [] and installs == []
+
+
+def test_every_record_writer_writes_its_newlines_untranslated(tmp_path):
+    """B19.4: the record writers write bytes -- the text's own newlines -- never through a text-mode
+    write a platform may translate, so a record written on any platform carries the terminator
+    (:data:`_RECORD_END`) the readers test."""
+    path = tmp_path / "state" / "settled"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    default_plugins._write_atomic(path, "rev-4\nrequest=tok\n\n")
+    assert path.read_bytes() == b"rev-4\nrequest=tok\n\n"
+    other = path.with_name("repair-settled")
+    assert default_plugins._create_record(other, default_plugins._marker_text("rev-4", "tok"),
+                                          locked=True, wait=0.1) is True
+    assert other.read_bytes() == b"rev-4\nrequest=tok\n\n"
+    legacy = path.with_name("legacy-request")
+    legacy.write_bytes(b"rev-4\r\nrequest=tok\r\n\r\n")  # a record a Windows text-mode writer left
+    assert default_plugins._record_complete(default_plugins._record_text_lenient(legacy)) is True
+
+
+def test_a_live_settlement_prefix_spares_the_record_and_settles_nothing(tmp_path, monkeypatch):
+    """B19.5: a settlement record whose publication is still running (:func:`_read_settlements` marks
+    its prefix :class:`_LiveText`) says a record exists -- it is spared, and the boot defers over it --
+    and settles nothing: its prefix answers no request and carries no flag, even when it spells the
+    request's token."""
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    marker.unlink(missing_ok=True)
+    token = default_plugins._request_provisioning(root)
+    claim = default_plugins._take_claim(stamp, 1.0)
+    assert claim is not None
+    stamp.write_text(f"rev-4\nrequest={token}", encoding="utf-8")  # a write still running: no terminator
+    records = default_plugins._read_settlements(root)
+    assert default_plugins._record_live(records["settled"]) is True
+    assert default_plugins._record_mark(records["settled"]) == ("live", f"rev-4\nrequest={token}")
+    assert default_plugins._request_superseded(root, token, records) is False, \
+        "a live prefix answered the request its text happened to name"
+    assert default_plugins._undecided_standing(root, "rev-4", records) is True
+    assert default_plugins._request_outstanding(root, records) is True
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}, \
+        "the boot decided on a settlement record whose publication is still running"
+    assert children == [] and installs == [], "the boot spawned over a live prefix"
+    assert stamp.read_text(encoding="utf-8") == f"rev-4\nrequest={token}", "the live prefix was replaced"
+    assert default_plugins._request_outstanding(root) is True
+    default_plugins._release_claim(claim)
+
+
+def test_a_short_written_stamp_whose_write_fails_leaves_the_repair_unrecorded(tmp_path, monkeypatch):
+    """B19.5: a stamp writer that stopped after the complete ``request=`` line -- before the
+    terminator -- leaves a live prefix that names the token and settles nothing: a non-holder repair
+    takes no answer from it and returns unrecorded. When the writer's remaining write then fails
+    (ENOSPC) its withdrawal removes the stamp, the pass's request stands outstanding and the boot owes
+    the install."""
+    import errno
+    import os
+    import threading
+
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    real_link, real_write = os.link, os.write
+
+    def no_link(src, dst, *args, **kwargs):
+        if dst == stamp:
+            raise OSError(errno.ENOTSUP, "no hard links here")  # the exclusive-create fallback
+        return real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", no_link)
+    blocker = _block_publication(monkeypatch, stamp)  # the prior repair's stamp write fails
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_PARTIAL  # a prior marker, its stamp failed
+    blocker.rmdir()
+    assert marker.exists() and not stamp.exists()
+    token = default_plugins._request_provisioning(root)
+    payload = default_plugins._settled_text("rev-4", owed=False, consumed=token)
+    ready, resume = threading.Event(), threading.Event()
+    result: list = []
+    writer: list = []
+
+    def short_write_then_enospc():
+        result.append(default_plugins._write_settled(root, token, locked=False))
+
+    def paused_write(fd, data):
+        if writer and threading.current_thread() is writer[0] and default_plugins._names_inode(stamp, fd):
+            if not ready.is_set():
+                real_write(fd, data[: len(payload) - 2])  # the request line, not the terminator
+                ready.set()
+                assert resume.wait(20), "the stamp writer's remaining write never ran"
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(fd, data)
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", paused_write)
+    writer.append(threading.Thread(target=short_write_then_enospc))
+    writer[0].start()
+    assert ready.wait(20), "the stamp writer never paused before its terminator"
+    assert default_plugins._state_text(stamp) == payload[:-2]
+    with default_plugins._machine_lock(1.0):  # the repair is a non-holder: the lock is held elsewhere
+        assert default_plugins.settle_revision() == default_plugins.SETTLE_UNRECORDED, \
+            "the repair took the live prefix as the answer to its request"
+    assert default_plugins._state_text(stamp) == payload[:-2], "the repair replaced the live stamp"
+    resume.set()
+    writer[0].join(20)
+    assert not writer[0].is_alive(), "the stamp writer never finished"
+    monkeypatch.setattr(os, "write", real_write)
+    assert result == [False], "a settlement whose remaining write failed was reported as published"
+    assert not stamp.exists(), "the failed writer's withdrawal left its torn stamp standing"
+    assert _request_record(request) == ("rev-4", token) and default_plugins._request_outstanding(root) is True
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1 and installs == []
+
+
+def test_each_publication_has_a_temporary_file_of_its_own(tmp_path):
+    """B19.6: :func:`_temporary_for` gives every publication of a record its own temporary name -- the
+    process id and a fresh nonce -- and every writer takes its name from it."""
+    import os
+
+    stamp = tmp_path / "state" / "settled"
+    names = [default_plugins._temporary_for(stamp) for _ in range(4)]
+    assert len(set(names)) == 4, "two publications of one record shared a temporary name"
+    assert all(name.parent == stamp.parent for name in names)
+    assert all(name.name.startswith(f"{stamp.name}.{os.getpid()}.") for name in names)
+    assert all(name.name != f"{stamp.name}.{os.getpid()}.tmp" for name in names)
+
+
+def test_a_same_pid_second_publication_does_not_rewrite_a_linked_record(tmp_path, monkeypatch):
+    """B19.6: each publication of a record has its own temporary file, so a second publication of the
+    same record in the same process (a thread) neither truncates the inode the first linked into place
+    nor rewrites the record: its create declines and the first publication's bytes stand."""
+    import os
+
+    stamp = tmp_path / "state" / "settled"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    real_link = os.link
+    second: dict = {}
+
+    def link_then_second_publisher(src, dst, *args, **kwargs):
+        result = real_link(src, dst, *args, **kwargs)
+        if dst == stamp and "create" not in second:
+            second["create"] = default_plugins._create_record(stamp, "rev-4\nother\n\n", locked=True, wait=0.1)
+            second["standing"] = default_plugins._state_text(stamp)
+        return result
+
+    monkeypatch.setattr(os, "link", link_then_second_publisher)
+    assert default_plugins._create_record(stamp, "rev-4\nfirst\n\n", locked=True, wait=0.1) is True
+    assert second["create"] is False, "a second publication of the same record created over the first"
+    assert second["standing"] == "rev-4\nfirst\n\n", \
+        "a second publication of the same record rewrote the inode the first linked into place"
+    assert default_plugins._state_text(stamp) == "rev-4\nfirst\n\n"
+
+
+def test_a_clean_pass_that_loses_the_publication_claim_keeps_its_request_and_backoff(tmp_path, monkeypatch):
+    """B19.7: a clean pass whose stamp publication is declined because another publisher holds the
+    record's publication claim (and created nothing) has no settlement record of its own: it retires
+    nothing and clears no backoff -- its request stays outstanding, so the boot reads the install as
+    owed and reaches a pass that settles."""
+    import errno
+    import os
+
+    import pm.environments
+    children, installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    real_link = os.link
+
+    def no_link(src, dst, *args, **kwargs):
+        if dst == stamp:
+            raise OSError(errno.ENOTSUP, "no hard links here")  # the exclusive-create path: a claim is taken
+        return real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", no_link)
+    claim = default_plugins._take_claim(stamp, 1.0)  # another publisher's claim: no record created
+    assert claim is not None
+    token = default_plugins._request_provisioning(root)
+    default_plugins._record_failure(root)  # this pass's own backoff
+    assert counter.read_text(encoding="utf-8") == "1"
+    default_plugins._settle_clean(root, token, wait=0.2)
+    default_plugins._release_claim(claim)
+    assert not stamp.exists() and not marker.exists()
+    assert _request_record(request) == ("rev-4", token), \
+        "a clean pass with no settlement record of its own retired its request"
+    assert default_plugins._request_outstanding(root) is True
+    assert counter.read_text(encoding="utf-8") == "1", \
+        "a clean pass with no settlement record of its own cleared the backoff"
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": False, "owed": True}, \
+        "the boot did not owe the install inside the pass's backoff"
+    os.utime(counter, (1, 1))  # the backoff has expired
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1 and installs == []
+    assert _request_record(request)[1] != token, "the boot did not mint over the standing request"
+
+
+def test_a_clean_pass_declined_for_newer_evidence_still_retires_its_request(tmp_path, monkeypatch):
+    """B19.7, the obstructed-settlement resolution case: a pass whose publication is declined because
+    newer settlement evidence stands (a standing undecided flag) is the pass's own outcome -- the
+    evidence is not its to replace -- so it still retires its request and clears its backoff."""
+    import pm.environments
+    _children, _installs, stamp, marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+    stamp.unlink()
+    marker.unlink(missing_ok=True)
+    token = default_plugins._request_provisioning(root)
+    fingerprint = _observed_fingerprint(request)
+    stamp.write_text(f"rev-4\nrequest-undecided={fingerprint}\nrequest={token}\n\n", encoding="utf-8")
+    default_plugins._record_failure(root)
+    default_plugins._settle_clean(root, token, wait=1.0)
+    assert default_plugins._state_text(stamp) == f"rev-4\nrequest-undecided={fingerprint}\nrequest={token}\n\n", \
+        "the pass replaced the newer settlement evidence that stood over it"
+    assert not request.exists(), "a pass declined for newer evidence left its own request standing"
+    assert not counter.exists(), "a pass declined for newer evidence cleared no backoff"
+    assert default_plugins.provisioning_owed("rev-4") is False, \
+        "the undecided flag resolved with the request its pass retired: the revision is settled"
+
+
+def test_two_readers_testing_one_free_claim_both_see_it_free(tmp_path):
+    """N19.2: :func:`_publication_live` tests a claim with a shared lock: two readers testing one free
+    claim at once both read it free (neither sees the other's test as a publisher), while a claim a
+    publisher holds exclusively reads live."""
+    import os
+
+    path = tmp_path / "state" / "settled"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    claim = default_plugins._claim_path(path)
+    first = os.open(claim, os.O_RDWR | os.O_CREAT, 0o644)
+    second = os.open(claim, os.O_RDWR, 0o644)
+    try:
+        assert default_plugins._claim_try(first, shared=True) is True
+        assert default_plugins._claim_try(second, shared=True) is True, \
+            "a reader testing the claim saw another reader's test as a publisher"
+        assert default_plugins._claim_try(second) is False, "the shared tests let no publisher claim"
+    finally:
+        os.close(first)
+        os.close(second)
+    assert default_plugins._publication_live(path) is False
+    held = default_plugins._take_claim(path, 1.0)
+    assert held is not None
+    try:
+        assert default_plugins._publication_live(path) is True
+    finally:
+        default_plugins._release_claim(held)
+
+
+def test_an_interrupted_claim_wait_closes_its_descriptor(tmp_path, monkeypatch):
+    """N19.3: :func:`_take_claim` closes the claim descriptor it opened when its wait is interrupted:
+    no descriptor is left open for an interrupt to leak."""
+    import os
+
+    path = tmp_path / "state" / "settled"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    closed: list = []
+    real_close = os.close
+
+    def recording_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    def interrupted(fd, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(default_plugins, "_claim_try", interrupted)
+    monkeypatch.setattr(os, "close", recording_close)
+    with pytest.raises(KeyboardInterrupt):
+        default_plugins._take_claim(path, 5.0)
+    assert closed, "an interrupted claim wait leaked the claim descriptor it opened"
