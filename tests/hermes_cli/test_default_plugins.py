@@ -2208,7 +2208,9 @@ def test_a_lock_timeout_mint_without_hard_links_never_replaces_a_request_that_la
 
     def open_racing(path, flags, *args, **kwargs):
         if "token" not in interleave and os.fspath(path) == str(request) and flags & os.O_EXCL:
-            interleave["token"] = default_plugins._mint_request(root)  # the lock holder mints first
+            # a record that lands first -- a lock holder's mint over the (held) publication claim
+            interleave["token"] = "landed-first"
+            default_plugins._write_atomic(request, default_plugins._request_text("rev-2", "landed-first"))
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", open_racing)
@@ -2628,7 +2630,10 @@ def test_a_failed_exclusive_create_withdraws_only_the_record_it_created(tmp_path
         fd = real_open(path, flags, *args, **kwargs)
         if os.fspath(path) == str(request) and flags & os.O_EXCL and "fd" not in created:
             created["fd"] = fd
-            created["token"] = default_plugins._mint_request(root)  # the newer pass's record
+            # the newer pass's record: a lock holder's mint does not displace the unfinished record
+            # this exclusive create is publishing, so the newer record is published over it directly
+            created["token"] = "newer-pass"
+            default_plugins._write_atomic(request, default_plugins._request_text("rev-2", created["token"]))
         return fd
 
     def write_fails(fd, data):
@@ -8782,9 +8787,10 @@ def test_an_exclusive_create_that_lost_the_path_reports_no_token(tmp_path, monke
     replaced: dict = {}
 
     def write_replacing(fd, data):
-        if not replaced:
-            replaced["token"] = default_plugins._request_provisioning(root)  # a lock holder's replace
-        return real_write(fd, data)
+        written = real_write(fd, data)
+        if not replaced:  # the record is complete now: a lock holder's mint displaces it
+            replaced["token"] = default_plugins._request_provisioning(root)
+        return written
 
     monkeypatch.setattr(os, "write", write_replacing)
     assert default_plugins._mint_request_if_absent(root, wait=0.5) is None, \
@@ -8934,3 +8940,603 @@ def test_another_revisions_undecided_flag_does_not_decline_a_clean_pass(tmp_path
     stamp.write_text(f"rev-4\nrequest-undecided={fingerprint}\n\n", encoding="utf-8")
     records = default_plugins._read_settlements(root)
     assert default_plugins._settlement_decline(root, token, records) == default_plugins._DECLINED_EVIDENCE
+
+
+# ── round 22: one publication boundary -- a mint displaces only what it kept (B22.1–B22.11) ──
+
+
+def test_a_refused_boot_mint_whose_restore_fails_leaves_its_own_record_outstanding(tmp_path, monkeypatch):
+    """B22.1: a refusal restores the record it displaced from the bytes the mint held; a restore that
+    cannot be written leaves the mint standing rather than the installation losing the obligation it
+    replaced -- the minted token is an outstanding request all the same. The boot reports owed, and the
+    next healthy start reaches the installer over it."""
+    children, installs, stamp, _marker, root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    token_a = default_plugins._request_provisioning(root)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert _consumed_request(stamp) == token_a
+    token_b = default_plugins._request_provisioning(root)
+    kept_bytes = request.read_bytes()
+    assert _request_record(request) == ("rev-4", token_b)
+
+    real_atomic = default_plugins._write_atomic_bytes
+
+    def failing_restore(path, raw):
+        if path == request and raw == kept_bytes:
+            raise OSError(errno.EIO, "the restore cannot be written")
+        return real_atomic(path, raw)
+
+    real_mint = default_plugins._mint_request
+    minted: dict = {}
+
+    def mint_over_a_competing_create(r):
+        token = real_mint(r)
+        minted["token"] = token
+        minted["competing"] = default_plugins._mint_request_if_absent(root, wait=0.05)
+        return token
+
+    monkeypatch.setattr(default_plugins, "_write_atomic_bytes", failing_restore)
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_over_a_competing_create)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_write_atomic_bytes", real_atomic)
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+
+    assert minted["competing"] is None and minted["token"] not in (None, "", token_b)
+    assert children == [] and installs == []
+    assert _request_record(request) == ("rev-4", minted["token"]), \
+        "the refused boot mint lost the obligation it could not restore"
+    assert default_plugins._request_state(root).complete is True
+    assert default_plugins._request_state(root).refused is False
+    assert default_plugins.provisioning_owed("rev-4") is True, \
+        "an unbounded obligation was read as settled"
+
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1 and installs == []
+
+
+def test_a_refused_boot_mint_restores_the_record_though_the_kept_mirror_tore(tmp_path, monkeypatch):
+    """B22.2: the record a refusal restores is the one the mint held, not one re-read from the mirror
+    beside the path: a mirror whose copy tore (ten bytes, then EIO) leaves the displaced request B
+    standing again, complete, its token with it."""
+    children, installs, _stamp, _marker, root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    token_a = default_plugins._request_provisioning(root)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert _consumed_request(_stamp) == token_a
+    token_b = default_plugins._request_provisioning(root)
+    kept_bytes = request.read_bytes()
+
+    real_atomic = default_plugins._write_atomic_bytes
+    mirror = default_plugins._prior_path(request)
+
+    def torn_mirror(path, raw):
+        if path == mirror:  # the copy tears at ten bytes, as a filesystem without hard links can leave it
+            mirror.parent.mkdir(parents=True, exist_ok=True)
+            mirror.write_bytes(raw[:10])
+            raise OSError(errno.EIO, "the kept copy tore")
+        return real_atomic(path, raw)
+
+    real_mint = default_plugins._mint_request
+
+    def mint_over_a_competing_create(r):
+        token = real_mint(r)
+        assert default_plugins._mint_request_if_absent(root, wait=0.05) is None
+        return token
+
+    monkeypatch.setattr(default_plugins, "_write_atomic_bytes", torn_mirror)
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_over_a_competing_create)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_write_atomic_bytes", real_atomic)
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+
+    assert children == [] and installs == []
+    assert request.read_bytes() == kept_bytes, \
+        "the refusal restored the torn copy instead of the record the mint kept"
+    assert _request_record(request) == ("rev-4", token_b)
+    assert default_plugins.provisioning_owed("rev-4") is True
+
+
+def test_a_stale_kept_mirror_does_not_bring_back_a_retired_request(tmp_path, monkeypatch):
+    """B22.2: the mirror belongs to the mint that wrote it. A mirror that could not be dropped (its
+    unlink fails) still holds an older request A while B is minted and settled; a boot over the absent
+    path publishes its own request, and A does not reappear."""
+    children, installs, stamp, _marker, root, request, counter = _boot_env(tmp_path, monkeypatch)
+    token_a = default_plugins._request_provisioning(root)
+    mirror = default_plugins._prior_path(request)
+    real_unlink = Path.unlink
+
+    def deny_mirror(path, *args, **kwargs):
+        if path == mirror:
+            raise OSError(errno.EIO, "the mirror cannot be dropped")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", deny_mirror)
+    token_b = default_plugins._request_provisioning(root)
+    assert token_b and token_b != token_a
+    default_plugins._settle_clean(root, token_b, wait=1.0)
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert not request.exists() and mirror.exists(), "the stale mirror did not survive as intended"
+    assert mirror.read_text(encoding="utf-8") == default_plugins._request_text("rev-4", token_a)
+    assert not counter.exists()
+    stamp.unlink()  # nothing settled stands: the next boot is owed again
+
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1 and installs == []
+    assert _request_record(request)[1] not in ("", token_a, token_b), \
+        "the stale mirror's record was restored as if this mint had displaced it"
+    assert default_plugins.provisioning_owed("rev-4") is True
+
+
+def test_a_lockless_publisher_publishing_a_request_is_not_displaced(tmp_path, monkeypatch):
+    """B22.2/B22.3: a lockless publisher's record that is still being written when a mint looks is not
+    the mint's to displace -- the mint publishes nothing and the boot's decision is taken again -- so
+    the writer's completed record stands with the token it returns, never replaced by the minted record
+    or its preserved prefix."""
+    import os
+    children, installs, _stamp, _marker, root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "link", lambda *a, **kw: (_ for _ in ()).throw(
+        OSError(errno.ENOTSUP, "no hard links here")))  # the exclusive create: a claimed publication
+    real_write = os.write
+    seen: dict = {}
+
+    def write_the_boot_looks(fd, payload):
+        if "boot" not in seen:
+            seen["prefix"] = real_write(fd, payload[:5])  # the record is incomplete, its claim held
+            seen["boot"] = default_plugins.step_install_default_plugins()
+            return seen["prefix"]
+        return real_write(fd, payload)
+
+    monkeypatch.setattr(os, "write", write_the_boot_looks)
+    token = default_plugins._mint_request_if_absent(root, wait=1.0)
+    monkeypatch.setattr(os, "write", real_write)
+    assert token, "the exclusive create published no request"
+    assert seen["boot"] == {"ok": True, "owed": True}, \
+        "the boot committed over a publication still in progress"
+    assert children == []
+    assert _request_record(request) == ("rev-4", token), \
+        "the lockless writer's completed record did not stand, or its prefix was restored over it"
+    assert default_plugins._request_state(root).complete is True
+
+    token_boot = None
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    assert len(children) == 1 and installs == []
+    token_boot = _request_record(request)[1]
+    assert token_boot not in ("", token)
+    assert default_plugins.provisioning_owed("rev-4") is True
+
+
+def test_a_hard_link_create_that_lost_the_path_reports_no_token(tmp_path, monkeypatch):
+    """B22.3: the hard-link branch of the lockless mint verifies the inode it linked is the record that
+    stands: a lock holder's replace that takes the path away after the link leaves the token naming no
+    record, so the mint reports None and the standing record is the replacement's."""
+    import os
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    request.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    real_link = os.link
+    holder: dict = {}
+
+    def link_then_replace(source, target, *args, **kwargs):
+        result = real_link(source, target, *args, **kwargs)
+        if not holder and Path(target) == request:
+            holder["token"] = default_plugins._mint_request(root)  # a lock holder's mint over the link
+        return result
+
+    monkeypatch.setattr(os, "link", link_then_replace)
+    assert default_plugins._mint_request_if_absent(root, wait=0.05) is None, \
+        "a hard-link create that lost the path reported a token that names no record"
+    assert holder["token"] and _request_record(request) == ("rev-4", holder["token"])
+
+
+def test_a_repair_that_settles_the_speculative_mint_is_not_rolled_back(tmp_path, monkeypatch):
+    """B22.4: a repair that could not take the machine lock (the boot holds it) reads the boot's fresh
+    token, names it in both records and returns recorded. The boot's commit then sees the state moved
+    and the mint answered: the mint stands -- the obligation is spent -- instead of being rolled back
+    from under the repair that named it."""
+    children, installs, stamp, marker, root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    token_b = default_plugins._request_provisioning(root)
+    real_mint = default_plugins._mint_request
+    seen: dict = {}
+
+    def mint_then_repair(r):
+        token = real_mint(r)
+        # the machine lock is this thread's already: a second `_file_lock` on a fresh token is contention
+        seen["repair"] = default_plugins.settle_revision()
+        seen["token"] = token
+        return token
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_then_repair)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    assert seen["repair"] == default_plugins.SETTLE_RECORDED
+    assert _consumed_request(stamp) == seen["token"] and _consumed_request(marker) == seen["token"]
+    assert _request_record(request) == ("rev-4", seen["token"]), \
+        "the refusal rolled back the mint the completed repair had named"
+    assert token_b not in (seen["token"],)
+    assert default_plugins.provisioning_owed("rev-4") is False
+    assert len(children) == 1 and installs == []
+
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+    assert children == [] and installs == []
+
+
+def test_a_refused_boot_mint_withdraws_its_record_without_reading_it(tmp_path, monkeypatch):
+    """B22.5: a refusal establishes that the record at the path is the mint's own by the inode it wrote,
+    not by reading it again: a record that cannot be read after the mint (EIO) is still withdrawn, so a
+    refused token is never left as an outstanding obligation over the settlement that refused it."""
+    children, installs, stamp, marker, root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    real_mint = default_plugins._mint_request
+    minted: dict = {}
+
+    def repair_then_mint(r):
+        minted["repair"] = default_plugins.settle_revision()  # the pair moves under the commit
+        token = real_mint(r)
+        minted["token"] = token
+        return token
+
+    monkeypatch.setattr(default_plugins, "_mint_request", repair_then_mint)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    assert minted["repair"] == default_plugins.SETTLE_RECORDED and minted["token"] not in (None, "")
+    assert children == [] and installs == []
+    assert not request.exists(), "the refused mint's record stood as an ordinary obligation"
+    assert default_plugins._request_outstanding(root) is False
+    assert default_plugins.provisioning_owed("rev-4") is False
+
+    # The same refusal with the read denied after the mint and the unlink denied too: the record is
+    # marked refused by the inode the mint wrote, and no later boot reads its token as outstanding.
+    real_read = Path.read_bytes
+
+    def deny_request_reads(path):
+        if path == request and minted.get("armed"):
+            raise OSError(errno.EIO, "the request record cannot be read")
+        return real_read(path)
+
+    real_unlink = Path.unlink
+
+    def deny_request_unlink(path, *args, **kwargs):
+        if path == request and minted.get("armed"):
+            raise OSError(errno.EIO, "the record cannot be withdrawn")
+        return real_unlink(path, *args, **kwargs)
+
+    def repair_then_mint_and_deny(r):
+        minted["repair"] = default_plugins.settle_revision()  # the pair moves under the commit
+        token = real_mint(r)
+        minted["armed"] = True  # the record cannot be read back, nor withdrawn, from here on
+        minted["token"] = token
+        return token
+
+    stamp.unlink()
+    marker.unlink()
+    minted.clear()
+    monkeypatch.setattr(default_plugins, "_mint_request", repair_then_mint_and_deny)
+    monkeypatch.setattr(Path, "unlink", deny_request_unlink)
+    monkeypatch.setattr(Path, "read_bytes", deny_request_reads)
+    assert default_plugins.step_install_default_plugins()["owed"] is True
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    monkeypatch.setattr(Path, "read_bytes", real_read)
+    assert children == [] and installs == []
+    assert _request_record(request) == ("rev-4", minted["token"])
+    assert default_plugins._request_state(root).refused is True, \
+        "a record that could not be read back was left unmarked as a refused mint"
+    assert default_plugins._request_outstanding(root) is False
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True}
+    assert children == []
+
+
+def test_a_refused_mint_is_no_obligation_to_any_reader(tmp_path, monkeypatch):
+    """B22.5: a refused mint is inert everywhere an obligation is read: not outstanding, not the pass's
+    current record, nothing to retire, and a clean pass over it is not in force -- while a pass that
+    minted nothing over it owns nothing (the refused record is no other pass's outcome)."""
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    request.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    token = default_plugins._request_provisioning(root)
+    request.write_text(default_plugins._request_text("rev-4", token, refused=True), encoding="utf-8")
+    assert default_plugins._request_outstanding(root) is False
+    assert default_plugins._request_is_current(root, token) is False, \
+        "a refused mint confirmed a pass's ownership"
+    assert default_plugins._retire_request(root, token) is False, \
+        "a refused mint was retired as a pass's obligation"
+    assert request.exists()
+    assert default_plugins._newer_outcome_state(root, None) == default_plugins._NEWER_NONE, \
+        "a refused mint standing over a pass that minted nothing read as another pass's outcome"
+    stamp = default_plugins._state(root, "settled")
+    stamp.write_text(default_plugins._settled_text("rev-4", owed=False, consumed="0123456789abcdef"))
+    records = default_plugins._read_settlements(root)
+    assert default_plugins._settlement_decline(root, token, records) == default_plugins._DECLINED_EVIDENCE, \
+        "a refused mint's own pass was read as in force over a newer settlement"
+
+
+def test_a_repair_that_cannot_read_the_request_unlinks_no_absent_pathname(tmp_path, monkeypatch):
+    """B22.6: the repair's unreadable-request branch removes only a record it found: a transient EIO on
+    an absent pathname leaves the re-read absent, and the repair then unlinks nothing -- the check and
+    the unlink are not two operations over a pathname a lockless writer can create between them."""
+    import os
+
+    import pm.environments
+    _children, _installs, stamp, _marker = _repair_settlement_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    root = Path(pm.environments.dependency_home_root())
+    request = default_plugins._state(root, "provision-requested")
+    real_state = default_plugins._request_state
+
+    def first_read_fails(r):
+        if r == root and not seen:
+            seen.append("EIO")
+            raise OSError(errno.EIO, "transient read failure")
+        return real_state(r)
+
+    seen: list = []
+    real_unlink = Path.unlink
+
+    def unlink_creates(path, *args, **kwargs):
+        if path == request and not request.exists():
+            seen.append(default_plugins._mint_request_if_absent(root, wait=0.05))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(default_plugins, "_request_state", first_read_fails)
+    monkeypatch.setattr(Path, "unlink", unlink_creates)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    monkeypatch.setattr(default_plugins, "_request_state", real_state)
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert seen == ["EIO"], \
+        "the repair unlinked a pathname it had just found absent"
+    assert _settlement_record(stamp) == "rev-4" and _consumed_request(stamp) == ""
+
+
+def test_an_unverifiable_undecided_flag_is_no_evidence_to_retire_a_request(tmp_path, monkeypatch):
+    """B22.7: a flag whose standing cannot be verified is uncertainty, not durable evidence: a clean pass
+    over it publishes nothing, retires nothing and keeps the backoff, and the request it could not
+    prove superseded stands. Verified as no longer holding, the flag resolves and the pass settles."""
+    import os
+    _children, _installs, stamp, _marker, root, request, counter = _boot_env(tmp_path, monkeypatch)
+    token_a = default_plugins._request_provisioning(root)
+    fingerprint = _observed_fingerprint(request)
+    stamp.write_text(default_plugins._settled_text("rev-4", owed=False, undecided=fingerprint),
+                     encoding="utf-8")
+    token_b = default_plugins._request_provisioning(root)
+    assert fingerprint != _observed_fingerprint(request), "the flag still held: the cell proves nothing"
+    default_plugins._record_failure(root)
+    assert counter.read_text(encoding="utf-8") == "1"
+    records = default_plugins._read_settlements(root)
+    real_stat = os.stat
+
+    def stat_denied(path, *args, **kwargs):
+        if Path(path) == request:
+            raise OSError(errno.EIO, "the request record cannot be stat-ed")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat_denied)
+    assert default_plugins._settlement_decline(root, token_b, records) == \
+        default_plugins._DECLINED_UNSETTLED, \
+        "an unverifiable undecided flag was durable evidence to retire a request by"
+    default_plugins._settle_clean(root, token_b, wait=1.0)
+    monkeypatch.setattr(os, "stat", real_stat)
+    assert _request_record(request) == ("rev-4", token_b), \
+        "the pass retired a request on an unverifiable flag"
+    assert counter.read_text(encoding="utf-8") == "1", \
+        "the pass cleared the backoff on an unverifiable flag"
+    assert default_plugins._undecided_standing(root, "rev-4") is False
+
+    default_plugins._settle_clean(root, token_b, wait=1.0)
+    assert not request.exists() and _consumed_request(stamp) == token_b
+    assert not counter.exists()
+    assert token_a not in (token_b, "")
+
+
+def test_a_clean_pass_over_an_obsolete_marker_clears_its_backoff(tmp_path, monkeypatch):
+    """B22.8: a clean pass whose request the marker cannot name -- the repair-settled marker left naming
+    an older request -- still clears the backoff its own failed pass recorded: a newly created profile
+    is provisioned instead of being held back by an obsolete counter, with no I/O fault anywhere."""
+    children, installs, stamp, marker, root, request, counter = _boot_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(default_plugins, "install_defaults_all_homes",
+                        lambda **kwargs: {"owed": ["home"]})
+    default_plugins.install_and_record(wait=0.1)
+    assert counter.read_text(encoding="utf-8") == "1"
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    assert _consumed_request(marker) and _consumed_request(stamp)
+
+    monkeypatch.setattr(default_plugins, "install_defaults_all_homes", lambda **kwargs: {"owed": []})
+    default_plugins.install_and_record(wait=0.1)
+    assert not request.exists()
+    assert _consumed_request(marker) != _consumed_request(stamp), \
+        "the cell did not leave a marker naming another request"
+    assert not counter.exists(), "the clean pass kept an obsolete backoff"
+    assert default_plugins.provisioning_owed("rev-4") is False
+    children.clear()
+    assert default_plugins.spawn_install(home=root) is True, \
+        "a newly created profile was held back by the obsolete counter"
+    assert len(children) == 1 and installs == []
+
+
+def test_a_live_settlement_does_not_hide_another_passs_request(tmp_path, monkeypatch):
+    """B22.9: the request record is read before the settlement pair's live prefixes are weighed: with a
+    settlement being published right now and a request record naming another pass's token, the outcome
+    over the older pass is the settled one -- its failure never grows the newer pass's counter."""
+    _children, _installs, stamp, _marker, root, request, counter = _boot_env(tmp_path, monkeypatch)
+    token_a = default_plugins._request_provisioning(root)
+    token_b = default_plugins._request_provisioning(root)
+    default_plugins._end_failed_pass(root, token_b, wait=1.0)
+    assert counter.read_text(encoding="utf-8") == "1"
+    claim = default_plugins._take_claim(stamp, 1.0)  # a publisher writing the stamp right now
+    assert claim is not None
+    stamp.write_text("rev-4\n", encoding="utf-8")  # a live prefix: no flags, no token yet
+    try:
+        assert default_plugins._newer_outcome_state(root, token_a) == default_plugins._NEWER_SETTLED, \
+            "a live settlement record hid another pass's standing request from the classifier"
+        default_plugins._end_failed_pass(root, token_a, wait=1.0)
+        assert counter.read_text(encoding="utf-8") == "1", \
+            "an older failed pass grew a newer pass's failure backoff"
+    finally:
+        default_plugins._release_claim(claim)
+    assert _request_record(request) == ("rev-4", token_b)
+
+
+def test_a_failed_pass_survives_a_transient_request_read_error(tmp_path, monkeypatch):
+    """B22.10: the outcome classification reads the request record once more when the first read fails,
+    so a transient read error is not uncertainty: (a) a newer pass's standing record is still seen, and
+    the older pass records no counter over it; (b) an older plain settlement pair over the pass's own
+    request is invalidated once, and the pass records its backoff."""
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    stamp = default_plugins._state(root, "settled")
+    marker = default_plugins._state(root, "repair-settled")
+    counter = root / "cache" / "left-core-default-plugins.failed"
+    request.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+
+    # (a) no settlement records, B standing with counter 1: A's failure leaves the counter at 1.
+    token_a = default_plugins._request_provisioning(root)
+    token_b = default_plugins._request_provisioning(root)
+    default_plugins._end_failed_pass(root, token_b, wait=1.0)
+    assert counter.read_text(encoding="utf-8") == "1"
+    faults = {"left": 1}
+    real_read = Path.read_bytes
+
+    def read_once_denied(path):
+        if path == request and faults["left"]:
+            faults["left"] -= 1
+            raise OSError(errno.EIO, "transient read failure")
+        return real_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_once_denied)
+    default_plugins._end_failed_pass(root, token_a, wait=1.0)
+    monkeypatch.setattr(Path, "read_bytes", real_read)
+    assert faults["left"] == 0 and counter.read_text(encoding="utf-8") == "1", \
+        "a transient request-read error grew a newer pass's backoff"
+
+    # (b) an older plain settlement pair stands, a fresh request is minted over it and fails.
+    counter.unlink()
+    stamp.write_text("rev-4\n\n", encoding="utf-8")
+    marker.write_text("rev-4\n\n", encoding="utf-8")
+    token_c = default_plugins._request_provisioning(root)
+    faults["left"] = 1
+    monkeypatch.setattr(Path, "read_bytes", read_once_denied)
+    default_plugins._end_failed_pass(root, token_c, wait=1.0)
+    monkeypatch.setattr(Path, "read_bytes", real_read)
+    assert faults["left"] == 0
+    assert counter.read_text(encoding="utf-8") == "1", \
+        "a transient request-read error left the failed pass without its own backoff"
+    assert not stamp.exists() and not marker.exists(), \
+        "the failed pass left an older plain settlement standing over its own request"
+
+
+def test_a_failed_pass_that_could_not_take_the_lock_confirms_no_request_record(tmp_path, monkeypatch):
+    """B22.10: threaded. B stands and is about to fail; a boot's speculative mint C is in the window, so
+    B's failure publication times out on the machine lock, reads the request record naming C and cannot
+    confirm it; the boot refuses and restores B. B recorded its own backoff regardless: the counter is
+    there and the next healthy start respects it."""
+    import threading
+
+    from concurrent.futures import ThreadPoolExecutor
+    children, installs, _stamp, _marker, root, request, counter = _boot_env(tmp_path, monkeypatch)
+    token_b = default_plugins._request_provisioning(root)
+    real_mint = default_plugins._mint_request
+    seen: dict = {}
+
+    def mint_while_b_fails(r):
+        token = real_mint(r)
+        seen["token"] = token
+        with ThreadPoolExecutor(1) as pool:  # B's failure publication waits on the machine lock this
+            seen["failure"] = pool.submit(default_plugins._end_failed_pass, root, token_b, wait=0.01).result(10)
+        seen["competing"] = default_plugins._mint_request_if_absent(root, wait=0.05)
+        return token
+
+    monkeypatch.setattr(default_plugins, "_mint_request", mint_while_b_fails)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    monkeypatch.setattr(default_plugins, "_mint_request", real_mint)
+    assert seen["competing"] is None and seen["token"] not in (None, "", token_b)
+    assert children == [] and installs == []
+    assert _request_record(request) == ("rev-4", token_b), "the refusal did not restore B"
+    assert counter.exists() and counter.read_text(encoding="utf-8") == "1", \
+        "the failed pass that could not take the lock recorded no backoff of its own"
+
+    children.clear()
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "spawned": False, "owed": True}
+    assert children == [] and installs == []
+    assert threading.current_thread() is not None
+
+
+def test_a_claim_without_any_kernel_lock_module_fails_closed(tmp_path, monkeypatch):
+    """B22.11: with neither locking module importable the claim cannot be tried: it answers an OSError
+    its callers already handle -- a publication that cannot be claimed declines, and the machine lock
+    reports contention -- instead of raising ModuleNotFoundError out of the boot step or a repair."""
+    import sys
+
+    from hermes_cli import auth
+    children, installs, stamp, _marker, _root, request, _counter = _boot_env(tmp_path, monkeypatch)
+    stamp.write_text("rev-4\n", encoding="utf-8")
+    default_plugins._claim_path(stamp).touch()
+    monkeypatch.setattr(auth, "fcntl", None)
+    monkeypatch.setattr(auth, "msvcrt", None)
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", None)
+    assert default_plugins.step_install_default_plugins() == {"ok": True, "owed": True}
+    assert default_plugins.settle_revision() in (
+        default_plugins.SETTLE_RECORDED, default_plugins.SETTLE_PARTIAL, default_plugins.SETTLE_UNRECORDED)
+    assert default_plugins._take_claim(stamp, 0.05) is None
+    with pytest.raises(TimeoutError):
+        with default_plugins._machine_lock(0.05):
+            pass
+    assert children == [] and installs == []
+    assert set(request.parent.iterdir()) is not None
+
+
+def test_a_mint_that_displaced_a_record_the_decision_never_judged_is_refused(tmp_path, monkeypatch):
+    """N22.1: the expected-request comparison. A decision taken over an absent request record whose mint
+    displaced another pass's record (which landed between the decision and the mint) is refused and the
+    displaced record stands again -- the comparison is what tells the mint it replaced what it never
+    judged."""
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    request.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    observed = default_plugins._read_settlements(root)
+    stood = {name: None for name in default_plugins._SETTLEMENTS}
+    judged = default_plugins._request_generation(default_plugins._ProvisionRequest("absent"))
+    token_b = default_plugins._request_provisioning(root)  # another pass's record, minted after the decision
+    assert _request_record(request) == ("rev-4", token_b)
+    assert default_plugins._commit_conditional_spawn(root, stood=stood, observed=observed,
+                                                    expected_request=judged) is False, \
+        "the mint committed over a request record the decision never judged"
+    assert _request_record(request) == ("rev-4", token_b), \
+        "the displaced record did not stand again after the refusal"
+    assert not default_plugins._state(root, "settled").exists()
+
+
+def test_a_repair_that_cannot_read_the_request_names_it_through_the_reread(tmp_path, monkeypatch):
+    """N22.1: the unreadable-request re-read of the repair. A request record that cannot be read at the
+    repair's first look is read again under the machine lock, named in both records and retired: the
+    reread is what turns an unreadable request into a named, discharged one."""
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    stamp = default_plugins._state(root, "settled")
+    marker = default_plugins._state(root, "repair-settled")
+    request.parent.mkdir(parents=True)
+    import pm.environments
+    monkeypatch.setattr(pm.environments, "dependency_home_root", lambda: root)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    token = default_plugins._request_provisioning(root)
+    real_state = default_plugins._request_state
+    seen: list = []
+
+    def first_read_fails(r):
+        if not seen:
+            seen.append("EIO")
+            raise OSError(errno.EIO, "transient read failure")
+        return real_state(r)
+
+    monkeypatch.setattr(default_plugins, "_request_state", first_read_fails)
+    assert default_plugins.settle_revision() == default_plugins.SETTLE_RECORDED
+    monkeypatch.setattr(default_plugins, "_request_state", real_state)
+    assert seen == ["EIO"]
+    assert _consumed_request(stamp) == token and _consumed_request(marker) == token, \
+        "the repair that could not read the request named it to no record"
+    assert not request.exists()
