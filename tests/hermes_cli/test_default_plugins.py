@@ -8426,6 +8426,25 @@ def test_the_spawn_commit_refuses_a_pair_that_moved_without_a_generation_mark(tm
     assert marker.read_text(encoding="utf-8") == "rev-4\n\n"
 
 
+def test_the_spawn_commit_refuses_a_request_that_moved_without_a_generation_mark(tmp_path, monkeypatch):
+    """The conditional commit's request-generation guard alone (B20.1 class): a request that moved
+    since the decision (another token written, neither record nor generation mark changed) refuses
+    the commit; the moved request stands and nothing is minted."""
+    root = tmp_path / "home"
+    request = default_plugins._state(root, "provision-requested")
+    request.parent.mkdir(parents=True)
+    monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-4")
+    generation = default_plugins._generation(root)
+    snapshot = default_plugins._Snapshot(
+        default_plugins._read_settlements(root),
+        default_plugins._request_generation(default_plugins._read_request(root)))
+    default_plugins._write_atomic(request, "rev-4\nnewtoken00000000\n\n")
+    assert default_plugins._mint_request_and_unlink_settlement(
+        root, at_generation=generation, expected_records=snapshot) is False
+    assert _request_record(request) == ("rev-4", "newtoken00000000"), \
+        "the commit replaced a request that moved since the decision"
+
+
 def test_the_spawn_commit_refuses_a_generation_only_move(tmp_path, monkeypatch):
     """The conditional commit's generation guard alone (B20.1 class): a transition that only announced
     itself (a generation mark, neither record nor request changed) refuses the commit; nothing is
