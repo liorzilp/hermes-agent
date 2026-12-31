@@ -9064,6 +9064,9 @@ def test_a_stale_kept_mirror_does_not_bring_back_a_retired_request(tmp_path, mon
     assert len(children) == 1 and installs == []
     assert _request_record(request)[1] not in ("", token_a, token_b), \
         "the stale mirror's record was restored as if this mint had displaced it"
+    assert not mirror.exists() or mirror.read_text(encoding="utf-8") != \
+        default_plugins._request_text("rev-4", token_a), \
+        "a stale mirror still holds an older request beside the mint (it belongs to the mint that wrote it)"
     assert default_plugins.provisioning_owed("rev-4") is True
 
 
