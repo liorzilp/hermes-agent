@@ -117,12 +117,17 @@ reports no token. A settlement-path removal compares liveness (:func:`_unlink_re
 publisher holds the claim on stands), and an unreadable request is re-read under the lock before it is
 judged or removed -- and a record the re-read finds absent is removed by nothing (the check and the
 unlink are not two operations over a pathname a lockless writer can create between them). A failed
-pass decides its outcome once, from one classification (:func:`_newer_outcome_state`: settled,
-unfinished, or its own) over one read of the request record and the pair -- the request record read
-before a live settlement publication is weighed, one read repeated when it fails (a transient error
-is not uncertainty), and a pass that could not take the machine lock records its own backoff rather
-than assume a request record naming another pass is settled. Ownership is *established*, never
-assumed: ownership unknown leaves a settlement unsettled (:func:`_settlement_decline`), an absent
+pass decides its outcome once, from one classification (:func:`_newer_outcome_detail`: settled,
+unfinished, undecided or its own, with the token of the record the verdict rests on) over one read of
+the request record and the pair -- the request record read before a live settlement publication is
+weighed, one read repeated when it fails (a transient error is not uncertainty), and a pass that
+could not take the machine lock records its own backoff rather than assume a request record naming
+another pass is settled. Failure backoff is *owned*: the request token in ``.failed.owner`` owns the
+counter (:func:`_record_failure`), so an older pass never grows or resets a newer pass's counter, a
+pass that minted nothing (its mint declined over a record it did not publish) still owns the failure
+over the settlement pair it observed before its pass (:func:`_settlement_is_stood`), and a clean pass
+clears only the counter its own generation owns (:func:`_clear_backoff`). Ownership is *established*,
+never assumed: ownership unknown leaves a settlement unsettled (:func:`_settlement_decline`), an absent
 request record names no pass while a settlement record names another generation's token
 (:func:`_request_is_current`), a refused mint is inert to every reader, and an undecided flag counts
 only on a record that could be this revision's and only while it can be verified as still standing.
@@ -373,7 +378,9 @@ def _settle_lock(wait: float):
     depth-only fallback excludes no other process, so it is no machine lock) yields False: the caller
     then writes only where it cannot displace a settlement record -- a record that stands is left
     exactly as it is, and nothing is retired or deleted (:func:`_publish_record`) -- rather than hold a
-    start or a repair tail on a running install. A conditional spawn commit refuses without it."""
+    start or a repair tail on a running install. A conditional spawn commit refuses without it. A
+    section this thread already holds is recorded (:func:`_machine_lock_held`), so a publication inside
+    it knows the lock is taken and never reacquires it (the lock file refuses the same thread)."""
     from hermes_cli import auth
 
     if not auth._file_lock_kernel_backend():
@@ -388,10 +395,44 @@ def _settle_lock(wait: float):
                      exc_info=True)
         yield False
         return
+    _MACHINE_SECTIONS.depth = getattr(_MACHINE_SECTIONS, "depth", 0) + 1
     try:
         yield True
     finally:
+        _MACHINE_SECTIONS.depth -= 1
         lock.__exit__(*sys.exc_info())
+
+
+#: The machine-lock sections this thread took (:func:`_settle_lock`): the *depth* of the sections it is
+#: inside, and the *wait* budget of the pass it is running (:func:`_pass_wait`). The lock file's holder is
+#: per-call (a section is not reentrant: a second section of the same thread waits on the lock like any
+#: other), so a publication that runs inside a section asks these instead of taking the lock again.
+_MACHINE_SECTIONS = threading.local()
+
+
+def _machine_lock_held() -> bool:
+    """Whether this thread is inside a machine-lock section it took itself (:func:`_settle_lock`)."""
+    return getattr(_MACHINE_SECTIONS, "depth", 0) > 0
+
+
+@contextmanager
+def _pass_wait(wait: float):
+    """The wait budget of the pass whose sections run inside this: every exceptional wait the pass's
+    publications take (a publication claim, a failed create's withdrawal) draws on the pass's own wait
+    (:func:`_wait_budget`) rather than on the module default."""
+    previous = getattr(_MACHINE_SECTIONS, "wait", None)
+    _MACHINE_SECTIONS.wait = wait
+    try:
+        yield wait
+    finally:
+        _MACHINE_SECTIONS.wait = previous
+
+
+def _wait_budget() -> float:
+    """The wait a publication's own exceptional section may spend: the running pass's wait when a pass
+    set one (:func:`_pass_wait`), :data:`_STATE_LOCK_WAIT` otherwise."""
+    wait = getattr(_MACHINE_SECTIONS, "wait", None)
+    return _STATE_LOCK_WAIT if wait is None else wait
 
 
 # ── detached child: first start, profile create ──────────────────────────────
@@ -902,7 +943,7 @@ def _undecided_state(root: Path, fingerprint: str) -> Optional[bool]:
                 return False
             except OSError:  # still unreadable: its precedence over the settlement is still undecided
                 if attempt:
-                    return True
+                    return None  # cannot be verified now: not evidence that the flag still stands
                 continue
             return False  # readable (or gone): the request record itself decides its precedence
     return fingerprint == f"{observed.st_ino}:{observed.st_mtime_ns}:{observed.st_size}"
@@ -1193,7 +1234,8 @@ def _request_provisioning(root: Path, wait: float = _STATE_LOCK_WAIT) -> Optiona
     the request the holder may be retiring is never replaced under it."""
     with _settle_lock(wait) as locked:
         if locked:
-            token = _mint_request(root)
+            with _pass_wait(wait):  # a publication's own exceptional waits draw on this pass's budget
+                token = _mint_request(root)
             _drop_prior(_state(root, _PROVISION_REQUESTED))
             return token
         logger.debug("default plugins: machine lock busy; recording the provisioning request only if none stands")
@@ -1213,7 +1255,10 @@ def _prior_path(path: Path) -> Path:
     """Where a mint keeps the request record it replaces (:data:`_REQUEST_PRIOR_SUFFIX`), beside it: a
     mirror of the record the last preserving mint displaced. The copy a refusal restores is the one the
     mint holds (:class:`_KeptRequest`); this file is that record's durable copy, rewritten whole for
-    every mint (:func:`_preserve_request`) and let go only when its mint stands (:func:`_drop_prior`)."""
+    every mint (:func:`_preserve_request`) and let go when its mint stands or when a refusal has
+    restored the record from the bytes it held (:func:`_drop_prior`). A mirror whose write or removal
+    fails, or which a mint that found nothing displaced leaves behind, is an orphan: no reader decides
+    anything by it -- a restore reads the bytes held, never this file."""
     return path.with_name(path.name + _REQUEST_PRIOR_SUFFIX)
 
 
@@ -1251,6 +1296,14 @@ class _KeptRequest(NamedTuple):
     unread: bool = False
 
 
+class _Created(NamedTuple):
+    """A create's answer (:func:`_create_request_if_absent`): the record it published stands at the
+    path, and ``ident`` is that record's device and inode as the create itself saw it -- taken from the
+    file or descriptor the create wrote, never from a second stat of the path (a stat that fails while
+    the record stands is no reason to disown a record this pass published)."""
+    ident: Optional[tuple]
+
+
 class _MintedToken(str):
     """The token a mint published: a string -- it compares, formats and hashes as the token every
     record names -- carrying what the mint knows of the record it wrote: ``kept`` (what it found at the
@@ -1275,30 +1328,63 @@ def _preserve_request(path: Path) -> _KeptRequest:
     Three answers, told apart:
     * nothing stands there (no record): ``state`` None -- the mint creates its own record and replaces
       nothing, so a lockless publisher's request created in the window is never displaced;
-    * a record stands that another publisher is writing right now (incomplete, its publication claim
-      held: :func:`_record_read`): ``displaceable`` False -- a mint that may not displace a record does
-      not mint at all rather than replace what a refusal could not restore;
-    * a record stands and is preserved: ``state`` it, ``raw`` its bytes. A record that stands but cannot
-      be read is preserved as *unread* (``unread`` True, no bytes): the mint replaces it, and a refusal
-      keeps the mint standing rather than withdraw it, so the obligation the unreadable record was is
-      never destroyed.
+    * a record stands and is preserved: ``state`` it, ``raw`` its bytes. A record that another
+      publisher is writing right now (incomplete, its publication claim held: :func:`_publication_live`)
+      is ``displaceable`` False -- a mint that may not displace a record does not mint at all rather
+      than replace what a refusal could not restore. An incomplete record whose claim has gone free is
+      read again before it is kept: a writer that finished between the read and the claim test
+      completed its record, and a completed record is never kept as its prefix. A record that stands
+      but cannot be read is preserved as *unread* (``unread`` True, no bytes): the mint replaces it,
+      and a refusal keeps the mint standing rather than withdraw it, so the obligation the unreadable
+      record was is never destroyed;
+    * a read that fails: it is tried once more before the record is given up, and what stands is then
+      established by the path itself (:func:`_path_stands`: an absent path holds nothing, so the mint
+      creates its own record; a path that stands and is being published right now is not displaced; a
+      record that is there and cannot be read is kept *unread*);
+    * an incomplete record whose claim stays free through three reads is abandoned: it is kept as it
+      stands (its prefix is the record) and the mint replaces it like any other record it read.
 
-    Never raises."""
+    A path that reads absent clears a leftover mirror: no record stands there for a mint to displace,
+    so the copy belongs to no mint. Never raises."""
     backup = _prior_path(path)
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
+    raw: Optional[bytes] = None
+    record: Optional[_ProvisionRequest] = None
+    absent = False
+    for attempt in (0, 1, 2):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            absent = True
+            break
+        except OSError:
+            raw = None
+            if not attempt:
+                continue  # a read that failed once is looked at again before the record is given up
+            break
+        record = _request_record_of(raw)
+        if record.state != "readable" or record.complete:
+            break  # a complete record, or bytes that are no prefix of any: kept as it stands
+        if _publication_live(path):
+            return _KeptRequest(record, raw, False)  # a publisher is writing it right now: not displaced
+        if attempt == 2:
+            break  # three reads of the same incomplete record with its claim free: an abandoned one
+        # the claim has gone free: read again -- the writer may have finished the record since the read
+    if absent:
         try:
             backup.unlink(missing_ok=True)  # no record stands: a leftover mirror belongs to no mint
         except OSError:
             logger.debug("default plugins: could not clear the kept request record %s", backup, exc_info=True)
         return _KeptRequest(None)
-    except OSError:
+    if raw is None:
+        if not _path_stands(path):
+            return _KeptRequest(None)  # no record stands there either: the mint creates its own
         logger.debug("default plugins: could not read the request record %s to keep it", path, exc_info=True)
+        if _publication_live(path):
+            return _KeptRequest(_ProvisionRequest("unreadable"), unread=True, displaceable=False)
         return _KeptRequest(_ProvisionRequest("unreadable"), unread=True)  # stands, bytes unknown
     record = _request_record_of(raw)
     if record.state == "readable" and not record.complete and _publication_live(path):
-        return _KeptRequest(record, raw, False)  # a publisher is writing it right now: not displaced
+        return _KeptRequest(record, raw, False)  # a publisher took it while it was read: not displaced
     kept = _KeptRequest(record, raw)
     try:  # the mirror: complete, atomic, rewritten whole by every preserving mint
         _write_atomic_bytes(backup, raw)
@@ -1307,17 +1393,51 @@ def _preserve_request(path: Path) -> _KeptRequest:
     return kept
 
 
+def _path_stands(path: Path) -> bool:
+    """Whether the path may name an entry: False when it is absent (``FileNotFoundError``), True when
+    it is there or cannot be stat-ed at all (an entry that cannot be stat-ed still names one -- a
+    self-referential symlink, an unreadable directory -- and is not no record at all)."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _kept_request_now(path: Path) -> _KeptRequest:
     """What stands at *path* right now, as :func:`_preserve_request` answers it -- for a mint whose
-    preservation was replaced by a wrapper that answers nothing: the path itself decides what stands.
-    A record that cannot be read is taken as unread (the mint replaces it, and a refusal keeps the mint
-    standing: :func:`_refuse_minted_request`), nothing there as absent. Never raises."""
+    preservation was replaced by a wrapper that answers nothing: the path itself decides what stands. A
+    record that cannot be read is taken as unread (the mint replaces it, and a refusal keeps the mint
+    standing: :func:`_refuse_minted_request`), nothing there as absent, a record a publisher is writing
+    right now as not displaceable. Never raises."""
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
         return _KeptRequest(None)
     except OSError:
+        if not _path_stands(path):
+            return _KeptRequest(None)
+        if _publication_live(path):
+            return _KeptRequest(_ProvisionRequest("unreadable"), unread=True, displaceable=False)
         return _KeptRequest(_ProvisionRequest("unreadable"), unread=True)
+    record = _request_record_of(raw)
+    if record.state == "readable" and not record.complete and _publication_live(path):
+        return _KeptRequest(record, raw, False)
+    return _KeptRequest(record, raw)
+
+
+def _kept_from_mirror(path: Path) -> _KeptRequest:
+    """The record a mint kept beside *path* (:func:`_prior_path`), read back: its bytes -- the copy a
+    refusal restores -- and the record they spell, for a mint whose own preservation was replaced by a
+    wrapper that answered nothing (:func:`_commit_conditional_spawn`). A mirror that cannot be read
+    kept no record this can restore: the mint then stands as an obligation it displaced nothing for.
+    Never raises."""
+    try:
+        raw = _prior_path(path).read_bytes()
+    except OSError:
+        return _KeptRequest(None)
     return _KeptRequest(_request_record_of(raw), raw)
 
 
@@ -1325,11 +1445,7 @@ def _prior_standing(path: Path) -> Optional[_ProvisionRequest]:
     """The request record the mirror beside *path* (:func:`_prior_path`) holds, or None when it holds
     none. The copy a refusal restores is the one the mint holds (:class:`_KeptRequest`); the mirror is
     its durable copy beside the record it displaced."""
-    try:
-        raw = _prior_path(path).read_bytes()
-    except OSError:
-        return None
-    return _request_record_of(raw)
+    return _kept_from_mirror(path).state
 
 
 def _drop_prior(path: Path) -> None:
@@ -1363,8 +1479,9 @@ def _mark_request_refused(root: Path, token: str, *, ident: Optional[tuple] = No
     *ident* -- the device and inode of the record the mint wrote (:func:`_record_ident`) -- establishes
     that the record at the path is still that mint's own without reading it, and *text* is the record
     the mint wrote: a record that cannot be read a second time is still marked, while a record another
-    publisher replaced stands unmarked. Without *ident* the record is read and compared by token.
-    Never raises."""
+    publisher replaced stands unmarked. Without *ident* the record is read and compared by token (or,
+    with *text*, compared by its own text: a read that fails over a record whose bytes are the mint's
+    own text is still the mint's to mark). Never raises."""
     path = _state(root, _PROVISION_REQUESTED)
     if ident is not None:
         if not _names_ident(path, ident):
@@ -1379,11 +1496,23 @@ def _mark_request_refused(root: Path, token: str, *, ident: Optional[tuple] = No
         try:
             current = _request_state(root)
         except OSError:
-            logger.debug("default plugins: could not read the request record to refuse %s", token, exc_info=True)
+            if text is None:
+                logger.debug("default plugins: could not read the request record to refuse %s", token,
+                             exc_info=True)
+                return
+            if not _same_record_scoped(path, text):  # the bytes at the path are still the mint's own
+                return  # cannot confirm it: a record that may be another pass's stands unmarked
+            text = _request_text(_identity_text(), token, refused=True)
+            _write_refused(root, path, text, token)
             return
         if current.state != "readable" or not current.complete or (current.token or "") != token:
             return  # not the record this mint published: not this mint's to mark
         text = _request_text(current.identity or "", token, refused=True)
+    _write_refused(root, path, text, token)
+
+
+def _write_refused(root: Path, path: Path, text: str, token: str) -> None:
+    """Write the refused mark *text* at *path* (:func:`_mark_request_refused`). Never raises."""
     try:
         _write_atomic(path, text)
     except OSError:
@@ -1396,11 +1525,16 @@ def _remove_request_token(root: Path, token: str, *, ident: Optional[tuple] = No
     """Withdraw the request record naming *token* -- and only that record: a record another pass
     published at the path meanwhile stands. *ident* (:func:`_mark_request_refused`) establishes that the
     record at the path is the mint's own without reading it. True when the mint's record is gone
-    (withdrawn, or no record of the mint's stands there). Never raises."""
+    (withdrawn, or no record of the mint's stands there). Never raises: a path that cannot be stat-ed
+    is no proof that the mint's record is gone, and a record that cannot be unlinked leaves the caller
+    to mark it refused instead."""
     path = _state(root, _PROVISION_REQUESTED)
     if ident is not None:
         if not _names_ident(path, ident):
-            return not path.exists()  # gone: nothing of this mint's to withdraw; another record stands
+            try:
+                return not path.exists()  # gone: nothing of this mint's to withdraw; another record stands
+            except OSError:
+                return False  # cannot tell: leaves the record to be marked refused
         try:
             path.unlink(missing_ok=True)
         except OSError:
@@ -1418,8 +1552,9 @@ def _remove_request_token(root: Path, token: str, *, ident: Optional[tuple] = No
 
 def _refuse_minted_request(root: Path, path: Path, token: Optional[str],
                            kept: Optional[_KeptRequest] = None, *,
-                           ident: Optional[tuple] = None, text: Optional[str] = None) -> None:
+                           ident: Optional[tuple] = None, text: Optional[str] = None) -> bool:
     """Undo a conditional mint whose commit refused, without destroying the obligation it replaced.
+    True when the mint was undone by restoring the record it displaced.
 
     *kept* is what the mint found at its path (:func:`_preserve_request`), and a mint that displaced a
     record restores that record from the bytes it kept (:func:`_restore_request`): the obligation the
@@ -1433,18 +1568,20 @@ def _refuse_minted_request(root: Path, path: Path, token: Optional[str],
     obligation (it was published: the boot decided provisioning was owed). Never raises."""
     if token is None:
         _drop_prior(path)
-        return  # nothing was minted: whatever stands is the record that stood, or another publisher's
+        return False  # nothing was minted: whatever stands is the record that stood, or another publisher's
     if kept is not None and kept.state is not None:
         if kept.unread:
-            return  # a record stood whose bytes could not be kept: the mint stands, no restore to write
+            return False  # bytes could not be kept: the mint stands, no restore to write
         if _restore_request(path, kept.raw):
             _drop_prior(path)
-        return  # restored -- or the restore failed and the mint stands, its kept copy kept
+            return True
+        return False  # the restore failed: the mint stands, its kept copy kept
     if _remove_request_token(root, token, ident=ident):
         _drop_prior(path)
-        return
+        return False
     _mark_request_refused(root, token, ident=ident, text=text)
     _drop_prior(path)
+    return False
 
 
 def _mint_request(root: Path, *, token: Optional[str] = None) -> Optional[str]:
@@ -1481,28 +1618,38 @@ def _mint_request(root: Path, *, token: Optional[str] = None) -> Optional[str]:
         return None
     if kept.state is not None:
         _write_atomic(path, text)  # displaces exactly the record the mint preserved
-    elif not _create_request_if_absent(root, path, text):
-        return None  # a record was created there meanwhile, or nothing could create: nothing minted
-    ident = _record_ident(path)
+        ident = _record_ident(path)
+    else:
+        created = _create_request_if_absent(root, path, text)
+        if not created:
+            return None  # a record was created there meanwhile, or nothing could create: nothing minted
+        ident = created.ident  # the inode this mint created, taken without stat-ing the path again
     _bump_generation(path, token)
     return _MintedToken(token, kept, ident)
-def _withdraw_created_request(root: Path, path: Path, fd: int, *,
-                              wait: float = _STATE_LOCK_WAIT) -> None:
+
+
+def _withdraw_created_request(root: Path, path: Path, fd: int, *, locked: Optional[bool] = None,
+                              wait: Optional[float] = None) -> None:
     """Withdraw the request record this pass created exclusively (:func:`_mint_request_if_absent`),
     and only while *path* still names that same inode. The created inode is held open by *fd*, so it
     cannot be reused; a newer pass's atomic replace puts a different inode at the path. The compare
     and the unlink run in the machine-lock section every replace of the record takes, waiting *wait*
     for it (the pass's own remaining wait: an exceptional withdrawal is part of the pass; the lock
-    helper floors it at one second); a newer record cannot land between the two; when the lock is held
-    elsewhere the record is left standing rather than risk withdrawing another pass's. Never raises."""
+    helper floors it at one second) -- or, with *locked*, in the section its caller already holds
+    (:func:`_create_request_if_absent` under the mint's lock: the lock is not reacquired, which the
+    lock file would refuse the same thread); a newer record cannot land between the two; when the lock
+    is held elsewhere the record is left standing rather than risk withdrawing another pass's. Never
+    raises."""
     try:
         ours = os.fstat(fd)
     except OSError:
         return
-    with _settle_lock(wait) as locked:
-        if not locked:  # cannot serialise the compare with a newer pass's replace: leave it standing
-            logger.debug("default plugins: machine lock busy; leaving the created request record standing")
-            return
+    if locked is None:
+        locked = _machine_lock_held()  # the caller's own section: reacquiring it would refuse this thread
+    if wait is None:
+        wait = _wait_budget()
+
+    def compare_and_unlink() -> None:
         try:
             current = os.stat(path)
         except OSError:
@@ -1516,43 +1663,68 @@ def _withdraw_created_request(root: Path, path: Path, fd: int, *,
             return
         _bump_generation(path)
 
+    if locked:
+        compare_and_unlink()
+        return
+    with _settle_lock(wait) as taken:
+        if not taken:  # cannot serialise the compare with a newer pass's replace: leave it standing
+            logger.debug("default plugins: machine lock busy; leaving the created request record standing")
+            return
+        compare_and_unlink()
 
-def _create_request_if_absent(root: Path, path: Path, text: str, *,
-                              wait: float = _STATE_LOCK_WAIT) -> bool:
+
+def _create_request_if_absent(root: Path, path: Path, text: str, *, locked: Optional[bool] = None,
+                              wait: Optional[float] = None) -> Optional[_Created]:
     """Create the provisioning request *text* at *path* only where no record stands, never replacing
     one: the complete text is written to a temporary file that is hard-linked into place (``os.link``
     fails with ``FileExistsError`` rather than replacing a record), and the link is verified to name
-    the inode written (:func:`_same_inode`: a replacement that took the path away meanwhile published
-    nothing). Where the filesystem cannot hard-link it is published with an exclusive create
+    the inode written (:func:`_same_inode`, or the record it spells when the path cannot be stat-ed:
+    :func:`_same_record_scoped` -- a replacement that took the path away meanwhile published nothing).
+    Where the filesystem cannot hard-link it is published with an exclusive create
     (``os.open(O_CREAT | O_EXCL)``) under the record's publication claim (:func:`_take_claim`), taken
     before the inode is created and held until its write ends, so a reader tells the record's unfinished
     inode from an abandoned one (:func:`_record_read`); a claim another publisher holds (it is creating
     this request now) declines. A record a settlement is comparing and about to retire is therefore
     never replaced under it. An exclusive create whose write fails withdraws the record it created only
     while the path still names the created inode (:func:`_withdraw_created_request`, waiting *wait* for
-    the lock, which the lock helper floors at one second), never another pass's: when the withdrawal
-    cannot be serialised under the machine lock it leaves its own (possibly torn) record standing and
-    still answers False. That record is abandoned once the claim is released, so the next reader may
-    recover it (:func:`_record_read`); while its write runs, the record stands unread for any settlement:
-    its prefix is no token (:func:`_settle_revision_locked`), so the request stands outstanding -- scoped
-    to the revision it names, or to every revision when it names none
-    (:func:`_provisioning_requested`) -- and the boot step reads it as owed. False when a record
-    already stands, when the claim is another publisher's, when nothing can create, and when a failed
-    write's withdrawal left the record it created standing: this publication published nothing. Never
-    raises."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _temporary_for(path)
+    the lock, which the lock helper floors at one second, in the section the caller already holds with
+    *locked*), never another pass's: when the withdrawal cannot be serialised under the machine lock it
+    leaves its own (possibly torn) record standing and still answers None. That record is abandoned once
+    the claim is released, so the next reader may recover it (:func:`_record_read`); while its write
+    runs, the record stands unread for any settlement: its prefix is no token
+    (:func:`_settle_revision_locked`), so the request stands outstanding -- scoped to the revision it
+    names, or to every revision when it names none (:func:`_provisioning_requested`) -- and the boot
+    step reads it as owed.
+
+    The answer is the identity of the inode that stands at the path as this publication's record
+    (:class:`_Created`): its device and inode taken from the file this create wrote -- never from a
+    second stat of the path, which may fail while the record stands -- or None when nothing was
+    published: a record already stands, the claim is another publisher's, nothing can create, or the
+    write's withdrawal left the record it created standing. Never raises: a directory, temporary or
+    descriptor that cannot be written or closed publishes nothing."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        logger.debug("default plugins: could not create the directory of %s", path, exc_info=True)
+        return None
+    if wait is None:
+        wait = _wait_budget()  # the pass's own wait: its publication's claim and withdrawal draw on it
+    if locked is None:
+        locked = _machine_lock_held()  # the mint's own lock section: a withdrawal stands in it
+    tmp = _temporary_for(path)  # one temporary file per publication: never another's
     try:
         try:
             tmp.write_bytes(text.encode("utf-8"))  # bytes: the record's newlines, whatever the platform
             _bump_generation(path)  # announced before the record stands: a decision taken at the older generation re-decides
+            ident = _record_ident(tmp)  # the inode this create links: taken before it is linked
             os.link(tmp, path)  # atomic create: never replaces a record already there
             _bump_generation(path)
             # The record this create linked must be the one that stands: a replacement that took the
             # path away meanwhile published nothing (:func:`_create_record`'s own check).
-            return _same_inode(tmp, path)
+            stood = _same_inode(tmp, path) or _same_record_scoped(path, text)
+            return _Created(ident) if stood else None
         except FileExistsError:
-            return False
+            return None
         except OSError:  # no hard links here: publish with an exclusive create instead
             logger.debug("default plugins: could not link the provisioning request into place", exc_info=True)
     finally:
@@ -1562,18 +1734,23 @@ def _create_request_if_absent(root: Path, path: Path, text: str, *,
             pass
     claim = _take_claim(path, wait)  # the record this publisher creates stands claimed until the write ends
     if claim is None:
-        return False  # another publisher is creating this request now, or nothing can claim: create nothing
+        return None  # another publisher is creating this request now, or nothing can claim: create nothing
     try:
         try:
             _bump_generation(path)  # announced before the inode stands: an in-flight mint moves the generation
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         except FileExistsError:
-            return False
+            return None
         except OSError:  # no exclusive create here either: decline rather than replace a standing record
             logger.debug("default plugins: could not exclusively create the provisioning request", exc_info=True)
-            return False
+            return None
         stood = False
         try:
+            try:
+                ours = os.fstat(fd)  # this create's own inode, taken from the descriptor it holds open
+                ident = (ours.st_dev, ours.st_ino)
+            except OSError:
+                ident = None
             payload = text.encode("utf-8")
             try:
                 written = 0
@@ -1583,18 +1760,22 @@ def _create_request_if_absent(root: Path, path: Path, text: str, *,
                 logger.debug("default plugins: could not write the provisioning request", exc_info=True)
                 _release_claim(claim)  # the write has ended: release before the withdrawal waits for the lock
                 claim = None
-                _withdraw_created_request(root, path, fd, wait=wait)  # our inode only, never another pass's record
-                return False
+                # our inode only, never another pass's record; in the caller's own lock section if it holds it
+                _withdraw_created_request(root, path, fd, locked=locked, wait=wait)
+                return None
             # The record this create wrote must be the one that stands: a mint that replaced the path
             # (a lock holder's atomic replace) or a withdrawal took the inode away meanwhile, and the
             # token it would report names no record at the path (:func:`_create_record`'s own check).
             stood = _names_inode(path, fd) or _same_record_scoped(path, text)
         finally:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                logger.debug("default plugins: could not close the created provisioning request", exc_info=True)
         if not stood:
-            return False  # a record that replaced the path meanwhile wins: this token never stands
+            return None  # a record that replaced the path meanwhile wins: this token never stands
         _bump_generation(path)
-        return True
+        return _Created(ident)
     finally:
         if claim is not None:
             _release_claim(claim)
@@ -1612,18 +1793,24 @@ def _mint_request_if_absent(root: Path, *, wait: float = _STATE_LOCK_WAIT) -> Op
     if not _create_request_if_absent(root, path, _request_text(_identity_text(), token), wait=wait):
         return None
     return token
-def _unlink_request(root: Path) -> bool:
+
+
+def _unlink_request(root: Path, *, ident: Optional[tuple] = None) -> bool:
     """Remove this installation's provisioning-request record; True when none remains. A record a
     publisher is writing right now (:func:`_publication_live`: an unfinished exclusive create whose
     claim is held) stands: its inode is being written, and a removal that compared no inode would
     unlink the request that publisher is publishing -- so it is left standing and False is answered.
-    Never raises: a record that cannot be unlinked is either superseded by the token a settlement
-    records name or leaves that settlement undecided (:data:`_REQUEST_UNDECIDED`), which the caller
-    decides."""
+    With *ident* (the device and inode of the record the caller observed there: :func:`_record_ident`)
+    only that record is removed: a record that replaced it since stands and False is answered, so an
+    unlink never takes a record the caller did not observe. Never raises: a record that cannot be
+    unlinked is either superseded by the token a settlement records name or leaves that settlement
+    undecided (:data:`_REQUEST_UNDECIDED`), which the caller decides."""
     path = _state(root, _PROVISION_REQUESTED)
     if _publication_live(path):
         logger.debug("default plugins: the provisioning request is being published; leaving it standing")
         return False
+    if ident is not None and not _names_ident(path, ident):
+        return False  # not the record observed: a record that replaced it stands, or it is gone
     try:
         path.unlink(missing_ok=True)
     except OSError:
@@ -1720,6 +1907,30 @@ def _request_superseded(root: Path, token: str, records: Optional[dict] = None) 
         if _consumed_of(extras) == token:
             return True
     return False
+
+
+def _mint_answered(root: Path, token: str) -> Optional[bool]:
+    """Whether a settlement record answers the minted *token*: True when one names it as superseded
+    (:data:`_CONSUMED_PREFIX`); False when every settlement record could be read and none names it; None
+    when that cannot be established -- a record is unreadable or a publication is in flight in it, or a
+    read failed again on a second look (:func:`_request_superseded` skips exactly those records, so an
+    unknown is never read as "unanswered")."""
+    for attempt in (0, 1):
+        unknown = False
+        records = _read_settlements(root)
+        for name in _SETTLEMENTS:
+            contents = records[name]
+            if _record_unreadable(contents) or _record_live(contents):
+                unknown = True
+                continue
+            _identity_text, extras = _split_record(contents if isinstance(contents, str) else None)
+            if _consumed_of(extras) == token:
+                return True
+        if not unknown:
+            return False
+        if attempt:
+            return None
+    return None
 
 
 def _settlement_record_exists(root: Path, records: Optional[dict] = None) -> bool:
@@ -1963,13 +2174,20 @@ def _commit_conditional_spawn(root: Path, *, stood: dict, observed: dict,
        the token just minted: a repair settlement that could not take the machine lock (it timed out
        while this boot held it) may have read this fresh token and completed, its records naming the
        mint (:data:`_CONSUMED_PREFIX`), which is the obligation spent rather than a reason to roll the
-       mint back from under the settlement that answered it. A mint a settlement record answers stands
-       (its kept copy let go, its superseded records unlinked as below). Any other mint is withdrawn:
-       the record it displaced is restored, or a mint that replaced nothing is marked refused
-       (:data:`_REQUEST_REFUSED`) and removed -- so a refused token that could not be removed is no
-       outstanding obligation over the settlement that refused it -- and False is returned for the
-       decision to be taken again. Nothing stays an answering mint and no settlement record is
-       removed, so a repair settlement that completed before this mint keeps its deferral;
+       mint back from under the settlement that answered it. An *unanswered* mint is refused
+       (:func:`_refuse_minted_request`): the record it displaced is restored, or a mint that replaced
+       nothing is marked refused (:data:`_REQUEST_REFUSED`) and withdrawn by the inode it wrote
+       (:func:`_remove_request_token`) -- so a refused token that could not be removed is no
+       outstanding obligation over the settlement that refused it. A settlement may answer the minted
+       token once the refusal has restored the record it displaced (a repair that read that token
+       before the restore landed): the answer is read again after the restore, and when it names the
+       minted token the minted record is published again (:func:`_write_atomic`,
+       :func:`_bump_generation`) so the request, both settlement records and the generation name one
+       token -- an answered mint stands, its kept copy let go, rather than a request and its
+       settlements naming two. Nothing else is left half-undone: the refusal returns False for the
+       decision to be taken again, and a settlement record that answers a mint stays standing -- no
+       settlement record is removed over an answered mint, and a repair settlement that completed
+       before this mint keeps its deferral;
     4. a mint that cannot be written at all (a request-write ``OSError``) refuses the commit as well,
        and a mint that could not displace the record that stood (it could not be preserved) or that
        lost the path to a creator publishes nothing: nothing was minted, the obligation that stands is
@@ -1990,8 +2208,7 @@ def _commit_conditional_spawn(root: Path, *, stood: dict, observed: dict,
     kept: Optional[_KeptRequest] = getattr(token, "kept", None)
     ident: Optional[tuple] = getattr(token, "ident", None)
     if kept is None:  # a mint another module wrapped: the record it kept is the mirror beside the path
-        prior = _prior_standing(path)
-        kept = _KeptRequest(prior, b"", prior is None)
+        kept = _kept_from_mirror(path)
     moved = _generation(root) != token
     if not moved and expected_request is not _NO_REQUEST \
             and _request_generation(kept.state if kept.state is not None else _ProvisionRequest("absent")) \
@@ -2003,19 +2220,28 @@ def _commit_conditional_spawn(root: Path, *, stood: dict, observed: dict,
             if _record_mark(now[name]) != _record_mark(observed[name]):
                 moved = True
     if moved:
-        try:
-            answered = _request_superseded(root, token)
-        except OSError:
-            answered = False
-        if not answered:
-            _refuse_minted_request(root, path, token, kept, ident=ident,
-                                   text=_request_text(_identity_text(), token, refused=True))
-            return False
-        # a settlement record names the token just minted: the speculative obligation is spent
+        answered = _mint_answered(root, token)
+        if answered is False:
+            if not _refuse_minted_request(root, path, token, kept, ident=ident,
+                                          text=_request_text(_identity_text(), token, refused=True)):
+                return False
+            # the record the mint displaced stands again: a settlement that named the minted token
+            # while it was restored answered the mint after all, so the obligation it spent stands
+            # (:data:`_CONSUMED_PREFIX`: a settlement naming the token supersedes the token's record)
+            if _mint_answered(root, token) is False:
+                return False  # still unanswered: the mint stays undone and the decision is taken again
+            try:
+                _write_atomic(path, _request_text(_identity_text(), token))
+            except OSError:
+                logger.debug("default plugins: could not re-publish the answered request", exc_info=True)
+                return False
+            _bump_generation(path, token)
     _drop_prior(path)
     for name in _SETTLEMENTS:
         _unlink_settlement_superseded_by(root, name, token, stood=stood[name])
     return True
+
+
 def _mint_request_and_unlink_settlement(root: Path, *, at_generation: object = _NO_GENERATION,
                                         expected_records: Optional[dict] = None) -> bool:
     """A start's or a profile create's provisioning obligation: record this installation's
@@ -2251,12 +2477,13 @@ def _invalidate_settlement(root: Path, records: Optional[dict] = None,
         if live or text is None:
             continue  # its publication is still in progress (an empty inode included): it stands
         _record_identity, extras = _split_record(text)
-        if _consumed_of(extras) is not None:
-            continue  # a settlement that names a request consumed it: created since that request
         if stood is not None:
             observed = stood.get(name)
             if observed is None or not _is_standing_record(_state(root, name), observed):
-                continue  # created since the pass observed the path: it stands
+                continue  # created since the pass observed the path: it stands, whatever it names
+            # the record is the one the pass observed standing before its pass: older than its outcome
+        elif _consumed_of(extras) is not None:
+            continue  # a settlement that names a request consumed it: created since that request
         try:
             _state(root, name).unlink(missing_ok=True)
         except OSError:
@@ -2265,24 +2492,108 @@ def _invalidate_settlement(root: Path, records: Optional[dict] = None,
         _bump_generation(_state(root, name))
 
 
-def _record_failure(root: Path) -> None:
-    """Begin the failure backoff for this installation. Never raises: a backoff counter that is
-    malformed or cannot be written is bookkeeping, never the pass's own result."""
+#: Suffix of the file beside the failure backoff (:func:`_backoff_stamp`) naming the request token the
+#: counter belongs to (:func:`_backoff_owner`): the pass that recorded it, or the empty token for a pass
+#: that minted none. A failure counter is owned the way a settlement record's consumed line is: it grows
+#: only for the owner that recorded it, and a clean pass clears it only while no other token owns it --
+#: so an older pass's failure never grows a newer pass's counter, and a clean pass that retired its
+#: request can no longer erase a counter a newer pass recorded after the retirement.
+_BACKOFF_OWNER_SUFFIX = ".owner"
+
+
+def _backoff_stamp(root: Path) -> Path:
+    """The failure backoff stamp of the default-plugin installer in *root*'s shared cache."""
+    from hermes_cli.memory_provider_migration import _failure_stamp
+    return _failure_stamp(root, _BACKOFF)
+
+
+def _backoff_owner_path(root: Path) -> Path:
+    """Where the request token that owns the failure backoff is recorded (:data:`_BACKOFF_OWNER_SUFFIX`)."""
+    stamp = _backoff_stamp(root)
+    return stamp.with_name(stamp.name + _BACKOFF_OWNER_SUFFIX)
+
+
+def _backoff_owner(root: Path) -> Optional[str]:
+    """The request token the failure backoff in *root* belongs to: its text; None when no owner is
+    recorded (a counter written without one, or none at all). Never raises."""
+    try:
+        return _backoff_owner_path(root).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _record_failure(root: Path, owner: Optional[str] = None) -> None:
+    """Begin or grow the failure backoff for this installation -- *owner*'s failure: its request token,
+    the empty token for a pass that minted none, or None for a failure no token owns (it then grows
+    whatever counter stands, as a bare failure stamp always did).
+
+    The counter is owned (:func:`_backoff_owner`): it grows while it is this owner's, or for the next
+    attempt of an installation whose previous attempt's request no longer stands (its record was
+    superseded, :func:`_owner_request_gone`) -- and it is left exactly as it stands while another
+    token's request is still the record in force: a newer pass recorded that counter, and an older
+    pass's failure never grows it nor resets it. Never raises: a backoff counter that is malformed or
+    cannot be written is bookkeeping, never the pass's own result."""
     from hermes_cli.memory_provider_migration import _note_failure
     try:
+        if owner is None:  # no ownership claimed: grow the counter that stands, name no owner
+            _note_failure(root, _BACKOFF)
+            return
+        previous = _backoff_owner(root)
+        if previous not in (None, "", owner) and not _owner_request_gone(root, previous):
+            return  # another pass's counter, its request still in force: not this failure's to grow
+        _backoff_owner_path(root).parent.mkdir(parents=True, exist_ok=True)
+        _backoff_owner_path(root).write_text(owner, encoding="utf-8")  # the owner first: clears read it
         _note_failure(root, _BACKOFF)
     except Exception:  # health: allow BLE001 -- backoff bookkeeping must not mask the pass's own outcome
         logger.debug("default plugins: could not record the failure backoff", exc_info=True)
 
 
-def _clear_backoff(root: Path) -> None:
-    """A clean pass ends the backoff (a later failure starts from an hour again). Never raises, for
-    the same reason as :func:`_record_failure`: the settlement is already written."""
+def _record_failure_once(root: Path, owner: str) -> None:
+    """Record a failure of *owner* only where no failure is recorded at all: a pass that could not verify
+    its ownership (the machine lock is another publisher's, and a request record naming another token
+    stands over it) leaves a backoff for the next start without growing a newer pass's counter. Never
+    raises."""
+    try:
+        if _backoff_stamp(root).exists() or _backoff_owner_path(root).exists():
+            return  # a failure already stands: it is not this pass's to grow
+        _record_failure(root, owner)
+    except Exception:  # health: allow BLE001 -- bookkeeping only
+        logger.debug("default plugins: could not record the failure backoff", exc_info=True)
+
+
+def _clear_backoff(root: Path, owner: Optional[str] = None) -> None:
+    """A clean pass ends the backoff (a later failure starts from an hour again) -- only the backoff
+    *owner* owns: a counter another request token recorded stands while that request still names the
+    request record (:func:`_owner_request_gone`), so a pass that retired its own request can no longer
+    clear a newer pass's failure; a counter whose owner token no longer names the record standing
+    there is an older pass's and is spent. *owner* None clears whatever stands. Never raises, for the
+    same reason as :func:`_record_failure`: the settlement is already written."""
     from hermes_cli.memory_provider_migration import _note_success
     try:
+        if owner is not None:
+            current = _backoff_owner(root)
+            if current is not None and current not in ("", owner) and not _owner_request_gone(root, current):
+                return  # a newer pass's failure, its request still standing: not this pass's to clear
         _note_success(root, _BACKOFF)
+        try:
+            _backoff_owner_path(root).unlink(missing_ok=True)
+        except OSError:
+            logger.debug("default plugins: could not clear the failure backoff's owner", exc_info=True)
     except Exception:  # health: allow BLE001 -- a stale counter cannot unsettle a plain settled stamp
         logger.debug("default plugins: could not clear the failure backoff", exc_info=True)
+
+
+def _owner_request_gone(root: Path, token: str) -> bool:
+    """Whether the request record that owns the failure counter (*token*) no longer stands in force: the
+    request record is absent, or readable and complete naming another token. False when it still names
+    *token* and when its contents cannot be read (a record that cannot be read may be the owner's)."""
+    try:
+        current = _request_state(root)
+    except OSError:
+        return False
+    if current.state == "absent":
+        return True
+    return current.state == "readable" and current.complete and (current.token or "") != token
 
 
 #: :func:`_newer_outcome_state` verdicts: a *settled* newer outcome stands over the pass (it records
@@ -2291,7 +2602,35 @@ def _clear_backoff(root: Path) -> None:
 #: records its backoff).
 _NEWER_SETTLED = "settled"
 _NEWER_UNFINISHED = "unfinished"
+_NEWER_UNDECIDED = "undecided"
 _NEWER_NONE = ""
+
+
+def _request_path_present(root: Path) -> bool:
+    """Whether a request record stands at its path (any entry, readable or not); False when the path is
+    absent or cannot be stat-ed. Never raises: it is asked where the record itself cannot be read."""
+    try:
+        os.stat(_state(root, _PROVISION_REQUESTED))
+    except OSError:
+        return False
+    return True
+
+
+def _settlement_is_stood(root: Path, records: Optional[dict], stood: Optional[dict]) -> bool:
+    """Whether the settlement records in *records* are the ones *stood* observed before the pass started:
+    each settlement path still names the record observed there, and a path that was empty still is.
+    Only then are the records older than the pass's own outcome (a pass that minted nothing can own
+    the outcome over a settlement only when nothing newer landed during the pass)."""
+    records = _read_settlements(root) if records is None else records
+    for name in _SETTLEMENTS:
+        observed = (stood or {}).get(name)
+        path = _state(root, name)
+        if observed is None:
+            if records.get(name) is not None or _standing_record(path) is not None:
+                return False  # a record stands there now that did not stand before the pass
+        elif not _is_standing_record(path, observed):
+            return False  # the record observed before the pass has been replaced or is gone
+    return True
 
 
 def _outcome_request_state(root: Path) -> _ProvisionRequest | OSError:
@@ -2306,19 +2645,6 @@ def _outcome_request_state(root: Path) -> _ProvisionRequest | OSError:
         except OSError as exc:
             failure = exc
     return failure
-
-
-def _request_names_another(root: Path, request: str) -> bool:
-    """Whether this installation's provisioning-request record is another pass's: a readable complete
-    record naming another token (a refused mint is an inert record, not another pass's request), or an
-    unfinished publication that names no token yet. False when no record stands, when it names *request*
-    itself, and when it cannot be read even on a second look."""
-    current = _outcome_request_state(root)
-    if isinstance(current, OSError) or current.state != "readable":
-        return False
-    if not current.complete:
-        return True
-    return not current.refused and (current.token or "") != request
 
 
 def _newer_outcome_state(root: Path, request: Optional[str], records: Optional[dict] = None, *,
@@ -2359,39 +2685,105 @@ def _newer_outcome_state(root: Path, request: Optional[str], records: Optional[d
     own outcome after all (:data:`_NEWER_SETTLED`).
 
     :data:`_NEWER_NONE` -- this pass owns its publication: it minted *request*, the request record
+    still names it, and no settlement record stands over it.
+
+    :func:`_newer_outcome_detail` is the same classification answering also *other*: the token of the
+    other pass's request record the classification read over this pass (None when the settled outcome
+    is a settlement record's, not a request record's), and a fourth answer, :data:`_NEWER_UNDECIDED`:
+    the request record could not be read even on a second look, so it says nothing about ownership."""
+    if records is None:
+        records = _read_settlements(root)
+    state, _other = _newer_outcome_detail(root, request, records, _recheck=_recheck)
+    if state == _NEWER_UNDECIDED:
+        return _NEWER_SETTLED if _settlement_record_exists(root, records) else _NEWER_NONE
+    return state
+
+
+def _newer_outcome_detail(root: Path, request: Optional[str], records: Optional[dict] = None, *,
+                          _recheck: bool = True) -> tuple[str, Optional[str]]:
+    """The one outcome classification (:func:`_newer_outcome_state`) as ``(verdict, other)``: *other* is
+    the token of another pass's request record that stands over this pass when that is what the settled
+    verdict rests on (None otherwise), and :data:`_NEWER_UNDECIDED` says the request record could not be
+    read even on a second look.
+
+    The request record is read before the settlement pair's live prefixes are weighed: another pass's
+    request record and a settlement being written over this pass's request are different evidence, and a
+    publication in progress on the pair says nothing about whose request stands while another pass's
+    complete request record is readable -- a live settlement record must not hide that another pass has
+    minted its own request and so owns the outcome over this pass.
+
+    :data:`_NEWER_SETTLED` -- a newer settled outcome stands, from positive evidence: a settlement
+    record names *request*'s token as superseded (:func:`_request_superseded`); a settlement record
+    leaves a request's precedence undecided or has contents that cannot be read
+    (:func:`_undecided_evidence` over a request generation asked for the *settled* evidence: a record
+    a publisher is writing right now is not settled evidence); the request record is readable and
+    names another token, not refused (a newer pass minted its own request), is an unfinished
+    publication in progress (its prefix names no token a settlement could have answered), or is absent
+    (or cannot be read, even on a second look) with a settlement record standing -- a request this pass
+    minted is retired only by a settlement that named it, or by a repair settlement that could not read
+    it and removed it; a refused mint (:data:`_REQUEST_REFUSED`) standing there is an inert record, so
+    it is no outstanding obligation of another pass's: with a settlement record standing it is that
+    settlement's outcome, and without one this pass owns its outcome; and a pass that minted nothing
+    owns nothing, so any settlement record or any request record still outstanding -- a refused mint is
+    none -- is another generation's outcome.
+
+    :data:`_NEWER_UNFINISHED` -- the only evidence over the pass is a settlement record a publisher is
+    writing right now (:class:`_LiveText`: its claim held, the flags it may still write not there
+    yet): the pass records its own failure backoff and leaves the records standing. It is confirmed
+    once against a fresh read of the pair -- by this function, or by the caller that confirms it itself
+    (:func:`_end_failed_pass`: *_recheck* False, one collection and one confirmation, never three): a
+    publisher that finished while the pass looked and named *request*'s token has settled the pass's
+    own outcome after all (:data:`_NEWER_SETTLED`).
+
+    :data:`_NEWER_UNDECIDED` -- the request record's bytes cannot be read even on a second look and no
+    settlement record and no undecided flag answers the question: the classification has no ownership
+    evidence either way, and :func:`_end_failed_pass` answers it from the backoff's own owner.
+
+    :data:`_NEWER_NONE` -- this pass owns its publication: it minted *request*, the request record
     still names it, and no settlement record stands over it."""
     if records is None:
         records = _read_settlements(root)
     if request is None:
-        try:
-            current = _request_state(root)
-        except OSError:  # a standing request that cannot be read is another pass's obligation all the same
-            return _NEWER_SETTLED
-        if _settlement_record_exists(root, records) or (current.state != "absent" and not current.refused):
-            return _NEWER_SETTLED
-        return _NEWER_NONE
+        current = _outcome_request_state(root)
+        if isinstance(current, OSError):
+            # a standing request that cannot be read is another pass's obligation all the same; a
+            # request path that is not there holds no obligation at all
+            if _request_path_present(root):
+                return _NEWER_SETTLED, ""
+            if _settlement_record_exists(root, records):
+                return _NEWER_SETTLED, None
+            return _NEWER_NONE, None
+        if current.state != "absent" and not current.refused and current.complete:
+            return _NEWER_SETTLED, current.token or ""  # another pass's complete request stands
+        # nothing complete stands: a publication still in progress (an empty inode, its claim held)
+        # is no obligation of another pass's -- only a settlement record can stand over this pass
+        if _settlement_record_exists(root, records):
+            return _NEWER_SETTLED, None
+        return _NEWER_NONE, None
     if _request_superseded(root, request, records):
-        return _NEWER_SETTLED
+        return _NEWER_SETTLED, None
     flag, unknown = _undecided_evidence(root, _current_identity(), records, live_unknown=False)
     if flag or unknown:
-        return _NEWER_SETTLED
+        return _NEWER_SETTLED, None
     current = _outcome_request_state(root)
     if not isinstance(current, OSError) and current.state == "readable" and current.complete \
             and not current.refused and (current.token or "") != request:
-        return _NEWER_SETTLED  # another pass minted its own request: its outcome stands, live prefix or not
+        # another pass minted its own request: its outcome stands, live prefix or not
+        return _NEWER_SETTLED, current.token or ""
     if not isinstance(current, OSError) and current.state == "readable" and not current.complete:
-        return _NEWER_SETTLED  # a publication in progress names no token yet: another pass's mint
+        # a publication in progress names no token yet: another pass's mint
+        return _NEWER_SETTLED, current.token or ""
     if any(_record_live(records[name]) for name in _SETTLEMENTS):
         if _recheck:
-            return _newer_outcome_state(root, request, _read_settlements(root), _recheck=False)
-        return _NEWER_UNFINISHED
+            return _newer_outcome_detail(root, request, _read_settlements(root), _recheck=False)
+        return _NEWER_UNFINISHED, None
     if isinstance(current, OSError):
-        return _NEWER_SETTLED if _settlement_record_exists(root, records) else _NEWER_NONE
+        return _NEWER_UNDECIDED, None  # the record stays unread: no ownership evidence here
     if current.state == "readable" and current.complete and not current.refused \
             and (current.token or "") == request:
-        return _NEWER_NONE  # this pass owns its publication
+        return _NEWER_NONE, None  # this pass owns its publication
     # absent, a refused mint standing in its place, or the pass's own record marked refused: no newer outcome
-    return _NEWER_SETTLED if _settlement_record_exists(root, records) else _NEWER_NONE
+    return (_NEWER_SETTLED if _settlement_record_exists(root, records) else _NEWER_NONE), None
 
 
 def _newer_outcome_stands(root: Path, request: Optional[str], records: Optional[dict] = None, *,
@@ -2441,29 +2833,44 @@ def _end_failed_pass(root: Path, request: Optional[str] = None, *, wait: float =
     try:
         with _settle_lock(wait) as locked:
             records = _read_settlements(root)
-            outcome = _newer_outcome_stands(root, request, records, _recheck=False)
+            outcome, other = _newer_outcome_detail(root, request, records, _recheck=False)
             if outcome == _NEWER_UNFINISHED:
                 # An unfinished publication stands over the pass only while it is still unfinished:
                 # a publisher that completed meanwhile and named this pass's request settled it.
-                outcome = _newer_outcome_state(root, request, _read_settlements(root), _recheck=False)
+                outcome, other = _newer_outcome_detail(root, request, _read_settlements(root), _recheck=False)
+            if outcome == _NEWER_UNDECIDED:
+                # the request record stays unread: the counter's own owner is the ownership evidence --
+                # unless the record that stands no longer names that owner (it was spent)
+                owner = _backoff_owner(root)
+                if owner is not None and owner != (request or "") and not _owner_request_gone(root, owner):
+                    return  # another token's failure is the newer one: nothing of this pass's to record
+                outcome = _NEWER_NONE
+            if request is None and stood is not None and outcome == _NEWER_SETTLED and other is None \
+                    and _settlement_is_stood(root, records, stood):
+                # a pass that minted nothing owns the outcome over a settlement record when the record
+                # is the very one it observed before its pass: one that stood before it is older than
+                # its outcome and this failure supersedes it; one that landed during the pass is newer
+                outcome = _NEWER_NONE
             if outcome == _NEWER_SETTLED:
-                if not locked and request is not None and _request_names_another(root, request):
+                if not locked and other is not None:
                     # the machine lock is another publisher's: a request record standing over this pass
                     # may be a speculative mint its holder will yet withdraw (a boot's conditional mint
                     # rolls back under the very record it minted), so it is not yet a settled outcome
-                    # over the pass -- which records its own backoff and leaves the records standing
-                    _record_failure(root)
-                    return
+                    # over the pass -- which records a backoff of its own and leaves the records standing
+                    _record_failure_once(root, request or "")
                 return  # a settled newer outcome stands: nothing of this pass's is left to record
             if outcome == _NEWER_UNFINISHED:
-                _record_failure(root)  # only an unfinished publication stands over the pass: backoff
+                _record_failure(root, request or "")  # only an unfinished publication stands: backoff
                 return
-            if locked:
+            if locked or stood is not None:
+                # a pass that holds no machine lock removes only the records its own observation
+                # confirms unchanged since before its pass (:func:`_invalidate_settlement` with *stood*):
+                # a record that landed meanwhile, and one naming a request, stand
                 _invalidate_settlement(root, records, stood)
             else:
                 logger.debug("default plugins: machine lock busy; the failed pass leaves the settlement "
                              "records standing")
-            _record_failure(root)
+            _record_failure(root, request or "")
     except Exception:  # health: allow BLE001 -- nothing recorded here may mask the pass's own exception
         logger.debug("default plugins: could not record the failed pass", exc_info=True)
 
@@ -2879,7 +3286,7 @@ def _settle_clean(root: Path, request: Optional[str], *, wait: float) -> None:
                 logger.debug("default plugins: machine lock busy; leaving the provisioning request standing")
                 return
             if not _request_outstanding(root, records):
-                _clear_backoff(root)
+                _clear_backoff(root, "")  # a pass that minted nothing owns the counter it recorded
             return
         if locked:
             outcome: list = []
@@ -2901,8 +3308,9 @@ def _settle_clean(root: Path, request: Optional[str], *, wait: float) -> None:
             return
         if _retire_request(root, request):
             # the record standing there was this pass's request (a retirement whose unlink failed still
-            # leaves the record the stamp names): the backoff this pass set beside it is spent with it
-            _clear_backoff(root)
+            # leaves the record the stamp names): the backoff this pass set beside it is spent with it --
+            # only this pass's own: a counter a newer pass recorded stands (:func:`_clear_backoff`)
+            _clear_backoff(root, request)
 
 
 def _remove_marker_superseded_by(root: Path, request: str, *, wait: Optional[float] = None,
@@ -3167,6 +3575,7 @@ def _settle_revision_locked(root: Path, identity: str, *, locked: bool) -> str:
     except OSError:  # exists but cannot be read: its precedence cannot be established by naming it
         request = _ProvisionRequest("unreadable")
     abandoned = False
+    abandoned_ident: Optional[tuple] = None
     if request.state == "readable" and not request.complete:
         # An unfinished publication (:func:`_record_complete`) names no token yet, so neither record
         # can name it and no retirement authority is read from its prefix. It is read once more
@@ -3195,6 +3604,7 @@ def _settle_revision_locked(root: Path, identity: str, *, locked: bool) -> str:
                                             _REQUEST_REFUSED in extras)
             else:  # abandoned: read as the empty record it left
                 abandoned = True
+                abandoned_ident = _record_ident(path)
                 request = _ProvisionRequest("absent")
     if request.state == "readable" and request.complete:
         superseded = request.token or ""
@@ -3220,13 +3630,41 @@ def _settle_revision_locked(root: Path, identity: str, *, locked: bool) -> str:
         if again.state == "readable" and again.complete:
             superseded = again.token or ""  # readable after all: named like any complete request
         elif again.state == "absent":
-            pass  # gone: no token to name, no precedence left undecided, and nothing to unlink
-        elif locked and not _publication_live(path) and _unlink_request(root):
-            pass  # still unreadable: removed, so no token to name and no precedence left undecided
+            pass  # gone: no token to name, no precedence left undecided and nothing to remove
+        elif again.state == "readable":
+            # an unfinished publication: classified by the reader that re-reads a record whose
+            # publisher's claim is gone (:func:`_record_read`) -- never unlinked on the strength of a
+            # prefix, and never unlinking a record that landed after it (by the identity seen here)
+            try:
+                reading, live = _record_read(path, _state_text(path))
+            except _RECORD_UNREADABLE:
+                reading, live = None, False
+            if live:
+                pass  # a publisher is writing it: stands, names nothing, retired by nothing
+            elif reading is None:
+                pass  # gone: no token to name, nothing to remove
+            elif _record_complete(reading):
+                _request_identity, extras = _split_record(reading)
+                superseded = extras[0] if extras else ""  # the write ended: it names its token now
+            else:  # abandoned: its publisher is gone, its prefix no token -- removed by its own identity
+                ident = _record_ident(path)
+                if not (locked and ident is not None and _unlink_request(root, ident=ident)):
+                    undecided = _request_fingerprint(path) or ""
+        elif again.state == "unreadable":
+            if not _path_stands(path):
+                pass  # nothing stands there: no token to name, no precedence left undecided
+            elif locked and not _publication_live(path):
+                ident = _record_ident(path)
+                if ident is not None and _unlink_request(root, ident=ident):
+                    pass  # still unreadable: removed -- the record observed here, and no other
+                else:
+                    undecided = _request_fingerprint(path) or ""
+            else:
+                undecided = _request_fingerprint(path) or ""
         else:
-            undecided = _request_fingerprint(path) or ""
-    if abandoned and locked:
-        _unlink_request(root)
+            pass  # gone: no token to name, no precedence left undecided and nothing to remove
+    if abandoned and locked and abandoned_ident is not None:
+        _unlink_request(root, ident=abandoned_ident)
     marker = _state(root, "repair-settled")
     marker_ok = _publish_record(marker, _marker_text(identity, superseded, undecided=undecided),
                                 locked=locked)
